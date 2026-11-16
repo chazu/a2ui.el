@@ -385,6 +385,7 @@ In a long-text edit buffer, `C-c C-c` saves and `C-c C-k` cancels. A Modal's pop
 | `a2ui-time-zone` | `nil` | Zone for `formatDate`; `nil` means local time |
 | `a2ui-emacs-language-modes` | (alist) | Major modes for Code components |
 | `a2ui-emacs-bar-width`, `a2ui-emacs-table-bar-width` | `20`, `8` | Width of Progress bars, and of bars in Table cells |
+| `a2ui-emacs-sparkline-style` | `text` | `pixels` draws Sparklines and Table sparkline cells as a line of pixels on Emacs 32 |
 | `a2ui-diagram-dot-program` | `"dot"` | The Graphviz program that draws Diagrams |
 | `a2ui-diagram-timeout`, `a2ui-diagram-max-source`, `a2ui-diagram-max-output` | `10`, `100000`, 5 MB | Seconds `dot` may run, characters of source, and bytes of SVG a Diagram allows |
 | `a2ui-log-messages`, `a2ui-agui-log-events` | `t` | Whether to keep the logs |
