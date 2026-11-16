@@ -15,6 +15,7 @@
 (require 'a2ui-agui)
 ;; For `a2ui-goto-waiting' and the Emacs catalog's Section.
 (require 'a2ui)
+(require 'a2ui-vui-test)
 
 (defconst a2ui-agui-test--dir
   (expand-file-name "fixtures/agui" (file-name-directory (or load-file-name buffer-file-name))))
@@ -1061,6 +1062,368 @@ SPEC is (AGENT STREAMS).  The agent's library is a fresh directory."
             (should (seq-some (lambda (s) (string-match-p "422.*bad input" (replace-regexp-in-string "\n" " " s)))
                               said))))
       (delete-directory dir t))))
+
+;;;; Shared state
+
+(defun a2ui-agui-test--by-id (components)
+  "Return a table of COMPONENTS by id."
+  (let ((table (make-hash-table :test 'equal)))
+    (dolist (c components table) (puthash (gethash "id" c) c table))))
+
+(defun a2ui-agui-test--prop (table id prop)
+  "Return PROP of component ID in TABLE, vectors as lists."
+  (let ((v (gethash prop (gethash id table))))
+    (if (vectorp v) (append v nil) v)))
+
+(defconst a2ui-agui-test--state
+  "{\"plan\":{\"goal\":\"ship\",\"steps\":[{\"name\":\"build\",\"done\":true,\"meta\":{\"a\":1}},{\"name\":\"test\",\"done\":false,\"owner\":\"kim\"}]},\"latency\":[12,15,11],\"tags\":[\"a\",\"b\"],\"notes\":\"line one\\nline two\",\"count\":3,\"empty\":{},\"none\":[],\"deep\":{\"inner\":{\"x\":1}},\"a/b\":null}"
+  "A sample agent state with a value of each kind.")
+
+(ert-deftest a2ui-agui-state-view-components ()
+  (pcase-let* ((`(,components . ,display)
+                (a2ui-agui-state-view "agent" (a2ui-json-parse a2ui-agui-test--state) t '(0 0)))
+               (c (a2ui-agui-test--by-id components)))
+    (should (equal (a2ui-agui-test--prop c "root" "children")
+                   '("title" "updated" "s/plan" "s/latency" "s/tags" "s/notes" "s/count"
+                     "s/empty" "s/none" "s/deep" "s/a~1b")))
+    (should (equal (a2ui-agui-test--prop c "title" "text") "agent state"))
+    (should (equal (a2ui-agui-test--prop c "title" "variant") "h3"))
+    (should (string-match-p "\\`Updated [0-9][0-9]:[0-9][0-9]:[0-9][0-9]\\'"
+                            (a2ui-agui-test--prop c "updated" "text")))
+    ;; An object is a Section of its keys, folded from depth 2 on.
+    (should (equal (a2ui-agui-test--prop c "s/plan" "component") "Section"))
+    (should (equal (a2ui-agui-test--prop c "s/plan" "title") "plan {2}"))
+    (should-not (a2ui-agui-test--prop c "s/plan" "collapsed"))
+    (should (equal (a2ui-agui-test--prop c "s/plan~keys" "children") '("s/plan/goal" "s/plan/steps")))
+    (should (eq (a2ui-agui-test--prop c "s/deep/inner" "collapsed") t))
+    ;; An array of objects is a Section around a Table bound to the
+    ;; display copy, its columns the rows' keys in order seen.
+    (should (equal (a2ui-agui-test--prop c "s/plan/steps" "title") "steps [2]"))
+    (should (eq (a2ui-agui-test--prop c "s/plan/steps" "collapsed") t))
+    (should (equal (a2ui-agui-test--prop c "s/plan/steps" "child") "s/plan/steps~table"))
+    (should (equal (gethash "path" (a2ui-agui-test--prop c "s/plan/steps~table" "rows")) "/state/plan/steps"))
+    (should (equal (mapcar (lambda (col) (gethash "key" col)) (a2ui-agui-test--prop c "s/plan/steps~table" "columns"))
+                   '("name" "done" "meta" "owner")))
+    (should (equal (a2ui-pointer-get display "/plan/steps/0/meta") "{\"a\":1}"))
+    (should (equal (a2ui-pointer-get display "/plan/steps/1/owner") "kim"))
+    ;; Numbers are a Sparkline; other values are text.
+    (should (equal (a2ui-agui-test--prop c "s/latency" "component") "Sparkline"))
+    (should (equal (gethash "path" (a2ui-agui-test--prop c "s/latency" "values")) "/state/latency"))
+    (should (equal (a2ui-agui-test--prop c "s/latency" "text") "11"))
+    (should (equal (a2ui-pointer-get display "/latency") [12 15 11]))
+    (should (equal (a2ui-agui-test--prop c "s/tags" "text") "**tags**: [\"a\",\"b\"]"))
+    (should (equal (a2ui-agui-test--prop c "s/notes" "text") "**notes**: line one (2 lines)"))
+    (should (equal (a2ui-agui-test--prop c "s/count" "text") "**count**: 3"))
+    (should (equal (a2ui-agui-test--prop c "s/empty" "text") "**empty**: {}"))
+    (should (equal (a2ui-agui-test--prop c "s/none" "text") "**none**: []"))
+    (should (equal (a2ui-agui-test--prop c "s/a~1b" "text") "**a/b**: null"))
+    ;; Nothing is an input.
+    (should-not (seq-find (lambda (x) (member (gethash "component" x) '("TextField" "Button" "CheckBox")))
+                          components))
+    ;; Every child named exists.
+    (dolist (x components)
+      (dolist (child (append (and (gethash "child" x) (list (gethash "child" x)))
+                             (gethash "children" x) nil))
+        (should (gethash child c)))))
+  ;; Without the Emacs catalog: Cards, and text for tables.
+  (pcase-let* ((`(,components . ,_) (a2ui-agui-state-view "agent" (a2ui-json-parse a2ui-agui-test--state) nil))
+               (c (a2ui-agui-test--by-id components)))
+    (should-not (seq-find (lambda (x) (member (gethash "component" x) '("Section" "Table" "Sparkline")))
+                          components))
+    (should (equal (a2ui-agui-test--prop c "s/plan" "component") "Card"))
+    (should (equal (car (a2ui-agui-test--prop c "s/plan~keys" "children")) "s/plan~title"))
+    (should (equal (a2ui-agui-test--prop c "s/plan~title" "text") "**plan** {2}"))
+    (should (string-prefix-p "**steps** [2]: [{\"name\":\"build\"" (a2ui-agui-test--prop c "s/plan/steps" "text")))
+    (should (equal (a2ui-agui-test--prop c "s/latency" "text") "**latency**: [12,15,11]"))))
+
+(ert-deftest a2ui-agui-state-view-caps ()
+  ;; Rows, columns, cells and strings.
+  (let* ((rows (vconcat (cl-loop for i below 600
+                                 collect (let ((row (a2ui-obj "nested" (a2ui-obj "long" (make-string 80 ?x)))))
+                                           (dotimes (k 9) (puthash (format "k%d" k) i row))
+                                           row))))
+         (state (a2ui-obj "rows" rows "text" (make-string 300 ?y)))
+         (view (a2ui-agui-state-view "agent" state t))
+         (c (a2ui-agui-test--by-id (car view)))
+         (shown (a2ui-pointer-get (cdr view) "/rows")))
+    (should (= (length shown) 500))
+    (should (= (length (a2ui-agui-test--prop c "s/rows~table" "columns")) 8))
+    (should (= (length (gethash "nested" (aref shown 0))) 40))
+    (should (string-suffix-p "…" (gethash "nested" (aref shown 0))))
+    (should (equal (a2ui-agui-test--prop c "s/rows" "child") "s/rows~rows"))
+    (should (equal (a2ui-agui-test--prop c "s/rows~note" "text") "Showing the first 500 of 600 rows."))
+    (should (= (length (a2ui-agui-test--prop c "s/text" "text")) (+ (length "**text**: ") 200))))
+  ;; At most 1000 components; what does not fit is counted.
+  (let* ((state (a2ui-obj)))
+    (dotimes (i 1200) (puthash (format "key%04d" i) i state))
+    (let* ((components (car (a2ui-agui-state-view "agent" state t)))
+           (c (a2ui-agui-test--by-id components))
+           (children (a2ui-agui-test--prop c "root" "children"))
+           (note (a2ui-agui-test--prop c "root~more" "text")))
+      (should (<= (length components) a2ui-agui-state-max-components))
+      (should (equal (car (last children)) "root~more"))
+      (should (string-match "\\`… (\\([0-9]+\\) more keys; the state is too large to show in full)\\'" note))
+      (should (= (+ (string-to-number (match-string 1 note)) (- (length children) 3)) 1200))))
+  ;; Breadth first: a later shallow key is shown before deep ones.
+  (let* ((big (a2ui-obj)) (state (a2ui-obj "big" big "small" 1)))
+    (dotimes (i 2000) (puthash (format "k%d" i) i big))
+    (let* ((components (car (a2ui-agui-state-view "agent" state t)))
+           (c (a2ui-agui-test--by-id components)))
+      (should (= (length components) a2ui-agui-state-max-components))
+      (should (gethash "s/small" c))
+      (should (string-prefix-p "… (" (a2ui-agui-test--prop c "s/big~keys~more" "text")))
+      (should-not (gethash "root~more" c)))))
+
+(defmacro a2ui-agui-test--with-state (spec &rest body)
+  "Run BODY with an Emacs-catalog agent and a fake clock.
+SPEC is (AGENT CLOCK TIMERS): CLOCK is a variable holding the time,
+and TIMERS collects (SECONDS . FUNCTION) of scheduled rebuilds,
+newest first.  Surface buffers made meanwhile are killed after."
+  (declare (indent 1))
+  (let ((before (make-symbol "before")))
+    `(let* ((a2ui-default-catalogs '(basic emacs))
+            (a2ui-agui-auto-show-state nil)
+            (a2ui-agui-state-refresh-seconds 0.5)
+            (a2ui-vui-auto-show t)
+            (,(nth 1 spec) 100.0)
+            (,(nth 2 spec) nil)
+            (a2ui-agui--clock (lambda () ,(nth 1 spec)))
+            (,before (buffer-list)))
+       (cl-letf (((symbol-function 'a2ui-agui--schedule)
+                  (lambda (seconds fn) (push (cons seconds fn) ,(nth 2 spec)) 'timer)))
+         (unwind-protect
+             (a2ui-agui-test--with-agent (,(car spec) nil)
+               ,@body)
+           (dolist (b (buffer-list))
+             (unless (memq b ,before) (kill-buffer b))))))))
+
+(defun a2ui-agui-test--state-event (agent type json)
+  "Feed AGENT a state event of TYPE carrying JSON."
+  (a2ui-agui-test--event agent (format "{\"type\":%S,%s}" type json)))
+
+(defun a2ui-agui-test--viewer (agent)
+  "Return AGENT's state viewer surface, or nil."
+  (a2ui-session-surface (a2ui-agui-agent-session agent) "a2ui-agui-state"))
+
+(ert-deftest a2ui-agui-state-snapshot-then-deltas ()
+  (a2ui-agui-test--with-state (agent clock timers)
+    (a2ui-agui-test--state-event agent "STATE_SNAPSHOT"
+                                 "\"snapshot\":{\"phase\":\"rolling\",\"pods\":[{\"name\":\"api-1\",\"ready\":true}]}")
+    ;; Nothing is shown until asked.
+    (should-not (a2ui-agui-test--viewer agent))
+    (a2ui-agui-show-state agent)
+    (let* ((viewer (a2ui-agui-test--viewer agent))
+           (buffer (car (a2ui-vui--view (a2ui-agui-agent-session agent) "a2ui-agui-state"))))
+      (should (equal (a2ui-catalog-id (a2ui-surface-catalog viewer)) a2ui-emacs-catalog-id))
+      (should (= (length (a2ui-get viewer "/state/pods")) 1))
+      (a2ui-vui-test--settle buffer)
+      (should (string-search "test state" (a2ui-vui-test--text buffer)))
+      (should (string-search "api-1" (a2ui-vui-test--text buffer)))
+      (should (string-search "phase: rolling" (a2ui-vui-test--text buffer)))
+      ;; Deltas, once the interval is past, are shown at once.
+      (setq clock 101.0)
+      (a2ui-agui-test--state-event agent "STATE_DELTA"
+                                   "\"delta\":[{\"op\":\"add\",\"path\":\"/pods/-\",\"value\":{\"name\":\"api-2\",\"ready\":false}}]")
+      (should (= (length (a2ui-get viewer "/state/pods")) 2))
+      (setq clock 102.0)
+      (a2ui-agui-test--state-event agent "STATE_DELTA"
+                                   "\"delta\":[{\"op\":\"replace\",\"path\":\"/phase\",\"value\":\"done\"}]")
+      (a2ui-vui-test--settle buffer)
+      (should (string-search "api-2" (a2ui-vui-test--text buffer)))
+      (should (string-search "phase: done" (a2ui-vui-test--text buffer)))
+      (should-not (string-search "rolling" (a2ui-vui-test--text buffer)))
+      (should-not timers)
+      ;; A delta that fails leaves the state, and the viewer, as they were.
+      (setq clock 103.0)
+      (a2ui-agui-test--state-event agent "STATE_DELTA"
+                                   "\"delta\":[{\"op\":\"test\",\"path\":\"/phase\",\"value\":\"x\"}]")
+      (should (equal (gethash "text" (a2ui-surface-component viewer "s/phase")) "**phase**: done"))
+      (should (equal (gethash "phase" (a2ui-agui-agent-state agent)) "done"))
+      ;; Closing the viewer deletes it, and state events then leave it.
+      (kill-buffer buffer)
+      (should-not (a2ui-agui-test--viewer agent))
+      (setq clock 104.0)
+      (a2ui-agui-test--state-event agent "STATE_SNAPSHOT" "\"snapshot\":{\"n\":1}")
+      (should-not (a2ui-agui-test--viewer agent))
+      ;; The command opens it again.
+      (a2ui-agui-show-state agent)
+      (should (equal (gethash "text" (a2ui-surface-component (a2ui-agui-test--viewer agent) "s/n"))
+                     "**n**: 1")))))
+
+(ert-deftest a2ui-agui-state-refresh-is-throttled ()
+  (a2ui-agui-test--with-state (agent clock timers)
+    (let ((builds 0))
+      (cl-letf* ((build (symbol-function 'a2ui-agui--state-build))
+                 ((symbol-function 'a2ui-agui--state-build)
+                  (lambda (a) (cl-incf builds) (funcall build a))))
+        ;; No viewer: no rebuilds.
+        (a2ui-agui-test--state-event agent "STATE_SNAPSHOT" "\"snapshot\":{\"n\":0}")
+        (should (= builds 0))
+        (a2ui-agui-show-state agent)
+        (should (= builds 1))
+        ;; A burst within the interval: one timer, for the rest of it.
+        (dotimes (i 5)
+          (setq clock (+ 100.1 (* i 0.05)))
+          (a2ui-agui-test--state-event
+           agent "STATE_DELTA" (format "\"delta\":[{\"op\":\"replace\",\"path\":\"/n\",\"value\":%d}]" (1+ i))))
+        (should (= builds 1))
+        (should (= (length timers) 1))
+        (should (< (abs (- (caar timers) 0.4)) 1e-9))
+        (should (equal (gethash "text" (a2ui-surface-component (a2ui-agui-test--viewer agent) "s/n"))
+                       "**n**: 0"))
+        ;; Meanwhile the mirror is not throttled.
+        (should (= (gethash "n" (a2ui-agui-agent-state agent)) 5))
+        ;; On the trailing edge the latest state is shown.
+        (setq clock 100.5)
+        (funcall (cdar timers))
+        (should (= builds 2))
+        (should (string-search "**n**: 5" (gethash "text" (a2ui-surface-component (a2ui-agui-test--viewer agent) "s/n"))))
+        ;; Past the interval, a change is shown at once.
+        (setq clock 101.2)
+        (a2ui-agui-test--state-event agent "STATE_DELTA" "\"delta\":[{\"op\":\"replace\",\"path\":\"/n\",\"value\":6}]")
+        (should (= builds 3))
+        (should (= (length timers) 1))))))
+
+(ert-deftest a2ui-agui-state-auto-show ()
+  (a2ui-agui-test--with-state (agent clock timers)
+    (let ((a2ui-agui-auto-show-state t))
+      (a2ui-agui-test--state-event agent "STATE_DELTA" "\"delta\":[{\"op\":\"add\",\"path\":\"/n\",\"value\":1}]")
+      (should (a2ui-agui-test--viewer agent))
+      (should (car (a2ui-vui--view (a2ui-agui-agent-session agent) "a2ui-agui-state")))
+      ;; Only the first time: once closed, it stays closed.
+      (a2ui-delete-surface (a2ui-agui-agent-session agent) "a2ui-agui-state")
+      (setq clock 105.0)
+      (a2ui-agui-test--state-event agent "STATE_SNAPSHOT" "\"snapshot\":{\"n\":2}")
+      (should-not (a2ui-agui-test--viewer agent)))))
+
+(ert-deftest a2ui-agui-state-mirror ()
+  (a2ui-agui-test--with-agent (agent nil)
+    (let ((session (a2ui-agui-agent-session agent)))
+      (should (equal (a2ui-session-reserved-paths session) '("/agui")))
+      (a2ui-agui-test--state-event agent "STATE_SNAPSHOT" "\"snapshot\":{\"n\":1}")
+      ;; A render: the new surface has the state, beside its data.
+      (a2ui-agui-receive agent (a2ui-agui-test--render-stream "c1" "[{\"id\":\"root\",\"component\":\"Text\",\"text\":{\"path\":\"/agui/state/n\"}}]"))
+      (let ((surface (a2ui-session-surface session "s")))
+        (should (= (a2ui-get surface "/agui/state/n") 1))
+        ;; A delta reaches it, as a copy.
+        (a2ui-agui-test--state-event agent "STATE_DELTA" "\"delta\":[{\"op\":\"replace\",\"path\":\"/n\",\"value\":2}]")
+        (should (= (a2ui-get surface "/agui/state/n") 2))
+        (should-not (eq (a2ui-get surface "/agui/state") (a2ui-agui-agent-state agent)))
+        ;; A data update at / cannot wipe it.
+        (a2ui-apply-message session (a2ui-obj "version" "v0.9"
+                                              "updateDataModel" (a2ui-obj "surfaceId" "s" "path" "/"
+                                                                          "value" (a2ui-obj "x" 1))))
+        (should (= (a2ui-get surface "/x") 1))
+        (should (= (a2ui-get surface "/agui/state/n") 2)))
+      ;; The client's own surfaces hold no mirror.
+      (a2ui-apply-message session (a2ui-obj "version" "v0.9"
+                                            "createSurface" (a2ui-obj "surfaceId" "a2ui-agui-interrupt-i"
+                                                                      "catalogId" a2ui-basic-catalog-id)))
+      (a2ui-agui-test--state-event agent "STATE_SNAPSHOT" "\"snapshot\":{\"n\":3}")
+      (should-not (a2ui-get (a2ui-session-surface session "a2ui-agui-interrupt-i") "/agui"))
+      ;; The render guide tells the agent.
+      (should (string-search "mirrored read-only at /agui/state"
+                             (gethash "value" (aref (gethash "context" (a2ui-agui-run-input agent)) 1)))))))
+
+(defun a2ui-agui-test--renders (fn)
+  "Call FN and return the ids of the surfaces whose root it rendered."
+  (let* ((seen nil)
+         (counter (lambda (surface id &optional _scope)
+                    (when (equal id "root") (push (a2ui-surface-id surface) seen)))))
+    (advice-add 'a2ui-vui-render :before counter)
+    (unwind-protect (funcall fn)
+      (advice-remove 'a2ui-vui-render counter))
+    (delete-dups seen)))
+
+(ert-deftest a2ui-agui-state-bound-table-and-chart ()
+  (a2ui-agui-test--with-state (agent clock timers)
+    (let ((session (a2ui-agui-agent-session agent))
+          (a2ui-chart-max-redraws-per-second 1e9))
+      (cl-letf (((symbol-function 'a2ui-emacs-chart-graphical-p) #'ignore))
+        (a2ui-vui-attach session)
+        (a2ui-agui-test--state-event
+         agent "STATE_SNAPSHOT"
+         "\"snapshot\":{\"pods\":[{\"name\":\"api-1\",\"ready\":true}],\"latency\":[{\"t\":1,\"ms\":10},{\"t\":2,\"ms\":12}]}")
+        (a2ui-agui-receive
+         agent (a2ui-agui-test--render-stream
+                "c1" (concat "[{\"id\":\"root\",\"component\":\"Column\",\"children\":[\"pods\",\"lat\"]},"
+                             "{\"id\":\"pods\",\"component\":\"Table\",\"rows\":{\"path\":\"/agui/state/pods\"},\"columns\":[{\"label\":\"Pod\",\"key\":\"name\"},{\"label\":\"Ready\",\"key\":\"ready\"}]},"
+                             "{\"id\":\"lat\",\"component\":\"Chart\",\"data\":{\"path\":\"/agui/state/latency\"},\"spec\":{\"mark\":\"point\",\"encoding\":{\"x\":{\"field\":\"t\",\"type\":\"quantitative\"},\"y\":{\"field\":\"ms\",\"type\":\"quantitative\"}}}}]")))
+        ;; Another surface shows nothing of the state.
+        (a2ui-agui-receive
+         agent (string-replace
+                "\\\"surfaceId\\\":\\\"s\\\"" "\\\"surfaceId\\\":\\\"u\\\""
+                (a2ui-agui-test--render-stream "c2" "[{\"id\":\"root\",\"component\":\"Text\",\"text\":{\"path\":\"/x\"}}]")))
+        (let ((buffer (car (a2ui-vui--view session "s")))
+              (other (car (a2ui-vui--view session "u"))))
+          (should (buffer-live-p other))
+          (a2ui-vui-test--settle buffer)
+          (should (string-search "api-1" (a2ui-vui-test--text buffer)))
+          (should (string-match-p "^2 +12$" (a2ui-vui-test--text buffer)))
+          (should (equal (a2ui-agui-test--renders
+                          (lambda ()
+                            (a2ui-agui-test--state-event
+                             agent "STATE_DELTA"
+                             "\"delta\":[{\"op\":\"add\",\"path\":\"/pods/-\",\"value\":{\"name\":\"api-2\",\"ready\":false}},{\"op\":\"add\",\"path\":\"/latency/-\",\"value\":{\"t\":3,\"ms\":99}}]")
+                            (a2ui-vui-test--settle buffer)
+                            (a2ui-vui-test--settle other)))
+                         '("s")))
+          (should (string-search "api-2" (a2ui-vui-test--text buffer)))
+          (should (string-match-p "^3 +99$" (a2ui-vui-test--text buffer))))))))
+
+(ert-deftest a2ui-agui-state-reserved-for-agent-and-user ()
+  (a2ui-agui-test--with-tools (agent nil)
+    (let* ((session (a2ui-agui-agent-session agent))
+           (host (a2ui-agui-agent-host agent))
+           (call (lambda (name json)
+                   (let (out)
+                     (a2ui-tools-call host name (a2ui-json-parse json) (lambda (r) (setq out r)))
+                     (a2ui-json-parse out)))))
+      (a2ui-agui-test--state-event agent "STATE_SNAPSHOT" "\"snapshot\":{\"n\":1}")
+      ;; render_a2ui data with an agui key: that key goes, with an error.
+      (a2ui-agui-receive agent (string-replace
+                                "\\\"components" "\\\"data\\\":{\\\"agui\\\":{\\\"state\\\":0},\\\"x\\\":1},\\\"components"
+                                (a2ui-agui-test--render-stream "c1" "[{\"id\":\"root\",\"component\":\"Text\",\"text\":\"hi\"}]")))
+      (let ((surface (a2ui-session-surface session "s")))
+        (should (= (a2ui-get surface "/x") 1))
+        (should (= (a2ui-get surface "/agui/state/n") 1))
+        (should (equal (plist-get (a2ui-agui--call agent "c1") :errors)
+                       '("[VALIDATION_FAILED] /updateDataModel/value/agui: \"/agui\" is reserved: the client mirrors your shared AG-UI state at /agui/state; change it with STATE_SNAPSHOT or STATE_DELTA")))
+        ;; Saved without it; recalled with the live state, and recall
+        ;; data can't name it.
+        (let* ((result (funcall call "save_a2ui" "{\"surfaceId\":\"s\",\"name\":\"ui\"}"))
+               (saved (progn
+                        (should (equal (gethash "status" result) "saved"))
+                        (with-temp-buffer
+                          (insert-file-contents (gethash "file" result))
+                          (a2ui-json-parse (buffer-string))))))
+          (should (equal (hash-table-keys (gethash "data" (gethash "surface" saved))) '("x"))))
+        (let ((result (funcall call "recall_a2ui" "{\"name\":\"ui\",\"surfaceId\":\"r\",\"data\":{\"agui\":{}}}")))
+          (should (equal (gethash "status" result) "error"))
+          (should (string-search "is reserved: the client mirrors" (gethash "error" result))))
+        (should (equal (gethash "status" (funcall call "recall_a2ui" "{\"name\":\"ui\",\"surfaceId\":\"r\"}")) "shown"))
+        (should (= (a2ui-get (a2ui-session-surface session "r") "/agui/state/n") 1))
+        ;; update_a2ui under /agui is refused.
+        (let ((result (funcall call "update_a2ui" "{\"surfaceId\":\"s\",\"data\":[{\"path\":\"/agui/state/n\",\"value\":9}]}")))
+          (should (equal (gethash "status" result) "invalid"))
+          (should (string-search "\"/agui\" is reserved" (aref (gethash "errors" result) 0))))
+        (should (= (a2ui-get surface "/agui/state/n") 1))
+        ;; Inputs can't bind there.
+        (let ((result (funcall call "update_a2ui" "{\"surfaceId\":\"s\",\"components\":[{\"id\":\"f\",\"component\":\"TextField\",\"label\":\"N\",\"value\":{\"path\":\"/agui/state/n\"}}]}")))
+          (should (equal (gethash "status" result) "invalid"))
+          (should (string-search "Inputs can't bind under /agui, which mirrors the agent's state"
+                                 (aref (gethash "errors" result) 0))))
+        ;; The user can't edit it.
+        (let (shown)
+          (cl-letf (((symbol-function 'message) (lambda (fmt &rest args) (setq shown (apply #'format fmt args)))))
+            (a2ui-set surface "/agui/state/n" 5))
+          (should (equal shown "a2ui: /agui/state mirrors the agent's state and can't be edited")))
+        (should (= (a2ui-get surface "/agui/state/n") 1))
+        ;; What goes out with an action leaves it out.
+        (let ((metadata (progn (setf (a2ui-surface-send-data-model surface) t)
+                               (a2ui--metadata surface))))
+          (should (equal (hash-table-keys (gethash "s" (gethash "surfaces" (gethash "a2uiClientDataModel" metadata))))
+                         '("x"))))))))
 
 (provide 'a2ui-agui-test)
 ;;; a2ui-agui-test.el ends here

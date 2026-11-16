@@ -100,6 +100,20 @@ A review surface built from the Emacs catalog's Section, Table, Diff, Code, Pick
 
 `agents/` has AG-UI test agents and the `drive-*.el` scripts that play the user against live agents. See [Connecting an agent](../README.md#connecting-an-agent).
 
+### A chart that follows the agent's state
+
+```sh
+uv run examples/agents/state_agent.py          # http://127.0.0.1:8771/
+```
+
+```
+M-x a2ui-agui-connect RET http://127.0.0.1:8771/ RET
+M-x a2ui-agui-send RET watch the load test RET
+M-x a2ui-agui-show-state
+```
+
+A scripted AG-UI agent draws one surface: a Chart of p95 latency by pod and a Table of pods, both bound under `/agui/state`, where the client mirrors the agent's shared state. It never sends a data update. It sends a `STATE_SNAPSHOT`, then a `STATE_DELTA` every half second that appends a sample per pod to `/latency` and replaces the pods' rows, and the chart and the table follow. Halfway through, pod-b's latency climbs past the objective. `a2ui-agui-show-state` shows the raw state as it streams. `examples/agents/drive-state.el` plays it in batch Emacs.
+
 ## Recording the GIFs
 
 ```sh
