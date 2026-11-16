@@ -586,7 +586,7 @@ edits, and a long stream is not validated again and again."
   (if-let* ((ops (a2ui-agui--operations-in content)))
       (let* ((done (gethash message-id (a2ui-agui-agent-applied agent)))
              (n (if (and (<= (length done) (length ops))
-                         (cl-every #'a2ui-agui--json-equal done ops))
+                         (cl-every #'a2ui-json-equal done ops))
                     (length done)
                   0)))
         (puthash message-id ops (a2ui-agui-agent-applied agent))
@@ -1556,36 +1556,14 @@ Keeping headers off the command line keeps tokens out of `ps'."
         (a2ui-agui--patch-put doc (butlast segments)
                               (vconcat (seq-subseq parent 0 i) (seq-subseq parent (1+ i))))))))
 
-(defun a2ui-agui--json-equal (a b)
-  "Return non-nil when the JSON values A and B are equal."
-  (cond ((and (hash-table-p a) (hash-table-p b))
-         (and (= (hash-table-count a) (hash-table-count b))
-              (catch 'differ
-                (maphash (lambda (k v)
-                           (unless (a2ui-agui--json-equal v (gethash k b 'absent))
-                             (throw 'differ nil)))
-                         a)
-                t)))
-        ((and (vectorp a) (vectorp b))
-         (and (= (length a) (length b))
-              (cl-every #'a2ui-agui--json-equal a b)))
-        ((and (numberp a) (numberp b)) (= a b))
-        (t (equal a b))))
-
-(defun a2ui-agui--json-copy (value)
-  "Return a deep copy of the parsed JSON VALUE."
-  (cond ((hash-table-p value)
-         (let ((copy (copy-hash-table value)))
-           (maphash (lambda (k v) (puthash k (a2ui-agui--json-copy v) copy)) copy)
-           copy))
-        ((vectorp value) (vconcat (mapcar #'a2ui-agui--json-copy value)))
-        (t value)))
+(defalias 'a2ui-agui--json-equal #'a2ui-json-equal)
+(defalias 'a2ui-agui--json-copy #'a2ui-json-copy)
 
 (defun a2ui-agui-json-patch (doc patch)
   "Apply the RFC 6902 JSON PATCH, a vector of operations, to DOC.
 Return the new document.  DOC is left as it was, also when an
 operation fails: a patch applies whole or not at all."
-  (setq doc (a2ui-agui--json-copy doc))
+  (setq doc (a2ui-json-copy doc))
   (seq-doseq (op patch)
     (let ((path (a2ui-pointer-segments (gethash "path" op)))
           (from (gethash "from" op)))
@@ -1599,7 +1577,7 @@ operation fails: a patch applies whole or not at all."
                              path value))))
         ("copy" (setq doc (a2ui-agui--patch-add
                            doc path (a2ui-json-parse (a2ui-json-encode (a2ui-pointer-get doc from))))))
-        ("test" (unless (a2ui-agui--json-equal (a2ui-pointer-get doc (gethash "path" op))
+        ("test" (unless (a2ui-json-equal (a2ui-pointer-get doc (gethash "path" op))
                                                (gethash "value" op))
                   (signal 'a2ui-error (list (format "JSON Patch test failed at %s"
                                                     (gethash "path" op))))))

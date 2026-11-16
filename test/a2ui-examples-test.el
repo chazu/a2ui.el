@@ -5,7 +5,8 @@
 ;; Each example in examples/ is driven as a user would: the forms are
 ;; replayed and their gated buttons pressed, the saved release
 ;; checklist is recalled, and the Kubernetes rollout is played to the
-;; end along each of its decisions.  None of them may draw a
+;; end along each of its decisions, and the live chart is fed and
+;; clicked.  None of them may draw a
 ;; validation error.
 
 ;;; Code:
@@ -17,7 +18,8 @@
   (defconst a2ui-examples-test--root
     (expand-file-name ".." (file-name-directory (macroexp-file-name)))
     "The repository root.")
-  (load (expand-file-name "examples/k8s-rollout.el" a2ui-examples-test--root) nil t))
+  (load (expand-file-name "examples/k8s-rollout.el" a2ui-examples-test--root) nil t)
+  (load (expand-file-name "examples/live-chart.el" a2ui-examples-test--root) nil t))
 
 (defun a2ui-examples-test--settle (buffer)
   "Wait until BUFFER has no render pending."
@@ -174,6 +176,39 @@ DECIDE is called with the run and its surface buffer.  Return the run."
     (should (= pauses 2))
     (should (a2ui-k8s-run-rolled-back run))
     (should (eq (a2ui-k8s-run-phase run) 'done))))
+
+;;;; Live chart
+
+(ert-deftest a2ui-examples-live-chart ()
+  (a2ui-examples-test--with-session (session sent errors)
+    (let ((a2ui-live-chart-tick-seconds nil)
+          (a2ui-live-chart--defer #'funcall)
+          (a2ui-chart-max-redraws-per-second 1e9))
+      (let* ((run (a2ui-live-chart-start session))
+             (surface (a2ui-session-surface session a2ui-live-chart--surface))
+             (buffer (car (a2ui-vui--view session a2ui-live-chart--surface))))
+        (dotimes (_ 60) (a2ui-live-chart-tick run))
+        (a2ui-examples-test--settle buffer)
+        (should (= (length (a2ui-get surface "/latency")) 180))
+        ;; pod-b runs hot, and its errors are charted.
+        (should (> (length (a2ui-get surface "/errors")) 0))
+        (with-current-buffer buffer
+          (should (string-search "Running · 60 samples" (buffer-string)))
+          ;; In batch Emacs the charts are tables; a row sends its datum.
+          (should (string-search "p95 latency by pod" (buffer-string))))
+        (a2ui-examples-test--press buffer "latency@/row/0")
+        (should (string-match-p "\\`pod-a at 0.5s: p95 [0-9]+ ms, within the objective\\.\\'"
+                                (a2ui-get surface "/answer")))
+        (a2ui-examples-test--press buffer "errors@/row/0")
+        (should (string-match-p "\\`pod-b has had [0-9]+ errors" (a2ui-get surface "/answer")))
+        ;; Paused, it samples nothing; stopped, it is done.
+        (a2ui-examples-test--press buffer "pause@")
+        (a2ui-live-chart-tick run)
+        (should (= (a2ui-live-chart-run-tick run) 60))
+        (a2ui-examples-test--press buffer "stop@")
+        (should (a2ui-live-chart-run-stopped run))
+        (ignore sent)))
+    (should-not errors)))
 
 (provide 'a2ui-examples-test)
 ;;; a2ui-examples-test.el ends here

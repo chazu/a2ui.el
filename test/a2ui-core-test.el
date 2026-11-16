@@ -342,6 +342,43 @@
     (should (equal (gethash "fixed" context) "x"))
     (should (eq (car (car (a2ui-test--sent (a2ui-surface-session s)))) msg))))
 
+(ert-deftest a2ui-core-dispatch-extra ()
+  ;; EXTRA is merged after resolution: its keys win and it stays data.
+  (let* ((s (a2ui-test--surface nil "{\"env\":\"prod\"}"))
+         (button (a2ui-test--json "{\"id\":\"c\",\"action\":{\"event\":{\"name\":\"pick\",\"context\":{\"env\":{\"path\":\"/env\"},\"datum\":\"mine\"}}}}"))
+         (extra (a2ui-obj "datum" (a2ui-test--json "{\"path\":\"/env\",\"n\":1}")))
+         (context (gethash "context" (gethash "action" (a2ui-dispatch-action s button nil extra)))))
+    (should (equal (gethash "env" context) "prod"))
+    (should (equal (a2ui-json-encode (gethash "datum" context)) "{\"path\":\"/env\",\"n\":1}"))))
+
+(ert-deftest a2ui-core-define-validator ()
+  (let ((validators (a2ui-catalog-validators (a2ui-catalog 'basic))))
+    (unwind-protect
+        (progn
+          (a2ui-define-validator basic "Text" (component path)
+            (unless (stringp (gethash "text" component))
+              (list (cons (concat path "/text") "This test wants literal text"))))
+          (let* ((s (a2ui-test--surface "[{\"id\":\"a\",\"component\":\"Text\",\"text\":\"ok\"},{\"id\":\"b\",\"component\":\"Text\",\"text\":{\"path\":\"/t\"}}]"))
+                 (errors (a2ui-test--errors (a2ui-surface-session s))))
+            ;; A component with errors is not stored.
+            (should (a2ui-surface-component s "a"))
+            (should-not (a2ui-surface-component s "b"))
+            (should (equal (mapcar (lambda (e) (list (gethash "path" e) (gethash "message" e))) errors)
+                           '(("/components/1/text" "This test wants literal text"))))
+            ;; A catalog that extends basic inherits its validators.
+            (should (a2ui-catalog-validator (a2ui-catalog 'emacs) "Text"))))
+      (remhash "Text" validators))))
+
+(ert-deftest a2ui-core-json-equal-and-copy ()
+  (let* ((a (a2ui-test--json "{\"x\":[1,{\"y\":null}],\"z\":false}"))
+         (b (a2ui-test--json "{\"z\":false,\"x\":[1.0,{\"y\":null}]}"))
+         (copy (a2ui-json-copy a)))
+    (should (a2ui-json-equal a b))
+    (should (a2ui-json-equal a copy))
+    (puthash "y" 2 (aref (gethash "x" copy) 1))
+    (should-not (a2ui-json-equal a copy))
+    (should-not (gethash "y" (aref (gethash "x" a) 1)))))
+
 (ert-deftest a2ui-core-dispatch-sends-data-model ()
   (let ((session (a2ui-test--session)))
     (a2ui-apply-message session (format "{\"version\":\"v0.9\",\"createSurface\":{\"surfaceId\":\"s\",\"catalogId\":%S,\"sendDataModel\":true}}"

@@ -37,6 +37,9 @@
 ;; - FileRef: a link that visits a file at a line
 ;; - OrgText: Org markup with Org's faces
 ;; - Progress and Sparkline: a bar and a one-line chart, in a tone
+;; - Chart: a Vega-Lite subset drawn as SVG (`a2ui-chart'), live
+;;   from the data model, with clickable marks; text where SVG
+;;   cannot show
 ;;
 ;; Diff can also let the user pick hunks and edit the change in Ediff,
 ;; and Table cells can carry a tone or draw numbers as bars and
@@ -54,6 +57,7 @@
 (require 'diff)
 (require 'a2ui-core)
 (require 'a2ui-vui)
+(require 'a2ui-chart)
 
 (defconst a2ui-emacs-catalog-id "https://github.com/chazu/a2ui.el/catalogs/emacs/v0.1"
   "Catalog id of the a2ui.el Emacs catalog.")
@@ -665,12 +669,370 @@ A relative FILE starts at the session's directory."
       :help-echo (format "Visit %s" file)
       :on-click (lambda () (a2ui-emacs-visit surface file line)))))
 
+;;;;; Chart
+
+;; The SVG comes from `a2ui-chart'.  Each chart keeps the last input it
+;; drew, so a render with the same spec, rows, size and theme reuses
+;; the image, and data that keeps changing is redrawn at most
+;; `a2ui-chart-max-redraws-per-second' times a second.
+
+(cl-defstruct (a2ui-emacs--chart (:constructor a2ui-emacs--chart-make) (:copier nil))
+  "What one chart last drew."
+  input                                 ; (SPEC ROWS W H FS FAMILY TITLE THEME GRAPHICAL), copied
+  result                                ; (:scene SCENE) or (:errors MESSAGES)
+  built                                 ; when it was built, by `a2ui-chart--now'
+  timer                                 ; the pending redraw, or nil
+  image image-scene image-focus image-hash)
+
+(defvar a2ui-emacs--charts (make-hash-table :test 'eq :weakness 'key)
+  "Surface -> hash table of chart key -> `a2ui-emacs--chart'.")
+
+(defvar a2ui-emacs--chart-builds 0
+  "How many chart scenes have been built, for tests.")
+
+(defvar-local a2ui-emacs--chart-surfaces nil
+  "Surfaces in this buffer showing a chart as wide as the window.")
+
+(defvar-local a2ui-emacs--chart-window-width nil
+  "The body width in pixels these charts were last fitted to.")
+
+(defun a2ui-emacs--chart-state (surface key)
+  "Return the state of SURFACE's chart KEY, made when missing."
+  (let ((table (or (gethash surface a2ui-emacs--charts)
+                   (puthash surface (make-hash-table :test 'equal) a2ui-emacs--charts))))
+    (or (gethash key table)
+        (puthash key (a2ui-emacs--chart-make) table))))
+
+(defun a2ui-emacs--chart-schedule (seconds function)
+  "Call FUNCTION after SECONDS; return the timer."
+  (run-at-time seconds nil function))
+
+(defun a2ui-emacs--chart-same-input-p (a b)
+  "Return non-nil when chart inputs A and B draw the same chart."
+  (and (a2ui-json-equal (car a) (car b))
+       (a2ui-json-equal (cadr a) (cadr b))
+       (equal (cddr a) (cddr b))))
+
+(defun a2ui-emacs--chart-build (input)
+  "Build the chart INPUT describes; return (:scene SCENE) or (:errors LIST)."
+  (pcase-let ((`(,spec ,rows ,w ,h ,fs ,family ,title ,theme ,_) input))
+    (cl-incf a2ui-emacs--chart-builds)
+    (let ((problems (a2ui-chart-validate-data spec rows)))
+      (if problems
+          (list :errors problems)
+        (condition-case err
+            (list :scene (a2ui-chart-scene spec rows w h theme
+                                           :title title :font-size fs :font-family family))
+          (a2ui-chart-error (list :errors (list (cadr err)))))))))
+
+(defun a2ui-emacs--chart-draw (state surface input)
+  "Return what STATE's chart on SURFACE shows for INPUT.
+A new input is drawn unless the last build was less than an interval
+of `a2ui-chart-max-redraws-per-second' ago; then the old result stays,
+and one timer refreshes SURFACE when the interval is up."
+  (let ((last (a2ui-emacs--chart-input state))
+        (built (a2ui-emacs--chart-built state))
+        (now (funcall a2ui-chart--now))
+        (interval (/ 1.0 (max a2ui-chart-max-redraws-per-second 0.01))))
+    (cond
+     ((and last (a2ui-emacs--chart-same-input-p last input)))
+     ((and built (a2ui-emacs--chart-result state) (< (- now built) interval))
+      (unless (a2ui-emacs--chart-timer state)
+        (setf (a2ui-emacs--chart-timer state)
+              (a2ui-emacs--chart-schedule
+               (- interval (- now built))
+               (lambda ()
+                 (setf (a2ui-emacs--chart-timer state) nil)
+                 (a2ui-vui-refresh surface))))))
+     (t
+      (setf (a2ui-emacs--chart-input state)
+            (append (list (a2ui-json-copy (car input)) (a2ui-json-copy (cadr input))) (cddr input))
+            (a2ui-emacs--chart-result state) (a2ui-emacs--chart-build input)
+            (a2ui-emacs--chart-built state) now)))
+    (a2ui-emacs--chart-result state)))
+
+(defun a2ui-emacs-chart-graphical-p ()
+  "Return non-nil when this frame can show a Chart as SVG."
+  (and (display-images-p) (image-type-available-p 'svg)))
+
+(defun a2ui-emacs--clamp (lo hi n)
+  "Return N between LO and HI."
+  (max lo (min hi n)))
+
+(defun a2ui-emacs--chart-default-width ()
+  "Return the width in pixels of a chart that fits its window.
+That is the body of the window showing this buffer, less the indent
+and two columns, at most 1200; without a window, `a2ui-vui-width'
+columns less the indent."
+  (if-let* ((window (get-buffer-window (current-buffer))))
+      (min 1200 (- (window-body-width window t)
+                   (* (+ a2ui-vui--indent 2) (frame-char-width (window-frame window)))))
+    (* (max 8 (- a2ui-vui-width a2ui-vui--indent)) (frame-char-width))))
+
+(defun a2ui-emacs--chart-resized (window)
+  "Refresh this buffer's window-wide charts when WINDOW's width changed."
+  (let ((width (window-body-width window t)))
+    (unless (eql width a2ui-emacs--chart-window-width)
+      (setq a2ui-emacs--chart-window-width width)
+      (dolist (surface a2ui-emacs--chart-surfaces)
+        (a2ui-vui-refresh surface)))))
+
+(defun a2ui-emacs--chart-watch-width (surface)
+  "Redraw SURFACE's charts when a window showing this buffer is resized."
+  (cl-pushnew surface a2ui-emacs--chart-surfaces :test #'eq)
+  (unless a2ui-emacs--chart-window-width
+    (when-let* ((window (get-buffer-window (current-buffer))))
+      (setq a2ui-emacs--chart-window-width (window-body-width window t))))
+  (add-hook 'window-size-change-functions #'a2ui-emacs--chart-resized nil t))
+
+(defun a2ui-emacs--chart-theme-changed (&rest _)
+  "Forget the chart palette and redraw every chart in its new colours."
+  (a2ui-chart-clear-theme-cache)
+  (maphash (lambda (surface _) (a2ui-vui-refresh surface)) a2ui-emacs--charts))
+
+(add-hook 'enable-theme-functions #'a2ui-emacs--chart-theme-changed)
+(add-hook 'disable-theme-functions #'a2ui-emacs--chart-theme-changed)
+
+(defun a2ui-emacs--chart-focus (surface fkey count)
+  "Return the focused datum of SURFACE's chart FKEY, below COUNT, or nil.
+A focus that new data left past the end is cleared."
+  (let ((focus (a2ui-vui-local surface fkey nil)))
+    (if (and (integerp focus) (< focus count))
+        focus
+      (when-let* ((table (gethash surface a2ui-vui--local)))
+        (remhash fkey table))
+      nil)))
+
+(defun a2ui-emacs--chart-act (surface c scope spot)
+  "Send Chart C's action on SURFACE in SCOPE with SPOT's datum."
+  (when (gethash "action" c)
+    (a2ui-dispatch-action surface c scope (a2ui-obj "datum" (plist-get spot :datum)))))
+
+(defun a2ui-emacs--chart-across (spots i dir)
+  "Return the datum nearest in x to SPOTS[I] in the adjacent series.
+DIR is 1 for the next series of its layer, -1 for the previous.
+Return nil when there is none."
+  (let* ((spot (aref spots i))
+         (layer (plist-get spot :layer))
+         (series (plist-get spot :series))
+         (target nil) (best nil))
+    (cl-loop for s across spots
+             for n = (plist-get s :series)
+             when (and (eql (plist-get s :layer) layer)
+                       (if (> dir 0) (> n series) (< n series))
+                       (or (null target) (if (> dir 0) (< n target) (> n target))))
+             do (setq target n))
+    (when target
+      (cl-loop for s across spots for j from 0
+               when (and (eql (plist-get s :layer) layer) (eql (plist-get s :series) target)
+                         (or (null best)
+                             (< (abs (- (plist-get s :x) (plist-get spot :x)))
+                                (abs (- (plist-get (aref spots best) :x) (plist-get spot :x))))))
+               do (setq best j)))
+    best))
+
+(defun a2ui-emacs--chart-commands (surface c scope fkey spots)
+  "Return (KEYMAP . RET-COMMAND) for Chart C on SURFACE in SCOPE.
+FKEY is where its focus is kept and SPOTS, a vector, its hotspots."
+  (let* ((n (length spots))
+         (focus (lambda () (a2ui-emacs--chart-focus surface fkey n)))
+         (show (lambda (i) (message "%s" (plist-get (aref spots i) :echo))))
+         (go (lambda (i)
+               (when (> n 0)
+                 (let ((i (a2ui-emacs--clamp 0 (1- n) i)))
+                   (a2ui-vui-set-local surface fkey i)
+                   (funcall show i)))))
+         (step (lambda (delta)
+                 (let ((f (funcall focus)))
+                   (funcall go (cond (f (+ f delta)) ((> delta 0) 0) (t (1- n)))))))
+         (across (lambda (dir)
+                   (let ((f (funcall focus)))
+                     (if-let* ((j (and f (a2ui-emacs--chart-across spots f dir))))
+                         (funcall go j)
+                       (funcall step dir)))))
+         (click (lambda (event)
+                  (interactive "e")
+                  (let* ((xy (posn-object-x-y (event-start event)))
+                         (i (and xy (a2ui-chart-hit spots (car xy) (cdr xy)))))
+                    (when i
+                      (funcall go i)
+                      (a2ui-emacs--chart-act surface c scope (aref spots i))))))
+         (ret (lambda ()
+                (if-let* ((f (funcall focus)))
+                    (progn (funcall show f)
+                           (a2ui-emacs--chart-act surface c scope (aref spots f)))
+                  (funcall go 0))))
+         (map (define-keymap
+                "n" (lambda () (interactive) (funcall step 1))
+                "<right>" (lambda () (interactive) (funcall step 1))
+                "p" (lambda () (interactive) (funcall step -1))
+                "<left>" (lambda () (interactive) (funcall step -1))
+                "<down>" (lambda () (interactive) (funcall across 1))
+                "<up>" (lambda () (interactive) (funcall across -1))
+                "<home>" (lambda () (interactive) (funcall go 0))
+                "<end>" (lambda () (interactive) (funcall go (1- n)))
+                "?" (lambda () (interactive) (when-let* ((f (funcall focus))) (funcall show f)))
+                ;; A click hit-tests the image, so clicks between marks do nothing.
+                "<down-mouse-1>" #'ignore
+                "<mouse-1>" click)))
+    (define-key map [a2ui-chart down-mouse-1] #'ignore)
+    (define-key map [a2ui-chart mouse-1] click)
+    (cons map ret)))
+
+(defun a2ui-emacs--chart-picture (state scene focus)
+  "Return (IMAGE . HASH) of STATE's SCENE with datum FOCUS outlined.
+The image is made again only when the scene or focus changed."
+  (unless (and (a2ui-emacs--chart-image state)
+               (eq (a2ui-emacs--chart-image-scene state) scene)
+               (eql (a2ui-emacs--chart-image-focus state) focus))
+    (let ((svg (a2ui-chart-svg-string (a2ui-chart-svg scene focus)))
+          (map (a2ui-chart-image-map (plist-get scene :hotspots))))
+      (setf (a2ui-emacs--chart-image state)
+            ;; :scale 1 and no size: the SVG is already in device pixels,
+            ;; so the map's coordinates are the image's, and the original
+            ;; map is the same (Emacs 30 would otherwise measure the image,
+            ;; which needs a graphical frame).
+            (create-image svg 'svg t :scale 1 :ascent 'center
+                          :map map :original-map (copy-tree map))
+            (a2ui-emacs--chart-image-scene state) scene
+            (a2ui-emacs--chart-image-focus state) focus
+            (a2ui-emacs--chart-image-hash state) (sxhash-equal svg))))
+  (cons (a2ui-emacs--chart-image state) (a2ui-emacs--chart-image-hash state)))
+
+(defun a2ui-emacs--chart-graphic (c surface scope state scene title)
+  "Return the vnode showing SCENE of Chart C on SURFACE in SCOPE as an image.
+STATE is the chart's state and TITLE its title or nil."
+  (let* ((key (a2ui-vui-key c scope))
+         (fkey (concat key "/focus"))
+         (spots (vconcat (plist-get scene :hotspots)))
+         (focus (a2ui-emacs--chart-focus surface fkey (length spots)))
+         (image (a2ui-emacs--chart-picture state scene focus))
+         (commands (a2ui-emacs--chart-commands surface c scope fkey spots)))
+    (vui-button (propertize (format "[chart %s %s]" (or title "") (cdr image)) 'display (car image))
+      :key key
+      :no-decoration t
+      :face 'default
+      :help-echo nil
+      :keymap (car commands)
+      :on-click (cdr commands))))
+
+(defun a2ui-emacs--chart-text (c surface scope scene title)
+  "Return the vnode showing SCENE of Chart C on SURFACE in SCOPE as text.
+This is for frames that cannot show SVG: TITLE in bold, a Sparkline
+for one uncoloured line, and a table of the data as drawn."
+  (let* ((key (a2ui-vui-key c scope))
+         (spots (plist-get scene :hotspots))
+         (columns (plist-get scene :columns))
+         (spark (plist-get scene :sparkline))
+         (action (gethash "action" c))
+         (shown (seq-take spots a2ui-chart-fallback-rows))
+         (more (- (length spots) (length shown))))
+    (apply
+     #'vui-vstack
+     (delq nil
+           (append
+            (list
+             (and title (not (string-empty-p title)) (vui-text title :face 'bold))
+             (and spark (vui-hstack (vui-text (car spark))
+                                    (vui-text (a2ui-emacs-sparkline (vconcat (cdr spark))))))
+             (if (and columns spots)
+                 (vui-table
+                  :key key
+                  :columns (mapcar (lambda (col) (list :header (cdr col))) columns)
+                  :rows
+                  (cl-loop
+                   for spot in shown for index from 0
+                   collect
+                   (let ((spot spot) (i index))
+                     (cl-loop
+                      for col in columns for first = t then nil
+                      for text = (or (cdr (assoc (car col) (plist-get spot :cells))) "")
+                      collect (if (and first action)
+                                  (vui-button (if (string-empty-p text) "·" text)
+                                    :key (format "%s/row/%d" key i)
+                                    :no-decoration t
+                                    :face 'a2ui-link
+                                    :on-click (lambda () (a2ui-emacs--chart-act surface c scope spot)))
+                                text)))))
+               (vui-text "No data to draw" :face 'shadow))
+             (and (> more 0) (vui-text (format "… and %d more rows" more) :face 'shadow)))
+            (mapcar (lambda (caption) (vui-text caption :face 'shadow))
+                    (plist-get scene :captions)))))))
+
+(defun a2ui-emacs--chart-size (c surface scope spec graphical)
+  "Return (WIDTH HEIGHT FONT-SIZE DEFAULT-WIDTH) for Chart C on SURFACE in SCOPE.
+The props win over SPEC's width and height.  Sizes are device pixels
+when GRAPHICAL; text is laid out at a fixed size.  DEFAULT-WIDTH is
+non-nil when the chart fits its window."
+  (let* ((width (or (a2ui-emacs--number-prop c "width" surface scope)
+                    (and (numberp (gethash "width" spec)) (gethash "width" spec))))
+         (height (or (a2ui-emacs--number-prop c "height" surface scope)
+                     (and (numberp (gethash "height" spec)) (gethash "height" spec))))
+         (w (a2ui-emacs--clamp 100 2000 (or width (a2ui-emacs--chart-default-width))))
+         (h (a2ui-emacs--clamp 80 1500 (or height (a2ui-emacs--clamp 160 400 (/ w 2.0)))))
+         (scale (if graphical (image-compute-scaling-factor image-scaling-factor) 1)))
+    (if graphical
+        (list (round (* w scale)) (round (* h scale))
+              (max 6 (round (* 0.8 (default-font-height) scale)))
+              (null width))
+      (list 800 400 11 nil))))
+
+(a2ui-define-component emacs "Chart" (c surface scope)
+  (let* ((id (gethash "id" c))
+         (spec (gethash "spec" c))
+         (data (a2ui-resolve-prop c "data" surface scope))
+         (title (let ((v (a2ui-resolve-prop c "title" surface scope)))
+                  (if (and v (not (equal v ""))) (a2ui-stringify v) nil)))
+         (values (and (hash-table-p spec) (a2ui-chart--get (a2ui-chart--get spec "data") "values")))
+         (error-at (lambda (message)
+                     (a2ui-report-validation-error surface (format "/components/%s/data" id) message)
+                     (vui-text message :face 'a2ui-error))))
+    (cond
+     ((not (hash-table-p spec)) (vui-text "Chart needs a spec" :face 'a2ui-error))
+     ((and data (not (vectorp data)))
+      (funcall error-at "Chart data must be an array of row objects"))
+     ((and (null data) (not (vectorp values)))
+      (vui-text "Waiting for data…" :face 'shadow))
+     (t
+      (pcase-let* ((graphical (a2ui-emacs-chart-graphical-p))
+                   (`(,w ,h ,fs ,fit) (a2ui-emacs--chart-size c surface scope spec graphical))
+                   (family (and graphical (let ((f (face-attribute 'default :family nil t)))
+                                            (and (stringp f) f))))
+                   (state (a2ui-emacs--chart-state surface (a2ui-vui-key c scope)))
+                   (result (a2ui-emacs--chart-draw
+                            state surface
+                            (list spec data w h fs family title (a2ui-chart-theme) graphical)))
+                   (scene (plist-get result :scene)))
+        (when fit (a2ui-emacs--chart-watch-width surface))
+        (cond
+         ((plist-get result :errors)
+          (let ((errors (plist-get result :errors)))
+            (mapc error-at (cdr errors))
+            (funcall error-at (car errors))))
+         (graphical (a2ui-emacs--chart-graphic c surface scope state scene title))
+         (t (a2ui-emacs--chart-text c surface scope scene
+                                    (or title (a2ui-chart--spec-title spec))))))))))
+
 ;;;; Registration
 
 (a2ui-register-catalog 'emacs
                        :id a2ui-emacs-catalog-id
                        :parent 'basic
                        :schema (expand-file-name "catalogs/emacs/catalog.json" a2ui--directory))
+
+(a2ui-define-validator emacs "Chart" (component path)
+  ;; The whole spec is checked when it arrives, so every error comes
+  ;; back with the render that caused it.
+  (let* ((spec (gethash "spec" component 'absent))
+         (data (gethash "data" component))
+         (problems (unless (eq spec 'absent) (a2ui-chart-validate-spec spec))))
+    (if problems
+        (mapcar (pcase-lambda (`(,p . ,message)) (cons (concat path "/spec" p) message))
+                problems)
+      ;; Literal rows can be checked now too; bound rows when they come.
+      (when (and (vectorp data) (hash-table-p spec))
+        (mapcar (lambda (message) (cons (concat path "/data") message))
+                (a2ui-chart-validate-data spec data))))))
 
 (add-to-list 'a2ui-default-catalogs 'emacs t)
 

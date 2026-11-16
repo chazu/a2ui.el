@@ -55,7 +55,7 @@
 (defcustom a2ui-tools-catalog-in-description nil
   "When non-nil, put the catalog digest in render_a2ui's description.
 The model then never needs to call a2ui_catalog, at the cost of the
-digest (~1,200 tokens) in every request, UI or not."
+digest (~1,300 tokens) in every request, UI or not."
   :type 'boolean
   :group 'a2ui)
 
@@ -226,7 +226,7 @@ Waiters whose caller has gone are dropped."
 ;;;; Tool definitions
 
 (defconst a2ui-tools--render-description
-  "Show the user an interactive surface in their Emacs: forms, tables, diffs, pickers and more, instead of asking in prose.  components is a flat array of A2UI v0.9 components {\"id\", \"component\": Type, ...props}; one has id \"root\"; containers name children by id; a Button's child is a Text id.  Bind values to data with {\"path\": \"/x\"}, in props and action contexts alike.  Rendering a surfaceId again replaces it; use update_a2ui for small changes.  Call a2ui_catalog first for the components.  When the user presses a button you receive \"User performed action ...\" with the resolved context."
+  "Show the user an interactive surface in their Emacs: forms, tables, charts, diffs, pickers and more, instead of asking in prose.  components is a flat array of A2UI v0.9 components {\"id\", \"component\": Type, ...props}; one has id \"root\"; containers name children by id; a Button's child is a Text id.  Bind values to data with {\"path\": \"/x\"}, in props and action contexts alike.  Rendering a surfaceId again replaces it; use update_a2ui for small changes.  Call a2ui_catalog first for the components.  When the user presses a button you receive \"User performed action ...\" with the resolved context."
   "Description of render_a2ui.")
 
 (defun a2ui-tools--schema (properties required)

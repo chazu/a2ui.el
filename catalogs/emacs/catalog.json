@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/chazu/a2ui.el/catalogs/emacs/v0.1",
   "title": "a2ui.el Emacs catalog",
-  "description": "The A2UI v0.9 basic catalog plus Emacs components: Section, Table, Diff, Code, Picker, FileRef, OrgText, Progress and Sparkline.  Prefer them to building the same thing from Rows and Text.  Any component takes visible?:bool, usually bound to data, to show or hide it without sending components again.",
+  "description": "The A2UI v0.9 basic catalog plus Emacs components: Section, Table, Diff, Code, Picker, FileRef, OrgText, Progress, Sparkline and Chart.  Prefer them to building the same thing from Rows and Text.  Any component takes visible?:bool, usually bound to data, to show or hide it without sending components again.",
   "catalogId": "https://github.com/chazu/a2ui.el/catalogs/emacs/v0.1",
   "components": {
     "Text": {
@@ -1212,6 +1212,52 @@
       ],
       "unevaluatedProperties": false
     },
+    "Chart": {
+      "type": "object",
+      "description": "A chart drawn from a subset of Vega-Lite, in the user's theme colours.  Bind data to a path for live updates; clicking a mark sends the action with context.datum.  Shown as a table where images cannot be.",
+      "x-a2ui-digest": "Chart: spec:{mark|layer,encoding,data?,transform?,title?} data?:path|[objects] width?:num height?:num title?:str action?:action  (a chart drawn from a Vega-Lite subset: marks bar|line|area|point|rect|rule; channels x y x2 y2 color size tooltip with field, type, aggregate count|sum|mean|min|max, bin, timeUnit, scale{domain,zero,type}, axis/legend{title}; transform: filter by field only; colours come from the theme; bind data to a path for live updates; clicking a mark sends action with context.datum)",
+      "allOf": [
+        {
+          "$ref": "https://a2ui.org/specification/v0_9/common_types.json#/$defs/ComponentCommon"
+        },
+        {
+          "$ref": "#/$defs/CatalogComponentCommon"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "component": {
+              "const": "Chart"
+            },
+            "spec": {
+              "type": "object",
+              "description": "A Vega-Lite subset: mark or layer, encoding, data.values, filter transforms, title."
+            },
+            "data": {
+              "$ref": "https://a2ui.org/specification/v0_9/common_types.json#/$defs/DynamicValue",
+              "description": "An array of row objects, usually {\"path\": ...}; it wins over spec.data.values."
+            },
+            "width": {
+              "$ref": "https://a2ui.org/specification/v0_9/common_types.json#/$defs/DynamicNumber"
+            },
+            "height": {
+              "$ref": "https://a2ui.org/specification/v0_9/common_types.json#/$defs/DynamicNumber"
+            },
+            "title": {
+              "$ref": "https://a2ui.org/specification/v0_9/common_types.json#/$defs/DynamicString"
+            },
+            "action": {
+              "$ref": "https://a2ui.org/specification/v0_9/common_types.json#/$defs/Action"
+            }
+          },
+          "required": [
+            "component",
+            "spec"
+          ]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
     "Code": {
       "type": "object",
       "description": "Source code fontified with the language's major mode.",
@@ -1977,6 +2023,9 @@
         },
         {
           "$ref": "#/components/Sparkline"
+        },
+        {
+          "$ref": "#/components/Chart"
         },
         {
           "$ref": "#/components/Code"

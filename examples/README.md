@@ -71,6 +71,19 @@ This is a2ui.el's own release form:
 
 The form is also saved, with its data cleared, as [`.a2ui/release.json`](../.a2ui/release.json). An agent working in this repository finds it with `list_a2ui`. Ask it to *"bring back the release checklist"*, and it recalls the form and fills it in from `git log`, as the GIF shows. Passing `data` to `recall_a2ui` does both in one call. `scripts/save-release-ui.el` rebuilds the saved file from the example.
 
+## A live chart
+
+```elisp
+(load "/path/to/a2ui.el/examples/live-chart.el")
+M-x a2ui-example-live-chart
+```
+
+A scripted agent runs a simulated load test against three pods and charts it as it goes. It sends its components once: a Chart of p95 latency by pod, with the latency objective drawn as a rule, and a bar Chart of errors summed by pod. Both are bound to the data model. After that it only appends rows, one `updateDataModel` per pod twice a second, and the charts redraw as the data arrives. However fast the rows come, a chart redraws at most `a2ui-chart-max-redraws-per-second` times a second, and always ends on the latest data. Partway through, pod-b's cache fills and its latency climbs past the objective.
+
+Click a point, or move to it with `n` and `p` (`<up>` and `<down>` change pod) and press RET. The chart sends `inspect` with that point's row as `context.datum`, and the agent answers below the chart. In a terminal, where SVG can't show, each chart is a table (with a sparkline for a single line), and RET on a row's first cell does the same.
+
+There is no GIF: the recorder runs in batch Emacs, which draws the text form.
+
 ## A code review
 
 ![An agent's review surface: a blocked Merge, a folded section, a picker, then the action sent](../docs/demo.gif)
