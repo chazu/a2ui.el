@@ -920,6 +920,194 @@ and pixels, the frame SVG, and the label with the spec's id taken out."
   (let ((raster (a2ui-raster-create 4 3 #xFF102030)))
     (a2ui-emacs--canvas-refresh (a2ui-emacs--canvas-spec raster nil))))
 
+;;;; Pixel sparklines
+
+(defmacro a2ui-emacs-test--with-sparklines (&rest body)
+  "Run BODY with sparklines drawn in pixels and canvas images stubbed in.
+A character is 2 by 5 pixels, the ink is 1 (2 in a tone) over 0, and
+`a2ui-emacs-test--refreshed' collects the specs refreshed.
+`a2ui-emacs-test--canvas' says whether canvas is available."
+  (declare (indent 0))
+  `(let ((a2ui-emacs-test--refreshed nil)
+         (a2ui-emacs-test--canvas t)
+         (a2ui-emacs-sparkline-style 'pixels))
+     (cl-letf (((symbol-function 'a2ui-emacs-canvas-p) (lambda () a2ui-emacs-test--canvas))
+               ((symbol-function 'a2ui-emacs--canvas-refresh)
+                (lambda (spec) (push spec a2ui-emacs-test--refreshed)))
+               ((symbol-function 'a2ui-emacs--sparkline-cell) (lambda () '(2 . 5)))
+               ((symbol-function 'a2ui-emacs--sparkline-colours)
+                (lambda (face) (cons (if face 2 1) 0))))
+       ,@body)))
+
+(defun a2ui-emacs-test--picture (raster)
+  "Return RASTER as rows of `.' (0), `#' (1) and `o' (2)."
+  (let ((w (a2ui-raster-width raster)) (pixels (a2ui-raster-pixels raster)))
+    (mapconcat (lambda (y)
+                 (apply #'string
+                        (cl-loop for x below w
+                                 collect (pcase (aref pixels (+ x (* y w))) (0 ?.) (1 ?#) (2 ?o) (_ ??)))))
+               (number-sequence 0 (1- (a2ui-raster-height raster)))
+               "\n")))
+
+(defun a2ui-emacs-test--sparkline-canvases ()
+  "Return the canvas specs displayed in this buffer, in order."
+  (let ((pos (point-min)) (out nil))
+    (while (< pos (point-max))
+      (let ((display (get-text-property pos 'display))
+            (next (next-single-property-change pos 'display nil (point-max))))
+        (when (eq (plist-get (cdr-safe display) :type) 'canvas) (push display out))
+        (setq pos next)))
+    (nreverse out)))
+
+(defun a2ui-emacs-test--sparkline-echo (spec)
+  "Return the help text of the label displaying SPEC in this buffer."
+  (let ((pos (text-property-any (point-min) (point-max) 'display spec)))
+    (should pos)
+    (funcall (get-text-property pos 'help-echo) nil (current-buffer) pos)))
+
+(ert-deftest a2ui-emacs-sparkline-paint ()
+  ;; Five values on 10 by 5 pixels: each in the middle of its two
+  ;; columns, 0 at the bottom and 8 at the top, a gap for nil.
+  (let ((raster (a2ui-raster-create 10 5 #xFF123456)))
+    (a2ui-emacs-sparkline-paint raster '(0 4 nil 8 2) nil nil 1 0)
+    (should (equal (a2ui-emacs-test--picture raster)
+                   (string-join '(".......#.."
+                                  "........#."
+                                  "...#....#."
+                                  "..#......#"
+                                  ".#........")
+                                "\n")))
+    ;; Equal values are half way up; a value between gaps is a dot.
+    (a2ui-emacs-sparkline-paint raster '(3 nil 3 nil 3) nil nil 2 0)
+    (should (equal (a2ui-emacs-test--picture raster)
+                   (string-join '(".........."
+                                  ".........."
+                                  ".o...o...o"
+                                  ".........."
+                                  "..........")
+                                "\n")))
+    ;; LO and HI clamp; no numbers is blank.
+    (a2ui-emacs-sparkline-paint raster '(-5 20) 0 10 1 0)
+    (should (equal (aref (a2ui-raster-pixels raster) (+ 2 (* 4 10))) 1))
+    (should (equal (aref (a2ui-raster-pixels raster) 7) 1))
+    (a2ui-emacs-sparkline-paint raster '(nil nil) nil nil 1 0)
+    (should (cl-every #'zerop (a2ui-raster-pixels raster)))))
+
+(ert-deftest a2ui-emacs-sparkline-pixels ()
+  ;; With `pixels', a Sparkline is one canvas, a character per value
+  ;; (at least 8) wide; new values repaint it under the same label.
+  (a2ui-emacs-test--with-sparklines
+    (a2ui-vui-test--with-surface (session buffer (a2ui-vui-test--surface-messages
+                                                  "[{\"id\":\"root\",\"component\":\"Sparkline\",\"label\":\"CPU\",\"values\":{\"path\":\"/v\"}}]"
+                                                  "{\"v\":[0,4,null,8,2]}"
+                                                  a2ui-emacs-catalog-id))
+      (let* ((surface (a2ui-session-surface session "s"))
+             (canvases (a2ui-emacs-test--sparkline-canvases))
+             (spec (car canvases))
+             (state (gethash "root@" (gethash surface a2ui-emacs--sparklines)))
+             (raster (a2ui-emacs--spark-raster state))
+             (text (a2ui-vui-test--text buffer)))
+        (should (= (length canvases) 1))
+        (should (eq spec (a2ui-emacs--spark-spec state)))
+        (should (equal (plist-get (cdr spec) :scale) 1))
+        (should (eq (plist-get (cdr spec) :data) (a2ui-raster-pixels raster)))
+        (should (= (a2ui-raster-width raster) 16))
+        (should (= (a2ui-raster-height raster) 5))
+        (should (= (length (a2ui-emacs--spark-label state)) 8))
+        (should (string-search "CPU" text))
+        (should-not (string-search "▁" text))
+        (should (equal (a2ui-emacs-test--picture raster)
+                       (string-join '("...........#...."
+                                      "............#..."
+                                      "....#........#.."
+                                      "..##..........#."
+                                      ".#..............")
+                                    "\n")))
+        (should (equal a2ui-emacs-test--refreshed (list spec)))
+        (should (equal (a2ui-emacs-test--sparkline-echo spec) "first 0, last 2, min 0, max 8"))
+        ;; New values: the same spec, raster and text, repainted.
+        (setq a2ui-emacs-test--refreshed nil)
+        (a2ui-set surface "/v" (a2ui-json-parse "[8,6,4,2,0]"))
+        (a2ui-vui-test--settle buffer)
+        (should (equal (a2ui-emacs-test--sparkline-canvases) (list spec)))
+        (should (eq (car (a2ui-emacs-test--sparkline-canvases)) spec))
+        (should (eq (a2ui-emacs--spark-raster state) raster))
+        (should (equal (a2ui-vui-test--text buffer) text))
+        (should (equal a2ui-emacs-test--refreshed (list spec)))
+        (should (= (aref (a2ui-raster-pixels raster) 1) 1))
+        (should (equal (a2ui-emacs-test--sparkline-echo spec) "first 8, last 0, min 0, max 8"))
+        ;; The same values again draw nothing.
+        (setq a2ui-emacs-test--refreshed nil)
+        (a2ui-vui-refresh surface)
+        (a2ui-vui-test--settle buffer)
+        (should-not a2ui-emacs-test--refreshed)
+        ;; More values than columns: a wider canvas, a new spec and label.
+        (a2ui-set surface "/v" (a2ui-json-parse "[1,2,3,4,5,6,7,8,9,10]"))
+        (a2ui-vui-test--settle buffer)
+        (let ((new (a2ui-emacs-test--sparkline-canvases)))
+          (should (= (length new) 1))
+          (should-not (eq (car new) spec))
+          (should (= (plist-get (cdr (car new)) :data-width) 20))
+          (should (= (length (a2ui-emacs--spark-label state)) 10)))))))
+
+(ert-deftest a2ui-emacs-sparkline-pixels-tone-and-fallback ()
+  ;; The tone colours the line; without canvas, or with the default
+  ;; style, a Sparkline is text.
+  (a2ui-emacs-test--with-sparklines
+    (let ((messages (a2ui-vui-test--surface-messages
+                     "[{\"id\":\"root\",\"component\":\"Sparkline\",\"tone\":\"error\",\"values\":[1,2,null,3]}]"
+                     nil a2ui-emacs-catalog-id)))
+      (a2ui-vui-test--with-surface (session buffer messages)
+        (let ((canvases (a2ui-emacs-test--sparkline-canvases)))
+          (should (= (length canvases) 1))
+          (should (memq 2 (append (plist-get (cdr (car canvases)) :data) nil)))
+          (should-not (memq 1 (append (plist-get (cdr (car canvases)) :data) nil)))))
+      (setq a2ui-emacs-test--canvas nil a2ui-emacs-test--refreshed nil)
+      (a2ui-vui-test--with-surface (session buffer messages)
+        (should (string-search "▁▅ █" (a2ui-vui-test--text buffer)))
+        (should-not (a2ui-emacs-test--sparkline-canvases)))
+      (setq a2ui-emacs-test--canvas t a2ui-emacs-sparkline-style 'text)
+      (a2ui-vui-test--with-surface (session buffer messages)
+        (should (string-search "▁▅ █" (a2ui-vui-test--text buffer)))
+        (should-not (a2ui-emacs-test--sparkline-canvases)))
+      (should-not a2ui-emacs-test--refreshed))))
+
+(ert-deftest a2ui-emacs-sparkline-pixels-table ()
+  ;; A 50-row table updating once a second keeps its text: each cell
+  ;; keeps its canvas, which is repainted.
+  (a2ui-emacs-test--with-sparklines
+    (cl-flet ((data (tick)
+                (format "{\"r\":[%s]}"
+                        (mapconcat (lambda (i)
+                                     (format "{\"pod\":\"pod-%d\",\"trend\":[%s]}" i
+                                             (mapconcat (lambda (j) (number-to-string (% (* (+ i j tick) 7) 11)))
+                                                        (number-sequence 0 9) ",")))
+                                   (number-sequence 1 50) ","))))
+      (a2ui-vui-test--with-surface (session buffer (a2ui-vui-test--surface-messages
+                                                    "[{\"id\":\"root\",\"component\":\"Table\",\"rows\":{\"path\":\"/r\"},\"selectable\":\"single\",\"selection\":{\"path\":\"/sel\"},\"rowKey\":\"pod\",\"columns\":[{\"label\":\"Pod\",\"key\":\"pod\"},{\"label\":\"Trend\",\"key\":\"trend\",\"display\":\"sparkline\",\"min\":0,\"max\":10}]}]"
+                                                    (data 0)
+                                                    a2ui-emacs-catalog-id))
+        (let* ((surface (a2ui-session-surface session "s"))
+               (specs (a2ui-emacs-test--sparkline-canvases))
+               (text (a2ui-vui-test--text buffer))
+               (pixels (mapcar (lambda (s) (copy-sequence (plist-get (cdr s) :data))) specs)))
+          (should (= (length specs) 50))
+          (should (= (length (delete-dups (copy-sequence specs))) 50))
+          (should (= (length a2ui-emacs-test--refreshed) 50))
+          (dolist (tick '(1 2 3))
+            (setq a2ui-emacs-test--refreshed nil)
+            (a2ui-set surface "/r" (gethash "r" (a2ui-json-parse (data tick))))
+            (a2ui-vui-test--settle buffer)
+            (should (equal (a2ui-vui-test--text buffer) text))
+            (should (equal (a2ui-emacs-test--sparkline-canvases) specs))
+            (should (cl-every #'eq (a2ui-emacs-test--sparkline-canvases) specs))
+            (should (= (length a2ui-emacs-test--refreshed) 50)))
+          (should-not (equal (mapcar (lambda (s) (plist-get (cdr s) :data)) specs) pixels))
+          ;; A selected row keeps its canvas.
+          (a2ui-set surface "/sel" "pod-3")
+          (a2ui-vui-test--settle buffer)
+          (should (cl-every #'eq (a2ui-emacs-test--sparkline-canvases) specs)))))))
+
 ;;;; Diagram
 
 (defconst a2ui-emacs-test--diagram-svg
