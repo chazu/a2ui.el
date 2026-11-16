@@ -454,7 +454,7 @@ Completing the design (after host integrations):
 
 ## Charts, diagrams, schema interrupts, shared state and AG-UI tools
 
-Nov 15, 2026 · spec for the next stories. Schema interrupts (part 3) and the external waits of the groundwork are built; see [Built](#schema-interrupts-built). The rest is not built yet.
+Nov 15, 2026 · spec for the next stories. Schema interrupts (part 3) and the external waits of the groundwork are built; see [Built](#schema-interrupts-built). So are the AG-UI frontend tools (part 5); see [Built](#ag-ui-frontend-tools-built). The rest is not built yet.
 
 This section specifies five additions. Later stories implement exactly what it says. Each part gives the JSON shapes, what is supported and what is refused, the error the agent receives, and the limits and fallbacks. Where it disagrees with an earlier section, this section wins.
 
@@ -1111,6 +1111,18 @@ The definitions in item 2 come from `(a2ui-tools-specs HOST NAMES)`. They are th
 Otherwise the client waits for the user, as it does after a render. Rendering, updating, saving and recalling are things the model does for the user, and the user's next action is what moves the thread on.
 
 Recalled surfaces belong to the agent's session, so their buttons start runs like any other surface's. The library directory is the session's directory, the `default-directory` when the agent was connected. The render guide gains: `update_a2ui changes part of a surface; save_a2ui, list_a2ui and recall_a2ui keep named UIs across conversations. They run in Emacs and answer at once.` README's sentence "AG-UI currently exposes only its existing render tool" changes with that story.
+
+#### AG-UI frontend tools: built
+
+Nov 15, 2026. Built as specified above, in `a2ui-agui.el` (`a2ui-agui--tools`, `a2ui-agui--run-tool`) and `a2ui-tools.el` (`a2ui-tools-host-create :session`). Where the spec left a choice open, or the code differs:
+
+- **Host.** The agent struct has a `host` slot, made in `a2ui-agui-create` over the agent's session. The session's directory is the `default-directory` at creation, so that is where the library is found.
+- **Order.** `a2ui-agui--local-tools` gives the names in the spec's order, those of `a2ui-agui-tools` and then `a2ui_catalog` when `a2ui-agui-catalog-detail` is nil. Each definition is `(a2ui-tools-specs HOST (list NAME))`, so `a2ui-tools-specs`' own order (catalog before save) doesn't leak. A call is run in Emacs only when its tool is declared now; any other name is left to the agent.
+- **Guide.** The sentence is appended to the render guide only while `a2ui-agui-tools` is non-nil.
+- **Results.** A call keeps its result as `:result` and is marked `:answered`. `a2ui-agui--answer-pending` answers any ended, unanswered call that has a `:result`, before a render's own answer. A MESSAGES_SNAPSHOT that holds the call but not its answer clears `:answered`, so the result is added again; one that drops the call too leaves it answered, so no orphan result is sent. Arguments that are JSON but not an object are an error too: `{"status": "error", "error": "NAME arguments: arguments must be an object"}`.
+- **Reserved ids.** A `render_a2ui` with a reserved `surfaceId` applies nothing and keeps the error as its `:result`, answered before the next run like any render. Operations in `a2ui_operations` or `messages` arguments are not checked.
+- **Follow-up runs.** The agent's `run-tools` slot lists `(NAME . FAILED)` for the calls run in Emacs during the current run; `a2ui-agui-run` clears it. A result is failed when its status is `invalid` or `error`. After `list_a2ui` the next run starts without counting a retry; after a failure it counts one, shared with renders. The status line reads `[sending errors back to the agent]` (it read `render errors`).
+- **Tests** (`test/a2ui-agui-test.el`): the declared tools per `a2ui-agui-catalog-detail` and `a2ui-agui-tools`, compared with `a2ui-tools-specs`; render, update, save and catalog in one run with their results in the next RunAgentInput; the follow-up after `list_a2ui`; recall into the agent's session; handler errors, unparsable arguments and reserved ids answered as errors, with the retry limit; a reserved render; and a snapshot that drops a result. Validation against the AG-UI 1.0 schema is not added.
 
 ### Catalog digest
 

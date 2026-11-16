@@ -304,6 +304,194 @@ fixture files FIXTURES, fed in small chunks."
             (should (a2ui-surface-component (a2ui-session-surface (a2ui-agui-agent-session agent) "s") "root"))))
       (delete-directory dir t))))
 
+;;;; Frontend tools run in Emacs
+
+(defun a2ui-agui-test--tool-stream (&rest calls)
+  "Return an SSE run making CALLS, each (ID NAME ARGS-JSON), in one message."
+  (mapconcat (lambda (e) (concat "data: " e "\n\n"))
+             (append
+              (list "{\"type\":\"RUN_STARTED\",\"threadId\":\"t\",\"runId\":\"r\"}")
+              (mapcan (pcase-lambda (`(,id ,name ,args))
+                        (list (format "{\"type\":\"TOOL_CALL_START\",\"toolCallId\":%S,\"toolCallName\":%S,\"parentMessageId\":\"p-%s\"}"
+                                      id name (car (car calls)))
+                              (format "{\"type\":\"TOOL_CALL_ARGS\",\"toolCallId\":%S,\"delta\":%S}" id args)
+                              (format "{\"type\":\"TOOL_CALL_END\",\"toolCallId\":%S}" id)))
+                      calls)
+              (list "{\"type\":\"RUN_FINISHED\",\"threadId\":\"t\",\"runId\":\"r\"}"))
+             ""))
+
+(defmacro a2ui-agui-test--with-tools (spec &rest body)
+  "Run BODY with an agent whose runs replay the SSE strings STREAMS.
+SPEC is (AGENT STREAMS).  The agent's library is a fresh directory."
+  (declare (indent 1))
+  (let ((dir (make-symbol "dir")) (names (make-symbol "names")))
+    `(let* ((,dir (make-temp-file "a2ui-agui-tools" t))
+            (a2ui-library-directory (expand-file-name "lib" ,dir))
+            (default-directory (file-name-as-directory ,dir))
+            (a2ui-default-catalogs '(basic))
+            (,names (let ((i 0))
+                      (mapcar (lambda (stream)
+                                (when stream
+                                  (let ((name (format "%d.sse" (cl-incf i))))
+                                    (with-temp-file (expand-file-name name ,dir) (insert stream))
+                                    name)))
+                              ,(nth 1 spec)))))
+       (unwind-protect
+           (let ((a2ui-agui-test--dir ,dir))
+             (a2ui-agui-test--with-agent (,(car spec) ,names)
+               ,@body))
+         (delete-directory ,dir t)))))
+
+(defun a2ui-agui-test--result (input call-id)
+  "Return the parsed result of CALL-ID in INPUT's messages, or nil."
+  (when-let* ((m (seq-find (lambda (m) (equal (gethash "toolCallId" m) call-id))
+                           (gethash "messages" input))))
+    (a2ui-json-parse (gethash "content" m))))
+
+(defconst a2ui-agui-test--hello
+  "{\"surfaceId\":\"s\",\"components\":[{\"id\":\"root\",\"component\":\"Text\",\"text\":{\"path\":\"/msg\"}}],\"data\":{\"msg\":\"hello\"}}")
+
+(ert-deftest a2ui-agui-tools-declared ()
+  (a2ui-agui-test--with-agent (agent nil)
+    (let* ((tools (gethash "tools" (a2ui-agui-run-input agent)))
+           (specs (a2ui-tools-specs (a2ui-agui-agent-host agent))))
+      (should (equal (mapcar (lambda (tool) (gethash "name" tool)) tools)
+                     '("render_a2ui" "update_a2ui" "save_a2ui" "list_a2ui" "recall_a2ui" "a2ui_catalog")))
+      ;; The very definitions other hosts get.
+      (seq-doseq (tool (seq-drop tools 1))
+        (let ((spec (seq-find (lambda (s) (equal (plist-get s :name) (gethash "name" tool))) specs)))
+          (should (equal (gethash "description" tool) (plist-get spec :description)))
+          (should (equal (a2ui-json-encode (gethash "parameters" tool))
+                         (a2ui-json-encode (plist-get spec :parameters))))))
+      (should (string-search "save_a2ui, list_a2ui and recall_a2ui"
+                             (gethash "value" (aref (a2ui-agui--context agent) 1)))))
+    ;; The catalog is in the context, so its tool is left out.
+    (let ((a2ui-agui-catalog-detail 'digest))
+      (should (equal (mapcar (lambda (tool) (gethash "name" tool))
+                             (gethash "tools" (a2ui-agui-run-input agent)))
+                     '("render_a2ui" "update_a2ui" "save_a2ui" "list_a2ui" "recall_a2ui"))))
+    (let ((a2ui-agui-tools '("list_a2ui")) (a2ui-agui-catalog-detail 'schema))
+      (should (equal (mapcar (lambda (tool) (gethash "name" tool))
+                             (gethash "tools" (a2ui-agui-run-input agent)))
+                     '("render_a2ui" "list_a2ui"))))))
+
+(ert-deftest a2ui-agui-tools-run-in-emacs ()
+  (a2ui-agui-test--with-tools
+      (agent (list
+              ;; Several calls in one run: render, update, save, catalog.
+              (a2ui-agui-test--tool-stream
+               (list "c1" "render_a2ui" a2ui-agui-test--hello)
+               (list "c2" "update_a2ui" "{\"surfaceId\":\"s\",\"data\":[{\"path\":\"/msg\",\"value\":\"updated\"}]}")
+               (list "c3" "save_a2ui" "{\"surfaceId\":\"s\",\"name\":\"greet\",\"description\":\"A greeting\"}")
+               (list "c4" "a2ui_catalog" ""))
+              (a2ui-agui-test--tool-stream (list "c5" "list_a2ui" ""))
+              ;; The follow-up run after list_a2ui.
+              (a2ui-agui-test--tool-stream
+               (list "c6" "recall_a2ui" "{\"name\":\"greet\",\"surfaceId\":\"s2\",\"data\":{\"msg\":\"recalled\"}}"))
+              nil))
+    (let ((session (a2ui-agui-agent-session agent)))
+      (a2ui-agui-send-message agent "draw")
+      ;; Rendering, updating and saving wait for the user.
+      (should (= 1 (length a2ui-agui-test--inputs)))
+      (should (equal (a2ui-get (a2ui-session-surface session "s") "/msg") "updated"))
+      (should (file-exists-p (expand-file-name "greet.json" a2ui-library-directory)))
+      ;; The tools' results are in the history already, the render's not yet.
+      (should (equal (mapcar (lambda (m) (gethash "toolCallId" m))
+                             (seq-filter (lambda (m) (equal (gethash "role" m) "tool"))
+                                         (a2ui-agui-agent-messages agent)))
+                     '("c2" "c3" "c4")))
+      (a2ui-agui-send-message agent "what is saved?")
+      (let ((input (car (last a2ui-agui-test--inputs 2))))
+        (should (equal (a2ui-agui-test--roles input) '("user" "assistant" "tool" "tool" "tool" "tool" "user")))
+        ;; Every call is answered after the assistant message making them.
+        (should (equal (mapcar (lambda (m) (gethash "toolCallId" m)) (seq-subseq (gethash "messages" input) 2 6))
+                       '("c2" "c3" "c4" "c1")))
+        (should (equal (gethash "status" (a2ui-agui-test--result input "c1")) "rendered"))
+        (should (equal (a2ui-json-encode (a2ui-agui-test--result input "c2"))
+                       "{\"status\":\"shown\",\"surfaceId\":\"s\"}"))
+        (let ((saved (a2ui-agui-test--result input "c3")))
+          (should (equal (gethash "status" saved) "saved"))
+          (should (equal (gethash "name" saved) "greet")))
+        (should (string-search "Text"
+                               (gethash "content" (seq-find (lambda (m) (equal (gethash "toolCallId" m) "c4"))
+                                                            (gethash "messages" input))))))
+      ;; list_a2ui starts a follow-up run carrying its result.
+      (should (= 3 (length a2ui-agui-test--inputs)))
+      (let ((listed (a2ui-agui-test--result (a2ui-agui-test--last-input) "c5")))
+        (should (equal (gethash "status" listed) "ok"))
+        (should (equal (a2ui-json-encode (gethash "uis" listed))
+                       "[{\"name\":\"greet\",\"description\":\"A greeting\"}]")))
+      ;; recall_a2ui drew the saved surface in the agent's session.
+      (let ((recalled (a2ui-session-surface session "s2")))
+        (should recalled)
+        (should (eq (a2ui-surface-session recalled) session))
+        (should (equal (a2ui-get recalled "/msg") "recalled"))
+        (should (a2ui-surface-component recalled "root")))
+      (should (= 3 (length a2ui-agui-test--inputs)))
+      (a2ui-agui-send-message agent "thanks")
+      (should (equal (a2ui-json-encode (a2ui-agui-test--result (a2ui-agui-test--last-input) "c6"))
+                     "{\"status\":\"shown\",\"surfaceId\":\"s2\"}")))))
+
+(ert-deftest a2ui-agui-tools-errors-go-back ()
+  (a2ui-agui-test--with-tools
+      (agent (list
+              (a2ui-agui-test--tool-stream
+               (list "e1" "update_a2ui" "{\"surfaceId\":\"nowhere\",\"data\":[{\"path\":\"/x\",\"value\":1}]}")
+               (list "e2" "recall_a2ui" "{\"name\":\"missing\"}")
+               (list "e3" "save_a2ui" "{\"surfaceId\":")
+               (list "e4" "update_a2ui" "{\"surfaceId\":\"a2ui-agui-state\",\"data\":[]}"))
+              (a2ui-agui-test--tool-stream
+               (list "e5" "render_a2ui" a2ui-agui-test--hello)
+               (list "e6" "update_a2ui" "{\"surfaceId\":\"s\",\"components\":[{\"id\":\"root\",\"component\":\"Blink\"}]}"))
+              (a2ui-agui-test--tool-stream
+               (list "e7" "update_a2ui" "{\"surfaceId\":\"s\",\"components\":[{\"id\":\"root\",\"component\":\"Blink\"}]}"))
+              nil))
+    (a2ui-agui-send-message agent "go")
+    ;; Failures go straight back, up to `a2ui-agui-render-retries' times.
+    (should (= 3 (length a2ui-agui-test--inputs)))
+    (let ((input (nth 1 a2ui-agui-test--inputs)))
+      (should (equal (gethash "status" (a2ui-agui-test--result input "e1")) "invalid"))
+      (let ((recall (a2ui-agui-test--result input "e2")))
+        (should (equal (gethash "status" recall) "error"))
+        (should (stringp (gethash "error" recall))))
+      (let ((save (a2ui-agui-test--result input "e3")))
+        (should (equal (gethash "status" save) "error"))
+        (should (string-prefix-p "save_a2ui arguments: " (gethash "error" save))))
+      (should (equal (a2ui-json-encode (a2ui-agui-test--result input "e4"))
+                     "{\"status\":\"error\",\"error\":\"Surface ids starting a2ui-agui- are reserved for the client\"}")))
+    ;; A component the catalog lacks is reported by the handler.
+    (let ((update (a2ui-agui-test--result (a2ui-agui-test--last-input) "e6")))
+      (should (equal (gethash "status" update) "invalid"))
+      (should (string-match-p "Blink" (aref (gethash "errors" update) 0))))
+    ;; The third failure waits for the user, and the agent's own
+    ;; messages are not reported as A2UI errors.
+    (should (equal (a2ui-agui-agent-status agent) "idle"))
+    (should (equal (a2ui-json-encode
+                    (gethash "text" (a2ui-surface-component
+                                     (a2ui-session-surface (a2ui-agui-agent-session agent) "s") "root")))
+                   "{\"path\":\"/msg\"}"))))
+
+(ert-deftest a2ui-agui-tools-reserved-render ()
+  (a2ui-agui-test--with-tools
+      (agent (list (a2ui-agui-test--tool-stream
+                    (list "r1" "render_a2ui"
+                          "{\"surfaceId\":\"a2ui-agui-interrupt-x\",\"components\":[{\"id\":\"root\",\"component\":\"Text\",\"text\":\"hi\"}]}"))
+                   nil))
+    (let ((a2ui-agui-render-retries 0))
+      (a2ui-agui-send-message agent "go"))
+    (should-not (a2ui-session-surface (a2ui-agui-agent-session agent) "a2ui-agui-interrupt-x"))
+    (a2ui-agui-send-message agent "again")
+    (should (equal (gethash "status" (a2ui-agui-test--result (a2ui-agui-test--last-input) "r1")) "error"))))
+
+(ert-deftest a2ui-agui-tools-snapshot-keeps-results ()
+  (a2ui-agui-test--with-tools (agent (list nil))
+    (a2ui-agui-test--feed agent (a2ui-agui-test--tool-stream (list "l1" "list_a2ui" "")))
+    ;; A snapshot that has the call but not its answer.
+    (a2ui-agui-test--event agent "{\"type\":\"MESSAGES_SNAPSHOT\",\"messages\":[{\"id\":\"u\",\"role\":\"user\",\"content\":\"hi\"},{\"id\":\"p-l1\",\"role\":\"assistant\",\"toolCalls\":[{\"id\":\"l1\",\"type\":\"function\",\"function\":{\"name\":\"list_a2ui\",\"arguments\":\"\"}}]}]}")
+    (a2ui-agui-send-message agent "more")
+    (should (equal (a2ui-agui-test--roles (a2ui-agui-test--last-input)) '("user" "assistant" "tool" "user")))
+    (should (equal (gethash "status" (a2ui-agui-test--result (a2ui-agui-test--last-input) "l1")) "ok"))))
+
 ;;;; Other events
 
 (ert-deftest a2ui-agui-messages-snapshot ()

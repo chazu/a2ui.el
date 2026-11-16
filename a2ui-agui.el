@@ -37,6 +37,11 @@
 ;;   as the AG-UI A2UI middleware emits them;
 ;; - tool results whose content is {"a2ui_operations": [...]}.
 ;;
+;; The client also declares update_a2ui, save_a2ui, list_a2ui and
+;; recall_a2ui (and a2ui_catalog when no catalog goes in the context),
+;; as `a2ui-tools' defines them.  It runs them itself against the
+;; agent's session and puts each result straight into the history.
+;;
 ;; A user action starts the next run.  By default it is written into
 ;; the history as a `log_a2ui_event' tool call and result, as the
 ;; middleware would; set `a2ui-agui-action-encoding' to
@@ -100,10 +105,19 @@ nil means the session's most capable catalog, the Emacs catalog when
 
 (defcustom a2ui-agui-render-retries 2
   "How many times in a row to send failed renders straight back.
-When a `render_a2ui' call fails validation, the errors are returned
-as its result at once, so the agent can correct itself without the
-user having to act."
+When a `render_a2ui' call fails validation, or a tool of
+`a2ui-agui-tools' fails, the errors are returned as its result at
+once, so the agent can correct itself without the user having to act."
   :type 'natnum)
+
+(defcustom a2ui-agui-tools '("update_a2ui" "save_a2ui" "list_a2ui" "recall_a2ui")
+  "The `a2ui-tools' tools declared to agents beside `render_a2ui'.
+They run in Emacs against the agent's session, and their results go
+into the history at once.  The definitions are those other hosts get
+from `a2ui-tools-specs'.  `a2ui_catalog' is declared as well when
+`a2ui-agui-catalog-detail' is nil."
+  :type '(set (const "update_a2ui") (const "save_a2ui")
+              (const "list_a2ui") (const "recall_a2ui")))
 
 (defvar a2ui-agui-session-functions nil
   "Abnormal hook run with each new agent's A2UI session.
@@ -133,11 +147,15 @@ It returns the process, or nil, and feeds the response to
 (defconst a2ui-agui--interrupt-prefix "a2ui-agui-interrupt-"
   "Prefix of the ids of surfaces showing interrupts.")
 
+(defconst a2ui-agui--reserved-prefix "a2ui-agui-"
+  "Prefix of the surface ids the client keeps for itself.")
+
 ;;;; Agents
 
 (cl-defstruct (a2ui-agui-agent (:constructor a2ui-agui--make) (:copier nil))
   "A connection to one AG-UI agent: a thread and its run state."
   name config thread-id session
+  host                                  ; `a2ui-tools-host' over SESSION
   (messages nil)                        ; history, oldest first
   (state (make-hash-table :test 'equal))
   (tool-calls (make-hash-table :test 'equal)) ; id -> plist
@@ -153,6 +171,7 @@ It returns the process, or nil, and feeds the response to
   finished                              ; run ended with RUN_FINISHED/ERROR
   continue                              ; start another run on exit
   (retries 0)
+  run-tools                             ; (NAME . FAILED) of local calls this run
   transcript)
 
 (defvar a2ui-agui-current-agent nil
@@ -178,6 +197,9 @@ Its session is announced through `a2ui-agui-session-functions'."
            ;; Closing an unanswered interrupt's surface cancels it.
            :on-change-fn (lambda (surface-id)
                            (a2ui-agui--interrupt-closed agent surface-id))))
+    ;; The frontend tools of `a2ui-tools' run against the same session.
+    (setf (a2ui-agui-agent-host agent)
+          (a2ui-tools-host-create :name name :session (a2ui-agui-agent-session agent)))
     (run-hook-with-args 'a2ui-agui-session-functions (a2ui-agui-agent-session agent))
     agent))
 
@@ -226,6 +248,10 @@ Its session is announced through `a2ui-agui-session-functions'."
   "Call render_a2ui to show the user UI in Emacs instead of asking in prose.  Args: surfaceId (reuse it to update that surface), components (flat array of {\"id\",\"component\":Type,...props}; one has id \"root\"; children are named by id; a Button's child is a Text id), data (initial data model; bind with {\"path\":\"/x\"}).  The result only confirms the render; a button press arrives later as a log_a2ui_event tool result with the action name and resolved context."
   "How to use the render tool, sent as run context.")
 
+(defconst a2ui-agui--tools-guide
+  "update_a2ui changes part of a surface; save_a2ui, list_a2ui and recall_a2ui keep named UIs across conversations.  They run in Emacs and answer at once."
+  "How to use the other frontend tools, added to the guide when declared.")
+
 (defun a2ui-agui--render-tool ()
   "Return the `render_a2ui' frontend tool definition."
   (a2ui-obj
@@ -241,6 +267,26 @@ Its session is announced through `a2ui-agui-session-functions'."
                        "data" (a2ui-obj "type" "object"
                                         "description" "Initial data model for the surface. Written to the root path."))
              "required" ["surfaceId" "components"])))
+
+(defun a2ui-agui--local-tools ()
+  "Return the names of the tools this client runs itself, besides rendering."
+  (append (seq-filter (lambda (name) (member name a2ui-agui-tools))
+                      '("update_a2ui" "save_a2ui" "list_a2ui" "recall_a2ui"))
+          (unless a2ui-agui-catalog-detail '("a2ui_catalog"))))
+
+(defun a2ui-agui--tools (agent)
+  "Return the frontend tools AGENT declares, as a vector of objects.
+`render_a2ui' first, then the `a2ui-tools' definitions that other
+hosts get, for `a2ui-agui--local-tools'."
+  (vconcat
+   (list (a2ui-agui--render-tool))
+   (mapcar (lambda (spec)
+             (a2ui-obj "name" (plist-get spec :name)
+                       "description" (plist-get spec :description)
+                       "parameters" (plist-get spec :parameters)))
+           ;; In the order of `a2ui-agui--local-tools', a2ui_catalog last.
+           (mapcan (lambda (name) (a2ui-tools-specs (a2ui-agui-agent-host agent) (list name)))
+                   (a2ui-agui--local-tools)))))
 
 (defun a2ui-agui--default-catalog-id (agent)
   "Return the catalog id `render_a2ui' calls of AGENT default to."
@@ -260,7 +306,9 @@ inside them.  See `a2ui-agui-catalog-detail'."
                                      (mapconcat (lambda (c) (concat "- " (a2ui-catalog-id c)))
                                                 catalogs "\n")))
            (a2ui-obj "description" "A2UI render tool usage guide — how to call render_a2ui with valid arguments."
-                     "value" a2ui-agui--render-guide))
+                     "value" (if a2ui-agui-tools
+                                 (concat a2ui-agui--render-guide "  " a2ui-agui--tools-guide)
+                               a2ui-agui--render-guide)))
      (delq nil
            (mapcar (lambda (c)
                      (pcase a2ui-agui-catalog-detail
@@ -289,7 +337,7 @@ RESUME is a vector of resume entries; FORWARDED-PROPS an object."
                          "protocolVersion" "1.0"
                          "state" (a2ui-agui-agent-state agent)
                          "messages" (a2ui-agui--outgoing-messages agent)
-                         "tools" (vector (a2ui-agui--render-tool))
+                         "tools" (a2ui-agui--tools agent)
                          "context" (a2ui-agui--context agent)
                          "forwardedProps" (let ((props (or forwarded-props (a2ui-obj))))
                                             (puthash "a2uiCatalogAvailable" t props)
@@ -298,23 +346,27 @@ RESUME is a vector of resume entries; FORWARDED-PROPS an object."
     input))
 
 (defun a2ui-agui--answer-pending (agent)
-  "Answer every unanswered `render_a2ui' call in AGENT's history.
+  "Answer every unanswered frontend tool call in AGENT's history.
 AG-UI requires each frontend tool call to be answered before the
-thread continues; a render is answered with its outcome."
+thread continues.  A render is answered with its outcome; a call
+that already has a result (a tool run in Emacs, whose answer a
+MESSAGES_SNAPSHOT dropped) with that result."
   (maphash
    (lambda (id call)
-     (when (and (equal (plist-get call :name) a2ui-agui-render-tool)
-                (plist-get call :ended)
-                (not (plist-get call :answered)))
+     (when (and (plist-get call :ended)
+                (not (plist-get call :answered))
+                (or (plist-get call :result)
+                    (equal (plist-get call :name) a2ui-agui-render-tool)))
        (let ((errors (plist-get call :errors)))
          (a2ui-agui--add-message
           agent (a2ui-obj "id" (a2ui-agui--uuid) "role" "tool" "toolCallId" id
-                          "content" (a2ui-json-encode
-                                     (if errors
-                                         (a2ui-obj "status" "failed"
-                                                   "errors" (vconcat (reverse errors)))
-                                       (a2ui-obj "status" "rendered"
-                                                 "surfaceIds" (vconcat (plist-get call :surfaces)))))))
+                          "content" (or (plist-get call :result)
+                                        (a2ui-json-encode
+                                         (if errors
+                                             (a2ui-obj "status" "failed"
+                                                       "errors" (vconcat (reverse errors)))
+                                           (a2ui-obj "status" "rendered"
+                                                     "surfaceIds" (vconcat (plist-get call :surfaces))))))))
          (a2ui-agui--call-put agent id :answered t))))
    (a2ui-agui-agent-tool-calls agent)))
 
@@ -330,6 +382,7 @@ RESUME and FORWARDED-PROPS go into the RunAgentInput."
   (let ((input (a2ui-agui-run-input agent resume forwarded-props)))
     (setf (a2ui-agui-agent-run-id agent) (gethash "runId" input)
           (a2ui-agui-agent-pending agent) ""
+          (a2ui-agui-agent-run-tools agent) nil
           (a2ui-agui-agent-finished agent) nil
           (a2ui-agui-agent-open-text agent) nil
           (a2ui-agui-agent-open-tool agent) nil)
@@ -374,7 +427,10 @@ METADATA is the transport metadata, holding the data model when the
 surface asked for it."
   (cond
    ((gethash "error" message)
-    (a2ui-agui--record-error agent (gethash "error" message)))
+    (if (listp a2ui-tools--errors)
+        ;; A tool of `a2ui-tools' is running and collects its errors.
+        (push (a2ui-tools--error-text (gethash "error" message)) a2ui-tools--errors)
+      (a2ui-agui--record-error agent (gethash "error" message))))
    ((gethash "action" message)
     (let ((action (gethash "action" message)))
       (if (string-prefix-p a2ui-agui--interrupt-prefix (gethash "surfaceId" action))
@@ -448,21 +504,69 @@ of the surfaces touched."
   (a2ui-tools-render-operations (a2ui-agui-agent-session agent) args
                                 (a2ui-agui--default-catalog-id agent)))
 
+(defun a2ui-agui--call-args (call)
+  "Return the parsed arguments of CALL; empty arguments are {}."
+  (a2ui-json-parse (let ((s (plist-get call :args)))
+                     (if (string-empty-p s) "{}" s))))
+
+(defun a2ui-agui--reserved-error (args)
+  "Return the error result when ARGS name a reserved surface id, else nil."
+  (let ((id (and (hash-table-p args) (gethash "surfaceId" args))))
+    (when (and (stringp id) (string-prefix-p a2ui-agui--reserved-prefix id))
+      (a2ui-tools--result "error" "error"
+                          (format "Surface ids starting %s are reserved for the client"
+                                  a2ui-agui--reserved-prefix)))))
+
 (defun a2ui-agui--render (agent id)
   "Apply the finished `render_a2ui' call ID of AGENT."
   (let* ((call (a2ui-agui--call agent id))
          (a2ui-agui--current-call id))
     (condition-case err
-        (let* ((args (a2ui-json-parse (let ((s (plist-get call :args)))
-                                        (if (string-empty-p s) "{}" s))))
-               (surfaces (a2ui-agui--apply-operations
-                          agent (a2ui-agui--render-operations agent args))))
-          (a2ui-agui--call-put agent id :surfaces surfaces)
-          (a2ui-agui--text agent "status" (format "[surface %s]" (string-join surfaces ", "))))
+        (let ((args (a2ui-agui--call-args call)))
+          (if-let* ((refused (a2ui-agui--reserved-error args)))
+              (progn (a2ui-agui--call-put agent id :result refused)
+                     (a2ui-agui--text agent "status" (format "[render_a2ui refused: %s]"
+                                                             (gethash "surfaceId" args))))
+            (let ((surfaces (a2ui-agui--apply-operations
+                             agent (a2ui-agui--render-operations agent args))))
+              (a2ui-agui--call-put agent id :surfaces surfaces)
+              (a2ui-agui--text agent "status" (format "[surface %s]" (string-join surfaces ", "))))))
       ((a2ui-error json-error)
        (a2ui-agui--record-error
         agent (a2ui-obj "code" "INVALID_ARGUMENTS" "path" "/"
                         "message" (format "render_a2ui arguments: %s" (error-message-string err))))))))
+
+(defun a2ui-agui--run-tool (agent id)
+  "Run AGENT's finished call ID of an `a2ui-tools' tool, and answer it.
+The tool runs in Emacs against AGENT's session, and its result is
+appended to the history at once, after the assistant message that
+made the call.  The result is kept, so that the call is answered
+again if a MESSAGES_SNAPSHOT drops it."
+  (let* ((call (a2ui-agui--call agent id))
+         (name (plist-get call :name))
+         (result
+          (condition-case err
+              (let ((args (a2ui-agui--call-args call)))
+                (unless (hash-table-p args)
+                  (signal 'a2ui-error (list "arguments must be an object")))
+                (or (and (member name '("update_a2ui" "save_a2ui" "recall_a2ui"))
+                         (a2ui-agui--reserved-error args))
+                    (let (out)
+                      (a2ui-tools-call (a2ui-agui-agent-host agent) name args
+                                       (lambda (r) (setq out r)))
+                      out)))
+            ((a2ui-error json-error)
+             (a2ui-tools--result "error" "error" (format "%s arguments: %s" name
+                                                          (error-message-string err))))))
+         (status (and (string-prefix-p "{" result)
+                      (ignore-errors (gethash "status" (a2ui-json-parse result))))))
+    (a2ui-agui--add-message agent (a2ui-obj "id" (a2ui-agui--uuid) "role" "tool"
+                                            "toolCallId" id "content" result))
+    (a2ui-agui--call-put agent id :result result)
+    (a2ui-agui--call-put agent id :answered t)
+    (push (cons name (and (member status '("invalid" "error")) t))
+          (a2ui-agui-agent-run-tools agent))
+    (a2ui-agui--text agent "status" (format "[%s: %s]" name (or status "done")))))
 
 (defun a2ui-agui--operations-in (content)
   "Return the A2UI operations in tool result or activity CONTENT, or nil."
@@ -1229,8 +1333,10 @@ A resume past expiresAt is not allowed, nor a partial one."
                  (call (a2ui-agui--call agent id)))
        (puthash "arguments" (plist-get call :args) (gethash "function" (plist-get call :object)))
        (a2ui-agui--call-put agent id :ended t)
-       (when (equal (plist-get call :name) a2ui-agui-render-tool)
-         (a2ui-agui--render agent id))))
+       (cond ((equal (plist-get call :name) a2ui-agui-render-tool)
+              (a2ui-agui--render agent id))
+             ((member (plist-get call :name) (a2ui-agui--local-tools))
+              (a2ui-agui--run-tool agent id)))))
     ("TOOL_CALL_RESULT"
      (let ((id (gethash "toolCallId" event))
            (content (gethash "content" event)))
@@ -1249,11 +1355,20 @@ A resume past expiresAt is not allowed, nor a partial one."
      (setf (a2ui-agui-agent-messages agent)
            (seq-remove (lambda (m) (equal (gethash "role" m) "activity"))
                        (append (gethash "messages" event) nil)))
-     ;; Calls the snapshot answers are answered.
-     (dolist (m (a2ui-agui-agent-messages agent))
-       (when-let* ((id (and (equal (gethash "role" m) "tool") (gethash "toolCallId" m))))
-         (when (a2ui-agui--call agent id)
-           (a2ui-agui--call-put agent id :answered t)))))
+     ;; Calls the snapshot answers are answered.  A call run in Emacs
+     ;; whose answer the snapshot dropped is answered again before the
+     ;; next run, unless the snapshot dropped the call too.
+     (let (answered made)
+       (dolist (m (a2ui-agui-agent-messages agent))
+         (if (equal (gethash "role" m) "tool")
+             (push (gethash "toolCallId" m) answered)
+           (seq-doseq (c (or (gethash "toolCalls" m) []))
+             (when (hash-table-p c) (push (gethash "id" c) made)))))
+       (maphash (lambda (id call)
+                  (cond ((member id answered) (a2ui-agui--call-put agent id :answered t))
+                        ((and (plist-get call :result) (member id made))
+                         (a2ui-agui--call-put agent id :answered nil))))
+                (a2ui-agui-agent-tool-calls agent))))
     ("ACTIVITY_SNAPSHOT"
      (when (equal (gethash "activityType" event) a2ui-agui-activity-type)
        (let* ((id (gethash "messageId" event))
@@ -1280,16 +1395,24 @@ A resume past expiresAt is not allowed, nor a partial one."
     (if (and (hash-table-p outcome) (equal (gethash "type" outcome) "interrupt"))
         (progn (a2ui-agui--status agent "interrupted")
                (a2ui-agui--show-interrupts agent (gethash "interrupts" outcome)))
-      ;; A render that failed validation goes straight back.
-      (let (failed)
+      ;; A render or tool call that failed goes straight back, and so
+      ;; does a list_a2ui, which the model asked for to go on.
+      (let ((tools (a2ui-agui-agent-run-tools agent))
+            failed)
         (maphash (lambda (_id call)
-                   (when (and (plist-get call :errors) (not (plist-get call :answered)))
+                   (when (and (or (plist-get call :errors) (plist-get call :result))
+                              (not (plist-get call :answered)))
                      (setq failed t)))
                  (a2ui-agui-agent-tool-calls agent))
-        (when (and failed (< (a2ui-agui-agent-retries agent) a2ui-agui-render-retries))
+        (when (rassq t tools) (setq failed t))
+        (cond
+         ((assoc "list_a2ui" tools)
+          (a2ui-agui--text agent "status" "[sending the saved UIs to the agent]")
+          (setf (a2ui-agui-agent-continue agent) t))
+         ((and failed (< (a2ui-agui-agent-retries agent) a2ui-agui-render-retries))
           (cl-incf (a2ui-agui-agent-retries agent))
-          (a2ui-agui--text agent "status" "[sending render errors back to the agent]")
-          (setf (a2ui-agui-agent-continue agent) t))))))
+          (a2ui-agui--text agent "status" "[sending errors back to the agent]")
+          (setf (a2ui-agui-agent-continue agent) t)))))))
 
 ;;;; Streaming
 

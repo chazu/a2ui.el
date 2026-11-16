@@ -150,21 +150,28 @@ the caller is assumed to wait.")
 (defvar a2ui-tools--errors t
   "Errors collected while a tool call applies messages, or t when not.")
 
-(cl-defun a2ui-tools-host-create (&key name directory deliver)
+(cl-defun a2ui-tools-host-create (&key name directory deliver session)
   "Return a new host NAME whose relative paths start at DIRECTORY.
 DELIVER, when non-nil, is called with each action as text when no
-a2ui_await_action is waiting for it."
-  (let* ((host (a2ui-tools--make-host :name name :deliver deliver))
-         (session (a2ui-session-create
-                   :name name :directory directory
-                   :send-action-fn (lambda (message _metadata)
-                                     (a2ui-tools--outbound host message)))))
-    (setf (a2ui-tools-host-session host) session
-          (a2ui-session-on-change-fn session)
-          (lambda (surface-id)
-            (unless (a2ui-session-surface session surface-id)
-              (a2ui-tools--closed host surface-id))))
-    (run-hook-with-args 'a2ui-tools-host-functions session)
+a2ui_await_action is waiting for it.
+
+With SESSION, the host runs its tools in that existing session and
+leaves the session's action and change functions, and its
+announcement, to whoever made it: a transport such as AG-UI that
+answers actions itself."
+  (let ((host (a2ui-tools--make-host :name name :deliver deliver)))
+    (if session
+        (setf (a2ui-tools-host-session host) session)
+      (setq session (a2ui-session-create
+                     :name name :directory directory
+                     :send-action-fn (lambda (message _metadata)
+                                       (a2ui-tools--outbound host message))))
+      (setf (a2ui-tools-host-session host) session
+            (a2ui-session-on-change-fn session)
+            (lambda (surface-id)
+              (unless (a2ui-session-surface session surface-id)
+                (a2ui-tools--closed host surface-id))))
+      (run-hook-with-args 'a2ui-tools-host-functions session))
     host))
 
 (defun a2ui-tools--error-text (error)

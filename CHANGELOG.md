@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- AG-UI agents get `update_a2ui`, `save_a2ui`, `list_a2ui` and `recall_a2ui` as frontend tools beside `render_a2ui`, with the same definitions as gptel and MCP, and `a2ui_catalog` when `a2ui-agui-catalog-detail` is nil. They run in Emacs against the agent's session; each result, or error, goes into the history at once as a tool message. A failed call goes back to the agent at once (under `a2ui-agui-render-retries`), and so does `list_a2ui`. `a2ui-agui-tools` chooses which are declared. Surface ids starting `a2ui-agui-` are refused, as they belong to the client.
+- `a2ui-tools-host-create` takes `:session`, to run the tools in a session a transport already made.
 - AG-UI interrupts with a `responseSchema` open as a form generated from the schema: checkboxes, pickers, text, date and number fields, sliders and sections, with `title`, `description`, `default` and `required` honoured. Parts the form can't express (`oneOf`, `$ref` and the like) become JSON text fields. Submit runs the schema's checks first and answers with values of the schema's types; Cancel, or closing the surface, answers `cancelled`.
 - Interrupt surfaces use the agent's default catalog, the Emacs catalog when it is loaded. Reject still answers `resolved` with `{"approved": false}`, as AG-UI asks.
 - Pending AG-UI interrupts count as waiting: the mode line shows them, `a2ui-goto-waiting` goes to them, and `a2ui-waiting-change-hook` runs as they start and stop. They stop on an answer, when they expire (`expiresAt`), or on `a2ui-agui-abort`. While they wait, actions on the agent's other surfaces are held back, and `a2ui-agui-send` asks before cancelling them to send a message.

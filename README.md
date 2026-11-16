@@ -149,8 +149,9 @@ a shared library, including a folder in the a2ui.el checkout:
 ```
 
 The files contain declarative JSON; recall never evaluates Lisp. These tools
-are available through gptel, MCP, and agent-shell. AG-UI currently exposes only
-its existing render tool.
+are available through gptel, MCP, agent-shell and AG-UI. Over AG-UI they are
+frontend tools that run in Emacs, and the library is the one for the
+`default-directory` you connected from.
 
 ### gptel
 
@@ -244,6 +245,8 @@ M-x a2ui-agui-send RET deploy the billing service RET
 ```
 
 The client declares `render_a2ui` to the agent, sends the catalog digest as context, and handles the AG-UI A2UI middleware's activity events. Behind that middleware, set `a2ui-agui-action-encoding` to `forwarded-props`.
+
+It also declares `update_a2ui`, `save_a2ui`, `list_a2ui` and `recall_a2ui` as frontend tools, with the definitions other hosts get, and `a2ui_catalog` when `a2ui-agui-catalog-detail` is nil. They run in Emacs, and their results go into the history at once, so the next run carries them. After `list_a2ui`, or a call that failed, the next run starts by itself; otherwise the agent waits for you, as after a render. `a2ui-agui-tools` trims the list.
 
 When a run ends in interrupts, each one opens its own surface:
 - An interrupt with a `responseSchema` gets a form built from the schema. Booleans become checkboxes, enums become pickers, strings become text fields (dates become date pickers), numbers with a `minimum` and a `maximum` become sliders, and nested objects become sections. Anything the form can't express, such as `oneOf` or `$ref`, becomes a field where you type JSON. Labels come from `title`, help text from `description`, starting values from `default`, and required fields are marked `*`.
@@ -349,7 +352,8 @@ In a long-text edit buffer, `C-c C-c` saves and `C-c C-k` cancels. A Modal's pop
 | `a2ui-agui-action-encoding` | `messages` | `messages` writes actions into the history; `forwarded-props` suits agents behind the AG-UI A2UI middleware |
 | `a2ui-agui-catalog-detail` | `digest` | Catalog info per run: `digest`, `schema` or `nil` (ids only) |
 | `a2ui-agui-default-catalog-id` | `nil` | Catalog for `render_a2ui` calls without one; `nil` uses the most capable catalog |
-| `a2ui-agui-render-retries` | `2` | Times in a row a failed render is sent straight back |
+| `a2ui-agui-render-retries` | `2` | Times in a row a failed render or tool call is sent straight back |
+| `a2ui-agui-tools` | all four | Which of `update_a2ui`, `save_a2ui`, `list_a2ui` and `recall_a2ui` AG-UI agents get |
 | `a2ui-agui-curl-program` | `"curl"` | The curl executable |
 | `a2ui-vui-width` | `60` | Width of rules and wrapped rows |
 | `a2ui-vui-field-width` | `30` | Width of text fields |
