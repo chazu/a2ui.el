@@ -343,12 +343,127 @@ is off and the render is forced after the tick.  Print the example's report."
     (princ "\nThe example, 20 ticks, canvas stubbed in, refresh a stub\n\n")
     (a2ui-raster-bench--live-example 20)))
 
+;;;; The native module (canvas C11)
+
+;; The same cases drawn in Lisp and through the native module
+;; (module/a2ui-raster-module.c), side by side.  The module draws into
+;; a buffer of its own here, as it would into a canvas's pixels on
+;; Emacs 32, so this runs on any Emacs where the module loads; without
+;; it, the comparison says so and is skipped.  Compile it first:
+;;
+;;   eldev -p exec '(progn (require (quote a2ui-raster)) (a2ui-raster-module-compile))'
+;;   eldev -p exec -l benchmarks/a2ui-raster-bench.el '(a2ui-raster-bench-module)'
+;;
+;; Reference machine, as above (Emacs 31.1, byte code; the module
+;; built with cc -O2), 2026-11-16, ms per operation:
+;;
+;;                                               Lisp   module
+;;   clear                                       0.06     0.01
+;;   fill 640x320 as 40x20 cells (rects)         2.7      0.26
+;;   fill 640x320 as 40x20 cells (cells)         3.6      0.05
+;;   20,000 3x3 dots, one call each              8.8      4.8
+;;   20,000 3x3 dots in one call                 7.5      2.1
+;;   20,000 rings, radius 3, in one call        16.6      2.3
+;;   1,000-segment polyline                      2.5      0.17
+;;   1,000-segment polyline, width 2             8.7      0.28
+;;   polygon, 1,000-vertex area                 13.1      0.81
+;;   paint: 5,000-point line chart               8.0      2.1
+;;   paint: 5,000-point scatter chart            7.1      5.6
+;;
+;; The pixels themselves cost the module next to nothing; what is left
+;; is calling it, about 0.13 µs more per call than drawing the same
+;; disc in one batch, and the painter's walk over the scene's nodes,
+;; which is most of the scatter.  On Emacs 32 a canvas target adds a
+;; `canvas_data' lookup and two `plist-get's to each call, and saves
+;; the `canvas-refresh' copy of :data, a 640x320 vector, each frame.
+;; Neither is measurable here.  The target check costs the Lisp path
+;; about 0.6 ms on 20,000 single discs (8.2 ms before C11).
+
+(declare-function a2ui-raster-module-buffer nil (width height))
+
+(defun a2ui-raster-bench--pair (label runs w h draw)
+  "Print LABEL with the mean ms of RUNS runs of DRAW in Lisp and the module.
+DRAW takes a W by H raster: one plain, one attached to a module buffer."
+  (let ((lisp (a2ui-raster-create w h #xFFFFFFFF))
+        (module (a2ui-raster-create w h #xFFFFFFFF)))
+    (a2ui-raster-attach module (a2ui-raster-module-buffer w h))
+    (funcall draw lisp)
+    (funcall draw module)
+    (garbage-collect)
+    (let ((a (car (benchmark-run runs (funcall draw lisp))))
+          (b (car (benchmark-run runs (funcall draw module)))))
+      (princ (format "  %-42s %8.2f %8.2f ms\n" label
+                     (/ (* 1000 a) runs) (/ (* 1000 b) runs))))))
+
+(defun a2ui-raster-bench--chart-scene (kind n)
+  "Return a hybrid scene of the live example's KIND of chart over N rows."
+  (a2ui-chart-scene (a2ui-raster-bench--live-spec (symbol-name kind))
+                    (a2ui-raster-bench--live-rows kind n) 640 320 (a2ui-chart-theme)
+                    :font-size 11 :canvas t :strip-min 18
+                    :max-marks a2ui-chart-max-raster-marks :lazy-tooltips t))
+
+(defun a2ui-raster-bench-module ()
+  "Time the cases in Lisp and through the native module, and print them.
+Print that they are skipped when the module cannot be loaded."
+  (a2ui-raster-bench--compile)
+  ;; Called through its symbol, so that its byte code runs.
+  (funcall 'a2ui-raster-bench--module))
+
+(defun a2ui-raster-bench--module ()
+  "Do the work of `a2ui-raster-bench-module'."
+  (if (not (let ((a2ui-raster-module-inhibit nil))
+             (and (a2ui-raster-module-load t) (a2ui-raster-module-p))))
+      (princ "\nNative module: not compiled or not loadable here, skipped\n")
+    (let* ((a2ui-raster-module-inhibit nil)
+           (w a2ui-raster-bench--width)
+           (h a2ui-raster-bench--height)
+           (ink (a2ui-raster-colour "#268bd2"))
+           (dots (a2ui-raster-bench--points 20000 7))
+           (series (a2ui-raster-bench--series 1000))
+           (area (append series (list (cons (1- w) (1- h)) (cons 0 (1- h)))))
+           (colours (apply #'vector (cl-loop for i below 800
+                                             collect (logior #xFF000000 (* 4111 i)))))
+           (gc-cons-threshold (* 64 1024 1024)))
+      (princ (format "\nLisp against the native module, %dx%d, %s\n" w h
+                     (if (compiled-function-p (symbol-function 'a2ui-raster-disc))
+                         "byte code" "INTERPRETED")))
+      (princ (format "  %-42s %8s %8s\n" "" "Lisp" "module"))
+      (a2ui-raster-bench--pair "clear" 50 w h
+                               (lambda (r) (a2ui-raster-clear r #xFFFFFFFF)))
+      (a2ui-raster-bench--pair "fill 640x320 as 40x20 cells (rects)" 10 w h
+                               #'a2ui-raster-bench--cells)
+      (a2ui-raster-bench--pair "fill 640x320 as 40x20 cells (cells)" 10 w h
+                               (lambda (r) (a2ui-raster-cells r 0 0 w h 40 colours)))
+      (a2ui-raster-bench--pair "20,000 3x3 dots, one call each" 10 w h
+                               (lambda (r) (dolist (p dots) (a2ui-raster-disc r (car p) (cdr p) 1 ink))))
+      (a2ui-raster-bench--pair "20,000 3x3 dots in one call" 10 w h
+                               (lambda (r) (a2ui-raster-discs r dots 1 ink)))
+      (a2ui-raster-bench--pair "20,000 rings, radius 3, in one call" 5 w h
+                               (lambda (r) (a2ui-raster-discs r dots 3 ink 1)))
+      (a2ui-raster-bench--pair "1,000-segment polyline" 10 w h
+                               (lambda (r) (a2ui-raster-polyline r series ink)))
+      (a2ui-raster-bench--pair "1,000-segment polyline, width 2" 5 w h
+                               (lambda (r) (a2ui-raster-polyline r series ink 2)))
+      (a2ui-raster-bench--pair "polygon, 1,000-vertex area" 5 w h
+                               (lambda (r) (a2ui-raster-polygon r area ink)))
+      (a2ui-raster-bench--load-live)
+      (dolist (kind '(line scatter))
+        (let* ((scene (a2ui-raster-bench--chart-scene kind 5000))
+               (canvas (plist-get scene :canvas)))
+          (a2ui-raster-bench--pair (format "paint: 5,000-point %s chart" kind) 10
+                                   (- (nth 2 canvas) (nth 0 canvas))
+                                   (- (nth 3 canvas) (nth 1 canvas))
+                                   (lambda (r) (a2ui-chart-paint scene r))))))))
+
 (defun a2ui-raster-bench-main ()
   "Compile the raster functions and run the benchmarks.
-The live chart stages follow the raster ones; see `a2ui-raster-bench-live'."
+The live chart stages follow the raster ones (see
+`a2ui-raster-bench-live'), then Lisp against the native module (see
+`a2ui-raster-bench-module'), which is skipped when it is not loadable."
   (a2ui-raster-bench--compile)
   (a2ui-raster-bench-run)
-  (a2ui-raster-bench-live))
+  (a2ui-raster-bench-live)
+  (a2ui-raster-bench-module))
 
 (provide 'a2ui-raster-bench)
 ;;; a2ui-raster-bench.el ends here

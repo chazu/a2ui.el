@@ -885,9 +885,31 @@ and `a2ui-chart-renderer' other than `svg'."
        (a2ui-emacs-canvas-p)))
 
 (defun a2ui-emacs--canvas-refresh (spec)
-  "Copy canvas image SPEC's :data into its canvas and redraw it.
-Every call of `canvas-refresh' goes through here, so tests can stub it."
-  (canvas-refresh spec t))
+  "Redraw canvas image SPEC, copying its :data into the canvas first.
+When the native module draws into SPEC's canvas itself
+\(`a2ui-raster-module-target-p'), the canvas is newer than :data and
+is redrawn as it is.  Every call of `canvas-refresh' goes through
+here, so tests can stub it."
+  (canvas-refresh spec (not (a2ui-raster-module-target-p spec))))
+
+(defun a2ui-emacs--canvas-paint (raster spec whole paint)
+  "Draw RASTER, shown by canvas SPEC, by calling PAINT, then refresh SPEC.
+PAINT takes one argument, non-nil when it must draw all of RASTER:
+WHOLE says whether it will anyway.  Where the native raster module
+can write into SPEC's canvas (`a2ui-raster-attach'), RASTER draws
+there, and SPEC is refreshed without reloading :data.  Otherwise
+RASTER draws into its vector, which SPEC reloads, as without the
+module.  When the module fails, RASTER's vector is out of date: it
+is detached and PAINT draws it all again in Lisp, quietly."
+  (unless (and (a2ui-raster-module-canvas-p)
+               (a2ui-raster-attach raster spec whole)
+               (condition-case nil
+                   (progn (funcall paint whole) t)
+                 (error nil)))
+    (let ((stale (a2ui-raster-target raster)))
+      (when stale (a2ui-raster-detach raster t))
+      (funcall paint (or whole (and stale t)))))
+  (a2ui-emacs--canvas-refresh spec))
 
 ;; HiDPI.  Where a logical pixel is several device pixels
 ;; (`frame-scale-factor' > 1: NS and pgtk), a canvas of one pixel per
@@ -1250,8 +1272,30 @@ refreshed, so that the new label is shown."
                                 (plist-get result :scale))))
                      (setf (a2ui-emacs--chart-canvas-spec state) spec)
                      (a2ui-emacs--chart-relabel state (nth 6 (a2ui-emacs--chart-input state)))
-                     (a2ui-emacs--canvas-refresh spec)
+                     (a2ui-emacs--chart-paint state nil (a2ui-emacs--chart-canvas-focus state)
+                                              (plist-get result :scale))
                      (a2ui-vui-refresh surface))))))))))
+
+(defun a2ui-emacs--chart-paint (state whole focus scale)
+  "Paint STATE's canvas scene and FOCUS into its raster, and refresh its spec.
+With WHOLE, the scene is painted again; otherwise only a FOCUS other
+than the one painted is.  SCALE is the raster's pixels per chart
+pixel.  See `a2ui-emacs--canvas-paint'."
+  (let ((raster (a2ui-emacs--chart-raster state))
+        (scene (a2ui-emacs--chart-canvas-scene state))
+        (scale (or scale 1)))
+    (a2ui-emacs--canvas-paint
+     raster (a2ui-emacs--chart-canvas-spec state) whole
+     (lambda (all)
+       (when all
+         (a2ui-chart-paint scene raster scale)
+         (setf (a2ui-emacs--chart-canvas-focus state) nil
+               (a2ui-emacs--chart-canvas-saved state) nil))
+       (unless (eql focus (a2ui-emacs--chart-canvas-focus state))
+         (setf (a2ui-emacs--chart-canvas-saved state)
+               (a2ui-chart-paint-focus scene raster focus
+                                       (a2ui-emacs--chart-canvas-saved state) scale)
+               (a2ui-emacs--chart-canvas-focus state) focus))))))
 
 (defun a2ui-emacs--chart-canvas (state surface result focus title)
   "Return the label showing hybrid RESULT, STATE's, with datum FOCUS ringed.
@@ -1266,7 +1310,7 @@ frame alone leaves the label alone.  The raster has RESULT's :scale
 pixels per chart pixel each way, and the spec shows it at 1/:scale.
 A new FOCUS is painted into the canvas.  The canvas is refreshed
 when its pixels changed.  TITLE goes in the label text."
-  (let ((refresh nil)
+  (let ((paint nil)
         (scene (plist-get result :scene))
         (scale (or (plist-get result :scale) 1)))
     (unless (eq (a2ui-emacs--chart-canvas-scene state) scene)
@@ -1279,7 +1323,6 @@ when its pixels changed.  TITLE goes in the label text."
                    (svg (a2ui-chart-svg-string (a2ui-chart-frame-svg scene)))
                    (spec (a2ui-emacs--chart-canvas-spec state))
                    (relabel nil))
-        (a2ui-chart-paint scene raster scale)
         (unless (equal svg (a2ui-emacs--chart-frame-svg state))
           (setf (a2ui-emacs--chart-frame-svg state) svg
                 ;; No :map: clicks and hover belong to the canvas.
@@ -1307,15 +1350,11 @@ when its pixels changed.  TITLE goes in the label text."
           (a2ui-emacs--chart-relabel state title))
         (when (plist-get result :live)
           (a2ui-emacs--chart-hover-later state surface))
-        (setq refresh t)))
+        (setq paint 'whole)))
     (unless (eql focus (a2ui-emacs--chart-canvas-focus state))
-      (setf (a2ui-emacs--chart-canvas-saved state)
-            (a2ui-chart-paint-focus scene (a2ui-emacs--chart-raster state) focus
-                                    (a2ui-emacs--chart-canvas-saved state) scale)
-            (a2ui-emacs--chart-canvas-focus state) focus)
-      (setq refresh t))
-    (when refresh
-      (a2ui-emacs--canvas-refresh (a2ui-emacs--chart-canvas-spec state)))
+      (setq paint (or paint 'focus)))
+    (when paint
+      (a2ui-emacs--chart-paint state (eq paint 'whole) focus scale))
     (a2ui-emacs--chart-label state)))
 
 (defun a2ui-emacs--chart-hybrid (c surface scope state result title)
@@ -1560,9 +1599,11 @@ label stays the same.  Its `help-echo' reads the values last drawn."
                                         (car (a2ui-emacs--spark-input state))))))))
     (unless (equal input (a2ui-emacs--spark-input state))
       (setf (a2ui-emacs--spark-input state) input)
-      (a2ui-emacs-sparkline-paint (a2ui-emacs--spark-raster state) numbers lo hi
-                                  (car colours) (cdr colours))
-      (a2ui-emacs--canvas-refresh (a2ui-emacs--spark-spec state)))
+      (let ((raster (a2ui-emacs--spark-raster state)))
+        (a2ui-emacs--canvas-paint raster (a2ui-emacs--spark-spec state) t
+                                  (lambda (_)
+                                    (a2ui-emacs-sparkline-paint raster numbers lo hi
+                                                                (car colours) (cdr colours))))))
     (a2ui-emacs--spark-label state)))
 
 ;;;;; Diagram
