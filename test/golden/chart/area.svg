@@ -1,0 +1,67 @@
+<svg width="400" height="240" version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g font-family="Sans" font-size="11" fill="#1a1a1a">
+<line x1="37.6" y1="198" x2="319.8" y2="198" stroke="#e4e4e4" stroke-width="1">
+</line>
+<line x1="37.6" y1="151.88" x2="319.8" y2="151.88" stroke="#e4e4e4" stroke-width="1">
+</line>
+<line x1="37.6" y1="105.75" x2="319.8" y2="105.75" stroke="#e4e4e4" stroke-width="1">
+</line>
+<line x1="37.6" y1="59.62" x2="319.8" y2="59.62" stroke="#e4e4e4" stroke-width="1">
+</line>
+<line x1="37.6" y1="13.5" x2="319.8" y2="13.5" stroke="#e4e4e4" stroke-width="1">
+</line>
+<path d="M37.6,128.81 L131.67,82.69 L225.73,105.75 L319.8,59.62 L319.8,198 L225.73,198 L131.67,198 L37.6,198 Z" fill="#7b2fbf" opacity="0.7">
+</path>
+<path d="M37.6,105.75 L131.67,36.56 L225.73,48.09 L319.8,25.03 L319.8,59.62 L225.73,105.75 L131.67,82.69 L37.6,128.81 Z" fill="#0055cc" opacity="0.7">
+</path>
+<line x1="37.6" y1="198" x2="319.8" y2="198" stroke="#7f7f7f" stroke-width="1">
+</line>
+<line x1="37.6" y1="198" x2="37.6" y2="202" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="37.6" y="212.8" text-anchor="middle">0</text>
+<line x1="84.63" y1="198" x2="84.63" y2="202" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="84.63" y="212.8" text-anchor="middle">0.5</text>
+<line x1="131.67" y1="198" x2="131.67" y2="202" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="131.67" y="212.8" text-anchor="middle">1</text>
+<line x1="178.7" y1="198" x2="178.7" y2="202" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="178.7" y="212.8" text-anchor="middle">1.5</text>
+<line x1="225.73" y1="198" x2="225.73" y2="202" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="225.73" y="212.8" text-anchor="middle">2</text>
+<line x1="272.77" y1="198" x2="272.77" y2="202" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="272.77" y="212.8" text-anchor="middle">2.5</text>
+<line x1="319.8" y1="198" x2="319.8" y2="202" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="319.8" y="212.8" text-anchor="middle">3</text>
+<text x="178.7" y="229.8" text-anchor="middle" font-weight="bold">hour</text>
+<line x1="37.6" y1="13.5" x2="37.6" y2="198" stroke="#7f7f7f" stroke-width="1">
+</line>
+<line x1="33.6" y1="198" x2="37.6" y2="198" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="31.6" y="201.85" text-anchor="end">0</text>
+<line x1="33.6" y1="151.88" x2="37.6" y2="151.88" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="31.6" y="155.72" text-anchor="end">2</text>
+<line x1="33.6" y1="105.75" x2="37.6" y2="105.75" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="31.6" y="109.6" text-anchor="end">4</text>
+<line x1="33.6" y1="59.62" x2="37.6" y2="59.62" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="31.6" y="63.48" text-anchor="end">6</text>
+<line x1="33.6" y1="13.5" x2="37.6" y2="13.5" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="31.6" y="17.35" text-anchor="end">8</text>
+<text x="16.8" y="105.75" text-anchor="middle" font-weight="bold" transform="rotate(-90 16.8 105.75)">gb</text>
+<text x="345" y="22.85" font-weight="bold">kind</text>
+<rect x="345" y="31.6" width="10" height="10" fill="#7b2fbf">
+</rect>
+<text x="359" y="40.45">read</text>
+<rect x="345" y="47" width="10" height="10" fill="#0055cc">
+</rect>
+<text x="359" y="55.85">write</text>
+</g>
+</svg>
