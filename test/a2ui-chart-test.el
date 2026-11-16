@@ -311,6 +311,272 @@ wide, 0.8 of it above the baseline and 0.2 below."
       (dolist (spot (plist-get scene :hotspots))
         (should-not (plist-member spot :source))))))
 
+;;;; Painting hybrid scenes
+
+(defun a2ui-chart-test--marks-golden (name raster)
+  "Compare RASTER with golden/chart/NAME-marks.ppm, or rewrite it on request."
+  (let ((file (expand-file-name (format "golden/chart/%s-marks.ppm" name) a2ui-chart-test--dir))
+        (ppm (a2ui-raster-to-ppm raster)))
+    (if (getenv "A2UI_UPDATE_GOLDEN")
+        (let ((coding-system-for-write 'binary))
+          (write-region ppm nil file nil 'silent))
+      (should (equal ppm (with-temp-buffer
+                           (set-buffer-multibyte nil)
+                           (insert-file-contents-literally file)
+                           (buffer-string)))))))
+
+(defun a2ui-chart-test--painted (scene)
+  "Return a raster the size of SCENE's canvas, with SCENE painted in it."
+  (pcase-let ((`(,x0 ,y0 ,x1 ,y1) (plist-get scene :canvas)))
+    (a2ui-chart-paint scene (a2ui-raster-create (- x1 x0) (- y1 y0)))))
+
+;; One marks golden per golden chart, the same size as its frame
+;; golden, so the two together are the hybrid picture.  Among them:
+;; bar, stacked bar (bar-colored), line with a break, stacked area,
+;; filled points (point), outlined points (log-scale), rect, rect
+;; heatmap, rule and a layered chart.  View one with
+;; `magick X-marks.ppm -scale 300% X.png'.
+(dolist (golden a2ui-chart-test--goldens)
+  (let ((name (nth 0 golden)) (spec (nth 1 golden)) (rows (nth 2 golden)))
+    (eval `(ert-deftest ,(intern (format "a2ui-chart-golden-%s-marks" name)) ()
+             (a2ui-chart-test--marks-golden
+              ,name (a2ui-chart-test--painted (a2ui-chart-test--hybrid ,spec ,rows))))
+          t)))
+
+(defconst a2ui-chart-test--paint-inks
+  '((?. . "#000000") (?# . "#000001") (?o . "#000002"))
+  "Picture characters and the colours they stand for in painter tests.")
+
+(defun a2ui-chart-test--paint (nodes)
+  "Paint mark NODES on an 8 by 8 canvas at (10, 20); return its picture.
+The background is \".\"; \"#\" and \"o\" are inks, as in
+`a2ui-chart-test--paint-inks'.  The picture is one string per row."
+  (let* ((scene (list :canvas '(10 20 18 28) :bg "#000000" :fg "#000001"
+                      :mark-nodes nodes :hotspots nil))
+         (r (a2ui-chart-test--painted scene)))
+    (cl-loop for y below 8
+             collect (cl-loop for x below 8
+                              for v = (logand #xFFFFFF (aref (a2ui-raster-pixels r) (+ x (* y 8))))
+                              concat (string (or (car (cl-rassoc (format "#%06x" v)
+                                                                 a2ui-chart-test--paint-inks
+                                                                 :test #'equal))
+                                                 ??))))))
+
+(defun a2ui-chart-test--ink (char)
+  "Return the colour CHAR stands for in painter pictures."
+  (cdr (assq char a2ui-chart-test--paint-inks)))
+
+(ert-deftest a2ui-chart-paint-vocabulary ()
+  ;; Rects are areas; lines and circle centres are points.
+  (should (equal (a2ui-chart-test--paint
+                  (list (a2ui-chart--node 'rect (list 'x 11 'y 21 'width 3 'height 2
+                                                      'fill (a2ui-chart-test--ink ?#)))
+                        (a2ui-chart--node 'circle (list 'cx 15.5 'cy 24.5 'r 1.2))
+                        (a2ui-chart--line 10 27 17 27 (a2ui-chart-test--ink ?o))))
+                 '("........"
+                   ".###...."
+                   ".###...."
+                   "....###."
+                   "....###."
+                   "....###."
+                   "........"
+                   "oooooooo")))
+  ;; A stroked path, and a filled one of two runs.
+  (should (equal (a2ui-chart-test--paint
+                  (list (a2ui-chart--node 'path (list 'd "M10,20 L13,20 L13,23" 'fill "none"
+                                                      'stroke (a2ui-chart-test--ink ?#)
+                                                      'stroke-linejoin "round"))
+                        (a2ui-chart--node 'path (list 'd "M14,24 L18,24 L18,28 L14,28 Z M10,26 L12,26 L12,28 L10,28 Z"
+                                                      'fill (a2ui-chart-test--ink ?o)))))
+                 '("####...."
+                   "...#...."
+                   "...#...."
+                   "...#...."
+                   "....oooo"
+                   "....oooo"
+                   "oo..oooo"
+                   "oo..oooo")))
+  ;; An outlined circle, and a closed stroked path.
+  (should (equal (a2ui-chart-test--paint
+                  (list (a2ui-chart--node 'circle (list 'cx 13.5 'cy 23.5 'r 2 'fill "none"
+                                                        'stroke (a2ui-chart-test--ink ?o)
+                                                        'stroke-width 1))
+                        (a2ui-chart--node 'path (list 'd "M17,20 L17,22 Z" 'fill "none"
+                                                      'stroke (a2ui-chart-test--ink ?#)))))
+                 '(".......#"
+                   "..ooo..#"
+                   ".o...o.#"
+                   ".o...o.."
+                   ".o...o.."
+                   "..ooo..."
+                   "........"
+                   "........")))
+  ;; A clip group keeps its marks inside the clip rect; later nodes
+  ;; are not clipped.
+  (should (equal (a2ui-chart-test--paint
+                  (list (a2ui-chart--node 'clipPath '(id "c")
+                                          (a2ui-chart--node 'rect '(x 12 y 21 width 3 height 5)))
+                        (a2ui-chart--node 'g '(clip-path "url(#c)")
+                                          (a2ui-chart--node 'rect (list 'x 0 'y 0 'width 100 'height 100
+                                                                        'fill (a2ui-chart-test--ink ?#))))
+                        (a2ui-chart--line 10 20 17 20 (a2ui-chart-test--ink ?o))))
+                 '("oooooooo"
+                   "..###..."
+                   "..###..."
+                   "..###..."
+                   "..###..."
+                   "..###..."
+                   "........"
+                   "........")))
+  ;; Opacity is mixed with the background once.
+  (let* ((scene (list :canvas '(0 0 2 1) :bg "#204060" :fg "#000000"
+                      :mark-nodes (list (a2ui-chart--node 'rect '(x 0 y 0 width 1 height 1
+                                                                    fill "#ffffff" opacity 0.5))
+                                        (a2ui-chart--node 'rect '(x 0 y 0 width 1 height 1
+                                                                    fill "#ffffff" opacity 0.5)))))
+         (r (a2ui-chart-test--painted scene)))
+    (should (equal (a2ui-raster-pixels r)
+                   (vector (a2ui-raster-colour "#ffffff" 0.5 "#204060")
+                           (a2ui-raster-colour "#204060"))))))
+
+(ert-deftest a2ui-chart-paint-rejects-unknown-nodes ()
+  ;; Anything outside the vocabulary signals rather than vanishing.
+  (dolist (node (list (a2ui-chart--text 12 22 "label")
+                      (a2ui-chart--node 'ellipse '(cx 12 cy 22 rx 2 ry 1))
+                      (a2ui-chart--node 'path '(d "M10,20 C12,22 14,22 16,20" stroke "#000001"))
+                      (a2ui-chart--node 'path '(d "m10,20 l2,2" stroke "#000001"))
+                      (a2ui-chart--node 'path '(d "M10,20 L12" stroke "#000001"))
+                      (a2ui-chart--node 'rect '(x 1 y 1 width 2 height 2 transform "rotate(45)"))
+                      (a2ui-chart--node 'circle '(cx 12 cy 22 r 2 fill-opacity 0.5))
+                      (a2ui-chart--node 'rect '(x 1 y 1 width 2 height 2 fill "teal-ish"))
+                      (a2ui-chart--node 'circle '(cx 12 cy 22))
+                      (a2ui-chart--node 'g '(clip-path "url(#nowhere)"))
+                      (a2ui-chart--node 'g '(opacity 0.5))
+                      (a2ui-chart--node 'clipPath '(id "c") (a2ui-chart--node 'circle '(cx 1 cy 1 r 1)))
+                      (a2ui-chart--node 'line '(x1 10 y1 20 x2 12 y2 20 stroke "#000001")
+                                        (a2ui-chart--node 'title nil "hi"))
+                      "a string"))
+    (ert-info ((format "%S" node) :prefix "Node: ")
+      (should-error (a2ui-chart-test--paint (list node)) :type 'a2ui-chart-error)))
+  ;; Only hybrid scenes can be painted.
+  (let ((golden (assoc "bar" a2ui-chart-test--goldens)))
+    (should-error (a2ui-chart-paint (a2ui-chart-test--scene (nth 1 golden) (nth 2 golden))
+                                    (a2ui-raster-create 4 4))
+                  :type 'a2ui-chart-error)))
+
+(ert-deftest a2ui-chart-paint-focus-restores ()
+  (dolist (golden a2ui-chart-test--goldens)
+    (ert-info ((car golden) :prefix "Golden: ")
+      (let* ((scene (a2ui-chart-test--hybrid (nth 1 golden) (nth 2 golden)))
+             (raster (a2ui-chart-test--painted scene))
+             (before (copy-sequence (a2ui-raster-pixels raster)))
+             (focus (a2ui-raster-colour (plist-get scene :focus-colour)))
+             (n (length (plist-get scene :hotspots))))
+        (should-not (a2ui-chart-paint-focus scene raster nil nil))
+        (should-not (a2ui-chart-paint-focus scene raster n nil))
+        (should (equal (a2ui-raster-pixels raster) before))
+        (dotimes (i n)
+          (let ((saved (a2ui-chart-paint-focus scene raster i nil)))
+            (should saved)
+            (should (seq-contains-p (a2ui-raster-pixels raster) focus))
+            (if (= i (1- n))
+                (should-not (a2ui-chart-paint-focus scene raster nil saved))
+              ;; Moving the ring is the same as drawing it afresh.
+              (let* ((moved (a2ui-chart-paint-focus scene raster (1+ i) saved))
+                     (pixels (copy-sequence (a2ui-raster-pixels raster)))
+                     (fresh (a2ui-chart-test--painted scene)))
+                (a2ui-chart-paint-focus scene fresh (1+ i) nil)
+                (should (equal pixels (a2ui-raster-pixels fresh)))
+                (should-not (a2ui-chart-paint-focus scene raster nil moved))))
+            (should (equal (a2ui-raster-pixels raster) before))))))))
+
+(ert-deftest a2ui-chart-paint-focus-ring ()
+  ;; The ring is the SVG outline's 2 pixel stroke, in canvas pixels.
+  (let* ((golden (assoc "bar" a2ui-chart-test--goldens))
+         (scene (a2ui-chart-test--hybrid (nth 1 golden) (nth 2 golden)))
+         (raster (a2ui-chart-test--painted scene))
+         (w (a2ui-raster-width raster))
+         (focus (a2ui-raster-colour (plist-get scene :focus-colour)))
+         (shape (plist-get (nth 1 (plist-get scene :hotspots)) :shape))
+         (x0 (- (car (cadr shape)) (nth 0 (plist-get scene :canvas))))
+         (y0 (- (cdr (cadr shape)) (nth 1 (plist-get scene :canvas))))
+         (x1 (- (car (cddr shape)) (nth 0 (plist-get scene :canvas))))
+         (pixel (lambda (x y) (aref (a2ui-raster-pixels raster) (+ x (* y w))))))
+    (a2ui-chart-paint-focus scene raster 1 nil)
+    ;; Two pixels above the bar's top edge, and none inside it.
+    (should (= focus (funcall pixel (+ x0 5) (- y0 2))))
+    (should (= focus (funcall pixel (+ x0 5) (- y0 1))))
+    (should-not (= focus (funcall pixel (+ x0 5) y0)))
+    (should-not (= focus (funcall pixel (+ x0 5) (- y0 3))))
+    (should (= focus (funcall pixel (- x0 2) (+ y0 5))))
+    (should (= focus (funcall pixel x1 (+ y0 5))))
+    (should (= focus (funcall pixel (1+ x1) (+ y0 5))))))
+
+(ert-deftest a2ui-chart-hover-map-one-cell ()
+  (let* ((golden (assoc "bar" a2ui-chart-test--goldens))
+         (scene (a2ui-chart-test--hybrid (nth 1 golden) (nth 2 golden) nil nil :lazy-tooltips t))
+         (canvas (plist-get scene :canvas)))
+    ;; One cell per bar...
+    (should (= 4 (length (a2ui-chart-hover-map scene 4 nil))))
+    ;; ...until the limit grows the cells to hold them all.
+    (should (equal (a2ui-chart-hover-map scene 4 1)
+                   `(((rect (0 . 0) ,(- (nth 2 canvas) (nth 0 canvas) 1)
+                            . ,(- (nth 3 canvas) (nth 1 canvas) 1))
+                      a2ui-chart
+                      (help-echo "stage: deploy\nminutes: 7\n(and 3 more here)" pointer hand)))))
+    (should-not (a2ui-chart-hover-map scene 4 0))
+    (should-error (a2ui-chart-hover-map (a2ui-chart-test--scene (nth 1 golden) (nth 2 golden)) 4 10)
+                  :type 'a2ui-chart-error)))
+
+(ert-deftest a2ui-chart-hover-map-dense ()
+  (let* ((spec "{\"mark\": \"point\",
+                 \"encoding\": {\"x\": {\"field\": \"i\", \"type\": \"quantitative\"},
+                                \"y\": {\"field\": \"v\", \"type\": \"quantitative\"}}}")
+         (rows (a2ui-json-encode
+                (vconcat (cl-loop for i below 600
+                                  collect (a2ui-obj "i" (% i 97) "v" (% (* i 37) 101))))))
+         (scene (a2ui-chart-test--hybrid spec rows 400 240 :lazy-tooltips t))
+         (canvas (plist-get scene :canvas))
+         (spots (plist-get scene :hotspots))
+         (cells-of (lambda (cell)
+                     (length (seq-uniq
+                              (mapcar (lambda (s)
+                                        (cons (/ (- (plist-get s :x) (nth 0 canvas)) cell)
+                                              (/ (- (plist-get s :y) (nth 1 canvas)) cell)))
+                                      spots))))))
+    (should (= 600 (length spots)))
+    ;; Under the limit, one area per occupied cell, CELL pixels wide.
+    (let ((map (a2ui-chart-hover-map scene 4 10000)))
+      (should (= (length map) (funcall cells-of 4)))
+      (should (equal (cadr (car map)) 'a2ui-chart)))
+    (dolist (limit '(500 100 20 3))
+      (ert-info ((format "%d" limit) :prefix "Limit: ")
+        (let* ((map (a2ui-chart-hover-map scene 4 limit))
+               (first (car (car map)))
+               (cell (1+ (- (car (cddr first)) (car (cadr first))))))
+          (should (<= (length map) limit))
+          ;; The cell doubled until it met the limit, and no further.
+          (should (= (length map) (funcall cells-of cell)))
+          (should (> (funcall cells-of (/ cell 2)) limit))
+          ;; Every hotspot is in one area, whose tooltip names the
+          ;; topmost (last) hotspot there and counts the rest.
+          (should (= (length spots)
+                     (cl-loop for area in map
+                              sum (pcase-let* ((`(rect (,x0 . ,y0) . (,x1 . ,y1)) (car area))
+                                               (inside (seq-filter
+                                                        (lambda (s)
+                                                          (and (<= x0 (- (plist-get s :x) (nth 0 canvas)) x1)
+                                                               (<= y0 (- (plist-get s :y) (nth 1 canvas)) y1)))
+                                                        spots))
+                                               (echo (plist-get (nth 2 area) 'help-echo)))
+                                    (should (equal echo
+                                                   (concat (a2ui-chart-hotspot-tooltip (car (last inside)))
+                                                           (if (cdr inside)
+                                                               (format "\n(and %d more here)"
+                                                                       (1- (length inside)))
+                                                             ""))))
+                                    (length inside))))))))))
+
 ;;;; Lazy tooltips
 
 (ert-deftest a2ui-chart-lazy-tooltips ()

@@ -41,6 +41,10 @@
 ;;   encodes a scene, optionally with one hotspot focused, and
 ;;   `a2ui-chart-image-map' turns hotspots into an image `:map'.
 ;; - `a2ui-chart-render' does all of that at once.
+;; - For an Emacs 32 canvas (docs/design/canvas.md), a hybrid scene's
+;;   marks are painted into an `a2ui-raster' by `a2ui-chart-paint',
+;;   its focus ring by `a2ui-chart-paint-focus', and
+;;   `a2ui-chart-hover-map' gives the canvas a coarse hover map.
 ;;
 ;; JSON values are as `a2ui-json-parse' makes them: hash tables,
 ;; vectors, nil for null and `:false'.
@@ -54,6 +58,7 @@
 (require 'color)
 (require 'iso8601)
 (require 'a2ui-core)
+(require 'a2ui-raster)
 
 (defgroup a2ui-chart nil
   "Charts drawn from a Vega-Lite subset."
@@ -2411,10 +2416,11 @@ CANVAS non-nil asks for the hybrid layout, where marks are painted
 on a canvas.  The scene then also has :canvas (X0 Y0 X1 Y1), the
 plot rounded outward to integers and grown by 4 pixels on the left
 and bottom to hold the axis lines and ticks; :mark-nodes, the
-gridlines, marks, axis lines and ticks in draw order; and
-:frame-nodes, everything else, none of it inside :canvas.  STRIP-MIN,
-in pixels, is then the least height of the strips above and below
-:canvas.
+gridlines, marks, axis lines and ticks in draw order;
+:frame-nodes, everything else, none of it inside :canvas; and :bg,
+the theme background the canvas is painted on (`a2ui-chart-paint').
+STRIP-MIN, in pixels, is then the least height of the strips above
+and below :canvas.
 
 MAX-MARKS, by default `a2ui-chart-max-marks', limits the marks that
 are not on lines or areas, and the hotspots.  LAZY-TOOLTIPS non-nil
@@ -2540,7 +2546,8 @@ and `a2ui-chart-hotspot-cells'."
            :plot (list (a2ui-chart--cx-px0 cx) (a2ui-chart--cx-py0 cx)
                        (a2ui-chart--cx-px1 cx) (a2ui-chart--cx-py1 cx)))
      (and (a2ui-chart--cx-canvas cx)
-          (list :frame-nodes (append axis-labels frame)
+          (list :bg (plist-get theme :bg)
+                :frame-nodes (append axis-labels frame)
                 :mark-nodes (append (car axes) plotted axis-lines)
                 :canvas (list (floor (- (a2ui-chart--cx-px0 cx) 4))
                               (floor (a2ui-chart--cx-py0 cx))
@@ -2617,6 +2624,326 @@ Later hotspots are drawn over earlier ones."
     (cl-loop for i downfrom (1- (length spots)) to 0
              when (a2ui-chart--inside-p (plist-get (aref spots i) :shape) x y)
              return i)))
+
+;;;; Painting on a canvas
+
+(cl-defstruct (a2ui-chart--painter (:constructor a2ui-chart--painter-make) (:copier nil))
+  "What painting a hybrid scene into a raster needs.
+RASTER is drawn on; chart coordinates less (OX, OY) are its pixels.
+BG and FG are the scene's background and foreground hex colours.
+COLOURS caches pixel values by (COLOUR . OPACITY), and CLIPS holds
+the clip rects seen so far, an alist from id to (X Y WIDTH HEIGHT)."
+  raster ox oy bg fg (colours (make-hash-table :test 'equal)) clips)
+
+(defconst a2ui-chart--paint-attributes
+  '((line x1 y1 x2 y2 stroke stroke-width opacity)
+    (rect x y width height fill stroke stroke-width opacity)
+    (circle cx cy r fill stroke stroke-width opacity)
+    (path d fill stroke stroke-width stroke-linejoin stroke-linecap opacity)
+    (g clip-path)
+    (clipPath id))
+  "The node tags `a2ui-chart-paint' draws, each with the attributes it reads.")
+
+(defun a2ui-chart--paint-error (node)
+  "Signal that NODE is outside the painter's vocabulary."
+  (a2ui-chart--signal
+   (format "Cannot paint a chart node on a canvas: %s"
+           (let ((print-length 4) (print-level 3)) (prin1-to-string node)))))
+
+(defun a2ui-chart--paint-number (node attribute &optional default)
+  "Return NODE's ATTRIBUTE as a number, or DEFAULT when it has none."
+  (let ((v (dom-attr node attribute)))
+    (if v (string-to-number v)
+      (or default (a2ui-chart--paint-error node)))))
+
+(defun a2ui-chart--paint-colour (p node attribute)
+  "Return NODE's ATTRIBUTE colour as a pixel value for painter P, or nil.
+Nil means none.  A missing fill is the scene's foreground, as the
+SVG's enclosing group gives it; a missing stroke is none.  The
+node's opacity is mixed with the background."
+  (let ((colour (or (dom-attr node attribute)
+                    (and (eq attribute 'fill) (a2ui-chart--painter-fg p)))))
+    (unless (or (null colour) (equal colour "none"))
+      (let ((key (cons colour (dom-attr node 'opacity)))
+            (cache (a2ui-chart--painter-colours p)))
+        (or (gethash key cache)
+            (puthash key (condition-case nil
+                             (a2ui-raster-colour colour
+                                                 (and (cdr key) (string-to-number (cdr key)))
+                                                 (a2ui-chart--painter-bg p))
+                           (error (a2ui-chart--paint-error node)))
+                     cache))))))
+
+(defun a2ui-chart--paint-width (node)
+  "Return NODE's stroke width in whole pixels, at least 1."
+  (max 1 (floor (+ (a2ui-chart--paint-number node 'stroke-width 1) 0.5))))
+
+(defun a2ui-chart--first-pixel (edge)
+  "Return the first pixel whose centre is not left of EDGE."
+  (ceiling (- edge 0.5)))
+
+(defun a2ui-chart--paint-rect-outline (p x y width height stroke colour)
+  "Stroke the rect from X, Y, WIDTH by HEIGHT, for painter P.
+The stroke is STROKE pixels wide, centred on the rect's edges as in
+SVG, in COLOUR; coordinates are the raster's."
+  (let ((r (a2ui-chart--painter-raster p))
+        (half (/ stroke 2.0)))
+    (a2ui-raster-fill-rect r (- x half) (- y half) (+ width stroke) stroke colour)
+    (a2ui-raster-fill-rect r (- x half) (- (+ y height) half) (+ width stroke) stroke colour)
+    (a2ui-raster-fill-rect r (- x half) (+ y half) stroke (- height stroke) colour)
+    (a2ui-raster-fill-rect r (- (+ x width) half) (+ y half) stroke (- height stroke) colour)))
+
+(defun a2ui-chart--disc-radius (r)
+  "Return the whole radius of the raster disc closest to an SVG circle of R.
+A raster disc of radius N reaches N + 1/2 from its centre pixel."
+  (max 0 (floor r)))
+
+(defun a2ui-chart--paint-circle (p x y r fill stroke width)
+  "Paint the circle at X, Y of radius R, in raster coordinates, for painter P.
+FILL and STROKE are pixel values or nil; the stroke is WIDTH pixels
+wide, centred on the circle as in SVG."
+  (let ((raster (a2ui-chart--painter-raster p)))
+    (when fill
+      (a2ui-raster-disc raster x y (a2ui-chart--disc-radius r) fill))
+    (when stroke
+      (a2ui-raster-ring raster x y (a2ui-chart--disc-radius (+ r (/ width 2.0))) stroke width))))
+
+(defun a2ui-chart--path-runs (node ox oy)
+  "Return the runs of path NODE's data, less OX and OY, as (CLOSED . POINTS).
+POINTS are (X . Y).  The data may only use absolute M, L and Z, as
+`a2ui-chart--path-data' writes them; anything else signals."
+  (let ((d (string-trim (or (dom-attr node 'd) (a2ui-chart--paint-error node)) "[ \t\n,]+" "[ \t\n,]+"))
+        (pos 0) (command nil) (numbers nil) (run nil) (runs nil) (start nil))
+    (cl-flet ((finish (closed)
+                (when run (push (cons closed (nreverse run)) runs))
+                (setq run nil)))
+      (while (< pos (length d))
+        (unless (and (string-match "[ \t\n,]*\\([MLZ]\\|[-+]?[0-9]*\\.?[0-9]+\\)" d pos)
+                     (= (match-beginning 0) pos))
+          (a2ui-chart--paint-error node))
+        (setq pos (match-end 0))
+        (let ((token (match-string 1 d)))
+          (cond ((equal token "Z")
+                 (when numbers (a2ui-chart--paint-error node))
+                 (finish t)
+                 (setq command nil))
+                ((member token '("M" "L"))
+                 (when numbers (a2ui-chart--paint-error node))
+                 (setq command token))
+                ((null command) (a2ui-chart--paint-error node))
+                ((null numbers) (setq numbers (list (string-to-number token))))
+                (t (let ((point (cons (- (car numbers) ox) (- (string-to-number token) oy))))
+                     (setq numbers nil)
+                     (cond ((equal command "M")
+                            (finish nil)
+                            (setq start point command "L"))
+                           ((null run) (when start (push start run))))
+                     (push point run))))))
+      (when numbers (a2ui-chart--paint-error node))
+      (finish nil))
+    (nreverse runs)))
+
+(defun a2ui-chart--paint-clipped (p rect children)
+  "Paint CHILDREN for painter P, clipped to RECT, (X Y WIDTH HEIGHT).
+The pixels outside RECT are saved first and put back afterwards."
+  (let* ((raster (a2ui-chart--painter-raster p))
+         (w (a2ui-raster-width raster)) (h (a2ui-raster-height raster))
+         (x (- (nth 0 rect) (a2ui-chart--painter-ox p)))
+         (y (- (nth 1 rect) (a2ui-chart--painter-oy p)))
+         (x0 (min w (max 0 (a2ui-chart--first-pixel x))))
+         (x1 (min w (max x0 (a2ui-chart--first-pixel (+ x (nth 2 rect))))))
+         (y0 (min h (max 0 (a2ui-chart--first-pixel y))))
+         (y1 (min h (max y0 (a2ui-chart--first-pixel (+ y (nth 3 rect))))))
+         (outside (list (a2ui-raster-save-region raster 0 0 w y0)
+                        (a2ui-raster-save-region raster 0 y1 w (- h y1))
+                        (a2ui-raster-save-region raster 0 y0 x0 (- y1 y0))
+                        (a2ui-raster-save-region raster x1 y0 (- w x1) (- y1 y0)))))
+    (dolist (child children) (a2ui-chart--paint-node p child))
+    (dolist (region outside) (a2ui-raster-restore-region raster region))))
+
+(defun a2ui-chart--paint-node (p node)
+  "Paint NODE, a mark node of a hybrid scene, for painter P.
+Signal `a2ui-chart-error' when NODE is outside the painter's vocabulary."
+  (let* ((tag (and (consp node) (symbolp (car node)) (dom-tag node)))
+         (known (assq tag a2ui-chart--paint-attributes))
+         (raster (a2ui-chart--painter-raster p))
+         (ox (a2ui-chart--painter-ox p)) (oy (a2ui-chart--painter-oy p)))
+    (unless (and known
+                 (cl-every (lambda (a) (memq (car-safe a) (cdr known))) (dom-attributes node))
+                 (or (memq tag '(g clipPath)) (null (dom-children node))))
+      (a2ui-chart--paint-error node))
+    (pcase tag
+      ('line
+       (let ((stroke (a2ui-chart--paint-colour p node 'stroke)))
+         (when stroke
+           (a2ui-raster-line raster
+                             (- (a2ui-chart--paint-number node 'x1) ox)
+                             (- (a2ui-chart--paint-number node 'y1) oy)
+                             (- (a2ui-chart--paint-number node 'x2) ox)
+                             (- (a2ui-chart--paint-number node 'y2) oy)
+                             stroke (a2ui-chart--paint-width node)))))
+      ('rect
+       (let ((x (- (a2ui-chart--paint-number node 'x) ox))
+             (y (- (a2ui-chart--paint-number node 'y) oy))
+             (width (a2ui-chart--paint-number node 'width))
+             (height (a2ui-chart--paint-number node 'height))
+             (fill (a2ui-chart--paint-colour p node 'fill))
+             (stroke (a2ui-chart--paint-colour p node 'stroke)))
+         (when fill (a2ui-raster-fill-rect raster x y width height fill))
+         (when stroke
+           (a2ui-chart--paint-rect-outline p x y width height
+                                           (a2ui-chart--paint-width node) stroke))))
+      ('circle
+       (a2ui-chart--paint-circle p
+                                 (- (a2ui-chart--paint-number node 'cx) ox)
+                                 (- (a2ui-chart--paint-number node 'cy) oy)
+                                 (a2ui-chart--paint-number node 'r)
+                                 (a2ui-chart--paint-colour p node 'fill)
+                                 (a2ui-chart--paint-colour p node 'stroke)
+                                 (a2ui-chart--paint-width node)))
+      ('path
+       (let ((runs (a2ui-chart--path-runs node ox oy))
+             (fill (a2ui-chart--paint-colour p node 'fill))
+             (stroke (a2ui-chart--paint-colour p node 'stroke)))
+         (when fill
+           (a2ui-raster-polygon raster (cdr (cl-loop for run in runs
+                                                     nconc (cons nil (copy-sequence (cdr run)))))
+                                fill))
+         (when stroke
+           (a2ui-raster-polyline raster
+                                 (cdr (cl-loop for (closed . points) in runs
+                                               nconc (cons nil (if closed
+                                                                   (append points (list (car points)))
+                                                                 (copy-sequence points)))))
+                                 stroke (a2ui-chart--paint-width node)))))
+      ('clipPath
+       (let ((children (dom-children node))
+             (id (dom-attr node 'id)))
+         (unless (and id (= (length children) 1) (eq (dom-tag (car children)) 'rect))
+           (a2ui-chart--paint-error node))
+         (let ((rect (car children)))
+           (push (cons id (mapcar (lambda (a) (a2ui-chart--paint-number rect a))
+                                  '(x y width height)))
+                 (a2ui-chart--painter-clips p)))))
+      ('g
+       (let ((clip (dom-attr node 'clip-path)))
+         (if (null clip)
+             (dolist (child (dom-children node)) (a2ui-chart--paint-node p child))
+           (let ((rect (and (string-match "\\`url(#\\(.*\\))\\'" clip)
+                            (cdr (assoc (match-string 1 clip) (a2ui-chart--painter-clips p))))))
+             (unless rect (a2ui-chart--paint-error node))
+             (a2ui-chart--paint-clipped p rect (dom-children node)))))))))
+
+(defun a2ui-chart--painter (scene raster)
+  "Return a painter for SCENE, a hybrid one, into RASTER."
+  (let ((canvas (plist-get scene :canvas)))
+    (unless canvas
+      (a2ui-chart--signal "Only a hybrid scene (made with :canvas) can be painted"))
+    (a2ui-chart--painter-make :raster raster :ox (nth 0 canvas) :oy (nth 1 canvas)
+                              :bg (plist-get scene :bg) :fg (plist-get scene :fg))))
+
+(defun a2ui-chart-paint (scene raster)
+  "Paint the marks of SCENE into RASTER, and return RASTER.
+SCENE is from `a2ui-chart-scene' with :canvas.  RASTER, from
+`a2ui-raster-create', is the canvas: its pixel (0, 0) is the scene's
+canvas origin, and it is usually as big as the canvas rect.  It is
+cleared to the scene's background, and then the scene's :mark-nodes
+are drawn in order: rects, filled or stroked circles, lines, paths
+of M, L and Z, filled or stroked, and clip groups.  Opacity is mixed
+with the background once, so overlapping marks do not darken.
+Signal `a2ui-chart-error' on a node outside that vocabulary, rather
+than leave marks out."
+  (let ((p (a2ui-chart--painter scene raster)))
+    (a2ui-raster-clear raster (a2ui-raster-colour (a2ui-chart--painter-bg p)))
+    (dolist (node (plist-get scene :mark-nodes))
+      (a2ui-chart--paint-node p node))
+    raster))
+
+(defun a2ui-chart--focus-box (hotspot ox oy)
+  "Return (X Y WIDTH HEIGHT), less OX and OY, holding HOTSPOT's focus ring."
+  (let ((shape (plist-get hotspot :shape)))
+    (pcase (car shape)
+      ('rect (let ((x0 (car (cadr shape))) (y0 (cdr (cadr shape)))
+                   (x1 (car (cddr shape))) (y1 (cdr (cddr shape))))
+               (list (- x0 ox 3) (- y0 oy 3) (+ (- x1 x0) 7) (+ (- y1 y0) 7))))
+      (_ (let ((reach (+ (cddr shape) 3)))
+           (list (- (car (cadr shape)) ox reach) (- (cdr (cadr shape)) oy reach)
+                 (1+ (* 2 reach)) (1+ (* 2 reach))))))))
+
+(defun a2ui-chart-paint-focus (scene raster index saved)
+  "Move the focus ring in RASTER, painted from SCENE, to hotspot INDEX.
+SAVED, the value of the last call or nil, is put back first, which
+removes the old ring.  Then the pixels under the new ring are saved
+and a 2 pixel ring, or an outline for a rect, is drawn in the
+scene's focus colour, as `a2ui-chart-svg' draws it.  Return the
+saved pixels, for the next call, or nil when INDEX is nil or names
+no hotspot."
+  (when saved (a2ui-raster-restore-region raster saved))
+  (let ((spot (and index (nth index (plist-get scene :hotspots)))))
+    (when spot
+      (let* ((p (a2ui-chart--painter scene raster))
+             (box (a2ui-chart--focus-box spot (a2ui-chart--painter-ox p) (a2ui-chart--painter-oy p)))
+             (region (apply #'a2ui-raster-save-region raster box)))
+        (a2ui-chart--paint-node p (a2ui-chart--focus-node spot (plist-get scene :focus-colour)))
+        region))))
+
+(defun a2ui-chart--hover-cells (spots ox oy width height cell)
+  "Bin SPOTS, a vector of hotspots, into square cells CELL pixels wide.
+The grid starts at OX, OY and covers WIDTH by HEIGHT pixels; hotspots
+whose centre is outside it are left out.  Return a hash table from
+cell number, row by row, to (COUNT . TOPMOST), TOPMOST being the
+index of the last hotspot in the cell."
+  (let ((cells (make-hash-table :test 'eql))
+        (columns (ceiling width (float cell))))
+    (dotimes (i (length spots))
+      (let* ((spot (aref spots i))
+             (x (- (plist-get spot :x) ox)) (y (- (plist-get spot :y) oy)))
+        (when (and (< -1 x width) (< -1 y height))
+          (let* ((key (+ (/ x cell) (* (/ y cell) columns)))
+                 (entry (gethash key cells)))
+            (puthash key (cons (1+ (or (car entry) 0)) i) cells)))))
+    cells))
+
+(defun a2ui-chart-hover-map (scene cell limit)
+  "Return an image `:map' for SCENE's canvas, one area per occupied cell.
+SCENE is a hybrid scene from `a2ui-chart-scene'.  Its canvas is cut
+into square cells CELL pixels wide, from the canvas origin, and the
+cell size doubles until at most LIMIT cells (by default
+`a2ui-chart-max-marks') hold a hotspot's centre.  Each such cell is
+a `rect' area in canvas pixels with the id `a2ui-chart', a hand
+pointer and, as `help-echo', the tooltip of its topmost hotspot,
+followed by \"(and N more here)\" when it holds N more.  Only those
+tooltips are formatted, so lazy ones stay cheap."
+  (let* ((canvas (or (plist-get scene :canvas)
+                     (a2ui-chart--signal "Only a hybrid scene (made with :canvas) has a hover map")))
+         (ox (nth 0 canvas)) (oy (nth 1 canvas))
+         (width (- (nth 2 canvas) ox)) (height (- (nth 3 canvas) oy))
+         (spots (vconcat (plist-get scene :hotspots)))
+         (limit (or limit a2ui-chart-max-marks))
+         (cell (max 1 (round cell)))
+         (cells nil) (areas nil))
+    (when (> limit 0)
+      (while (progn (setq cells (a2ui-chart--hover-cells spots ox oy width height cell))
+                    (> (hash-table-count cells) limit))
+        (setq cell (* 2 cell)))
+      (let ((columns (ceiling width (float cell))))
+        (maphash
+         (lambda (key entry)
+           (let* ((x (* cell (% key columns))) (y (* cell (/ key columns)))
+                  (more (1- (car entry)))
+                  (tooltip (a2ui-chart-hotspot-tooltip (aref spots (cdr entry)))))
+             (push (cons key
+                         (list (cons 'rect (cons (cons x y)
+                                                 (cons (min (1- width) (+ x cell -1))
+                                                       (min (1- height) (+ y cell -1)))))
+                               'a2ui-chart
+                               (list 'help-echo (if (> more 0)
+                                                    (format "%s\n(and %d more here)" tooltip more)
+                                                  tooltip)
+                                     'pointer 'hand)))
+                   areas)))
+         cells)))
+    (mapcar #'cdr (sort areas (lambda (a b) (< (car a) (car b)))))))
 
 (cl-defun a2ui-chart-render (spec rows width height &optional theme
                                   &key title font-size font-family focus)
