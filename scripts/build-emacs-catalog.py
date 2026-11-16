@@ -128,6 +128,23 @@ EMACS = {
          "text": ref("DynamicString", "Shown after the chart, e.g. the latest value."),
          "tone": tone()},
         ["values"]),
+    "Chart": component(
+        "Chart",
+        "A chart drawn from a subset of Vega-Lite, in the user's theme colours.  Bind data to a path for live "
+        "updates; clicking a mark sends the action with context.datum.  Shown as a table where images cannot be.",
+        "Chart: spec:{mark|layer,encoding,data?,transform?,title?} data?:path|[objects] width?:num height?:num "
+        "title?:str action?:action  (a chart drawn from a Vega-Lite subset: marks bar|line|area|point|rect|rule; "
+        "channels x y x2 y2 color size tooltip with field, type, aggregate count|sum|mean|min|max, bin, timeUnit, "
+        "scale{domain,zero,type}, axis/legend{title}; transform: filter by field only; colours come from the theme; "
+        "bind data to a path for live updates; clicking a mark sends action with context.datum)",
+        {"spec": {"type": "object",
+                  "description": "A Vega-Lite subset: mark or layer, encoding, data.values, filter transforms, title."},
+         "data": ref("DynamicValue", "An array of row objects, usually {\"path\": ...}; it wins over spec.data.values."),
+         "width": ref("DynamicNumber"),
+         "height": ref("DynamicNumber"),
+         "title": ref("DynamicString"),
+         "action": ref("Action")},
+        ["spec"]),
     "Code": component(
         "Code",
         "Source code fontified with the language's major mode.",
@@ -162,7 +179,7 @@ catalog["$id"] = CATALOG_ID
 catalog["catalogId"] = CATALOG_ID
 catalog["title"] = "a2ui.el Emacs catalog"
 catalog["description"] = ("The A2UI v0.9 basic catalog plus Emacs components: "
-                          "Section, Table, Diff, Code, Picker, FileRef, OrgText, Progress and Sparkline.  Prefer them to "
+                          "Section, Table, Diff, Code, Picker, FileRef, OrgText, Progress, Sparkline and Chart.  Prefer them to "
                           "building the same thing from Rows and Text.  Any component takes visible?:bool, "
                           "usually bound to data, to show or hide it without sending components again.")
 # Every component may be shown or hidden from the data model.

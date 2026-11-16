@@ -454,7 +454,7 @@ Completing the design (after host integrations):
 
 ## Charts, diagrams, schema interrupts, shared state and AG-UI tools
 
-Nov 15, 2026 · spec for the next stories. Schema interrupts (part 3) and the external waits of the groundwork are built; see [Built](#schema-interrupts-built). So are the AG-UI frontend tools (part 5); see [Built](#ag-ui-frontend-tools-built). The rest is not built yet.
+Nov 15, 2026 · spec for the next stories. Schema interrupts (part 3) and the external waits of the groundwork are built; see [Built](#schema-interrupts-built). So are the AG-UI frontend tools (part 5); see [Built](#ag-ui-frontend-tools-built). So is the Chart (part 1), with the validators, `EXTRA` and JSON helpers of the groundwork; see [Built](#chart-built). The rest is not built yet.
 
 This section specifies five additions. Later stories implement exactly what it says. Each part gives the JSON shapes, what is supported and what is refused, the error the agent receives, and the limits and fallbacks. Where it disagrees with an earlier section, this section wins.
 
@@ -761,6 +761,23 @@ Errors are reported the same way in both forms. The golden snapshot tests exerci
 | `a2ui-chart-max-marks` | 5000 |
 | `a2ui-chart-max-rows` | 50000 |
 | `a2ui-chart-fallback-rows` | 20 |
+
+#### Chart: built
+
+Nov 15, 2026. Built as specified above. The renderer is `a2ui-chart.el`; the component is in `a2ui-emacs.el` (section "Chart"), so `a2ui-chart.el` still touches no buffers or windows. Where the spec left a choice open, or the code differs:
+
+- **Groundwork.** `a2ui-define-validator` and `a2ui-catalog-validator` are in `a2ui-core.el`. A validator runs after the generic checks of a known type, and also for any type in a catalog without a schema. `a2ui-dispatch-action` takes `EXTRA`. `a2ui-json-equal` and `a2ui-json-copy` are in the core, and `a2ui-agui--json-equal` and `a2ui-agui--json-copy` are aliases of them.
+- **Validation.** The Chart validator reports `a2ui-chart-validate-spec`'s problems under `/components/N/spec`. When the spec is valid and `data` is a literal array, the data checks (row shapes, the row limit, fields in none of the rows) run on arrival too, at `/components/N/data`. Bound data is checked when it is drawn and reported at `/components/ID/data`, as specified.
+- **Renderer additions.** Each hotspot also carries `:cells` (its formatted values by channel, and by title for tooltip fields) and `:vals` (its raw channel values). A scene also carries `:columns`, the text table's `(KEY . TITLE)` columns, and `:sparkline`, `(LABEL . VALUES)` when the chart is one uncoloured line or area with a quantitative `y`. `a2ui-chart-hit` hit-tests hotspots, topmost first. `a2ui-chart--now` is a variable holding a function (default `float-time`). `a2ui-chart-max-redraws-per-second` and `a2ui-chart-fallback-rows` are in `a2ui-chart.el`.
+- **Images.** `create-image` gets `:original-map` equal to `:map` as well. Otherwise Emacs 30 computes it with `image-size`, which needs a graphical frame. The button has the `default` face and no `help-echo` of its own, so the areas' tooltips show.
+- **Clicks.** `[mouse-1]` and `[a2ui-chart mouse-1]` both run the hit-test, and the matching `down-mouse-1` events are ignored, so `mouse-1-click-follows-link` cannot turn a click between marks into a button press. A click between marks does nothing. RET, and anything else that activates the button, is the button's `on-click`.
+- **`<down>` and `<up>`** go to the nearest datum in x in the adjacent series of the same layer. When there is none, as in a chart with one series, they act as `n` and `p`. `p` with nothing focused focuses the last datum.
+- **Throttle.** The state is kept per surface (weakly) and component key, in `a2ui-emacs--charts`. The input is the spec, rows, size, font size and family, title, theme and whether the frame is graphical. Data errors are cached like scenes, so bad data is not checked again within the interval either. The timer is made through `a2ui-emacs--chart-schedule`, which tests replace.
+- **Default width.** This is the window showing the buffer being rendered (`get-buffer-window`, selected frame). Without one, it is the `a2ui-vui-width` formula; the selected window is not used, since it may be unrelated to the surface. A chart using the default width adds a buffer-local `window-size-change-functions` hook. It refreshes the buffer's charted surfaces when a window's body width changes, and not on a change of height.
+- **Fallback.** The text comes from a scene laid out at 800 × 400 pixels. The sparkline is labelled with `y`'s axis title. Captions (rows not drawn, downsampling) follow the table in `shadow`. A chart with no rows shows "No data to draw". An empty first cell in a row with an action shows `·`, so the button can be reached.
+- **Themes.** `enable-theme-functions` and `disable-theme-functions` clear the palette cache and refresh every surface that has drawn a chart.
+- **Example.** `examples/live-chart.el` is a scripted load test. It appends one row per pod per sample to two Charts, and answers `inspect` with what it knows about the datum.
+- **Tests.** `test/a2ui-emacs-test.el` covers: spec and literal-data errors returned by `render_a2ui`; bound-data errors reported once; the throttle with a fake clock and timer, through a burst of 50 `updateDataModel` appends; a write elsewhere not rebuilding; the image, its map and a click sending `context.datum`; keyboard focus and RET; focus cleared by shorter data; hit-testing; the fallback with `display-images-p` or `image-type-available-p` stubbed, and the row limit; resizing; and the catalog and digest. `test/a2ui-core-test.el` covers validators, `EXTRA` and the JSON helpers. `test/fixtures/catalog/Chart.jsonl` is a golden snapshot of the fallback, and `test/a2ui-examples-test.el` drives the example. The digest grew by about 125 tokens, to about 1,300.
 
 ### 2. Diagram
 

@@ -105,6 +105,33 @@ the MESSAGE and its METADATA (nil for incoming messages).")
       (puthash (pop pairs) (pop pairs) obj))
     obj))
 
+(defun a2ui-json-equal (a b)
+  "Return non-nil when the JSON values A and B are equal.
+Objects compare by their keys and values in any order, and numbers by
+value, so 1 equals 1.0."
+  (cond ((and (hash-table-p a) (hash-table-p b))
+         (and (= (hash-table-count a) (hash-table-count b))
+              (catch 'differ
+                (maphash (lambda (k v)
+                           (unless (a2ui-json-equal v (gethash k b 'absent))
+                             (throw 'differ nil)))
+                         a)
+                t)))
+        ((and (vectorp a) (vectorp b))
+         (and (= (length a) (length b))
+              (cl-every #'a2ui-json-equal a b)))
+        ((and (numberp a) (numberp b)) (= a b))
+        (t (equal a b))))
+
+(defun a2ui-json-copy (value)
+  "Return a deep copy of the parsed JSON VALUE."
+  (cond ((hash-table-p value)
+         (let ((copy (copy-hash-table value)))
+           (maphash (lambda (k v) (puthash k (a2ui-json-copy v) copy)) copy)
+           copy))
+        ((vectorp value) (vconcat (mapcar #'a2ui-json-copy value)))
+        (t value)))
+
 (defun a2ui-true-p (value)
   "Return non-nil when the JSON VALUE is truthy."
   (and value (not (eq value :false))))
@@ -135,7 +162,8 @@ the MESSAGE and its METADATA (nil for incoming messages).")
   parent                                ; catalog symbol it extends
   (specs 'unloaded)                     ; hash: type -> spec, or nil
   digest-cache                          ; cached `a2ui-catalog-digest'
-  (functions (make-hash-table :test 'equal)))
+  (functions (make-hash-table :test 'equal))
+  (validators (make-hash-table :test 'equal))) ; type -> (lambda (component path))
 
 (defvar a2ui--catalogs (make-hash-table :test 'eq)
   "Registered catalogs, keyed by symbol.")
@@ -145,8 +173,8 @@ the MESSAGE and its METADATA (nil for incoming messages).")
 ALIASES are other ids agents use for the same catalog.  SCHEMA is a
 JSON Schema catalog used to validate components; without it any
 component type is accepted.  PARENT names a catalog this one extends:
-its functions, and renderers, apply here too.  Re-registering keeps
-functions."
+its functions, validators and renderers apply here too.
+Re-registering keeps functions and validators."
   (let ((catalog (gethash name a2ui--catalogs)))
     (if catalog
         (setf (a2ui-catalog-id catalog) id
@@ -173,6 +201,22 @@ functions."
   "Return function NAME of CATALOG or of a catalog it extends."
   (seq-some (lambda (c) (gethash name (a2ui-catalog-functions c)))
             (a2ui-catalog-ancestors catalog)))
+
+(defun a2ui-catalog-validator (catalog type)
+  "Return the validator of component TYPE in CATALOG or a catalog it extends."
+  (seq-some (lambda (c) (gethash type (a2ui-catalog-validators c)))
+            (a2ui-catalog-ancestors catalog)))
+
+(defmacro a2ui-define-validator (catalog type arglist &rest body)
+  "Define a check for components of TYPE in CATALOG, a catalog symbol.
+ARGLIST names two arguments: the component object and its JSON
+pointer, such as /components/3.  BODY runs after the generic checks
+and returns a list of (PATH . MESSAGE), PATH continuing the
+component's.  A component with errors is not stored, and each error
+is sent to the agent as VALIDATION_FAILED."
+  (declare (indent 3) (debug (symbolp stringp sexp body)))
+  `(puthash ,type (lambda ,arglist ,@body)
+            (a2ui-catalog-validators (a2ui-catalog ',catalog))))
 
 (defun a2ui-catalog (name)
   "Return the registered catalog NAME, or signal an error."
@@ -637,10 +681,12 @@ once, however often the surface re-renders."
   "Return the current time as an ISO 8601 UTC string."
   (format-time-string "%Y-%m-%dT%H:%M:%S.%3NZ" nil t))
 
-(defun a2ui-dispatch-action (surface component &optional scope)
+(defun a2ui-dispatch-action (surface component &optional scope extra)
   "Run COMPONENT's action on SURFACE, resolving bindings in SCOPE.
 An `event' action is sent to the agent and the message returned; a
-`functionCall' action runs locally."
+`functionCall' action runs locally.  EXTRA, an object, is merged into
+the event's context after resolution, its keys winning.  It is never
+resolved, so a value holding a \"path\" key stays data."
   (let ((action (gethash "action" component)))
     (cond
      ((not (hash-table-p action)) nil)
@@ -650,6 +696,8 @@ An `event' action is sent to the agent and the message returned; a
         (when (hash-table-p (gethash "context" event))
           (maphash (lambda (k v) (puthash k (a2ui-resolve v surface scope) context))
                    (gethash "context" event)))
+        (when (hash-table-p extra)
+          (maphash (lambda (k v) (puthash k v context)) extra))
         (a2ui--send (a2ui-surface-session surface)
                     (a2ui-obj "version" "v0.9"
                               "action" (a2ui-obj "name" (gethash "name" event)
@@ -736,12 +784,12 @@ An object must be a binding {path} or a function call {call, args}."
       (cond
        ((not (stringp id)) (list (cons (concat path "/id") "Component id must be a string")))
        ((not (stringp type)) (list (cons (concat path "/component") "Component type must be a string")))
-       ((null specs) nil)
-       ((not (gethash type specs))
+       ((and specs (not (gethash type specs)))
         (list (cons (concat path "/component")
                     (format "Unknown component type %s in catalog %s" type (a2ui-catalog-id catalog)))))
        (t
-        (let ((spec (gethash type specs)))
+        (let ((spec (and specs (gethash type specs)))
+              (validator (a2ui-catalog-validator catalog type)))
           (append
            (cl-loop for prop in (plist-get spec :required)
                     when (eq (gethash prop component 'absent) 'absent)
@@ -751,7 +799,8 @@ An object must be a binding {path} or a function call {call, args}."
            (cl-loop for (prop . shape) in (plist-get spec :refs)
                     for v = (gethash prop component 'absent)
                     unless (eq v 'absent)
-                    append (a2ui--validate-ref shape v (format "%s/%s" path prop))))))))))
+                    append (a2ui--validate-ref shape v (format "%s/%s" path prop)))
+           (when validator (funcall validator component path)))))))))
 
 ;;;; Message application
 

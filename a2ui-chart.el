@@ -70,6 +70,20 @@ error.  At most this many hotspots are made."
   "Most data rows a chart accepts."
   :type 'natnum)
 
+(defcustom a2ui-chart-max-redraws-per-second 4
+  "How often a Chart whose data keeps changing is drawn again.
+Changes in between show the last image until the interval is up; the
+last change is always drawn."
+  :type 'number)
+
+(defcustom a2ui-chart-fallback-rows 20
+  "Rows of data a Chart shows as text where SVG cannot be displayed."
+  :type 'natnum)
+
+(defvar a2ui-chart--now #'float-time
+  "Function returning the time in seconds, for the Chart redraw throttle.
+Tests bind it to drive the clock.")
+
 (define-error 'a2ui-chart-error "Chart error" 'a2ui-error)
 
 ;;;; JSON helpers
@@ -2001,6 +2015,56 @@ POINTS are (X Y REC), sorted by x, without breaks."
            (format-time-string "%Y-%m-%d %H:%M" v (a2ui-chart--ch-zone ch)))
           (t (a2ui-chart--string v)))))
 
+(defun a2ui-chart--cells (cx layer rec)
+  "Return REC's cells in LAYER of CX for the text table, as an alist.
+Keys are channel symbols, and tooltip titles for the tooltip fields."
+  (append
+   (cl-loop for name in '(x y color size x2 y2)
+            for ch = (a2ui-chart--chan layer name)
+            when (a2ui-chart--ch-data-p ch)
+            collect (cons name (a2ui-chart--format-value cx name ch rec)))
+   (mapcar (lambda (e) (cons (a2ui-chart--title (cdr e))
+                             (a2ui-chart--format-value cx (car e) (cdr e) rec)))
+           (a2ui-chart--layer-tips layer))))
+
+(defun a2ui-chart--columns (cx)
+  "Return the text table's columns for CX as a list of (KEY . TITLE).
+The encoded channels come first, x, y, color, size, x2, y2, titled as
+on the axes, then the tooltip fields."
+  (let ((columns nil))
+    (dolist (name '(x y color size x2 y2))
+      (when-let* ((ch (seq-some (lambda (layer)
+                                  (let ((ch (a2ui-chart--chan layer name)))
+                                    (and (a2ui-chart--ch-data-p ch) ch)))
+                                (a2ui-chart--cx-layers cx))))
+        (push (cons name (or (and (memq name '(x y x2 y2)) (a2ui-chart--title ch 'axis))
+                             (a2ui-chart--title ch (and (memq name '(color size)) 'legend))
+                             (a2ui-chart--default-title ch)))
+              columns)))
+    (dolist (layer (a2ui-chart--cx-layers cx))
+      (dolist (e (a2ui-chart--layer-tips layer))
+        (let ((title (a2ui-chart--title (cdr e))))
+          (unless (assoc title columns)
+            (push (cons title title) columns)))))
+    (nreverse columns)))
+
+(defun a2ui-chart--sparkline (cx hotspots)
+  "Return (LABEL . VALUES) when CX is one uncoloured series, else nil.
+That is one line or area layer with no colour channel and a
+quantitative y.  VALUES are its y values in x order, from HOTSPOTS."
+  (let* ((layers (a2ui-chart--cx-layers cx))
+         (layer (car layers))
+         (y (and layer (a2ui-chart--chan layer 'y))))
+    (when (and (= (length layers) 1)
+               (member (a2ui-chart--layer-type layer) '("line" "area"))
+               (not (a2ui-chart--ch-data-p (a2ui-chart--chan layer 'color)))
+               (a2ui-chart--ch-data-p y)
+               (equal (a2ui-chart--ch-type y) "quantitative"))
+      (cons (or (a2ui-chart--title y 'axis) (a2ui-chart--default-title y))
+            (mapcar (lambda (spot) (alist-get 'y (plist-get spot :vals)))
+                    (sort (copy-sequence hotspots)
+                          (lambda (a b) (< (plist-get a :x) (plist-get b :x)))))))))
+
 (defun a2ui-chart--hotspot (cx layer rec shape x y)
   "Return the hotspot of REC in LAYER of CX: SHAPE, centred at X, Y."
   (let ((pairs (a2ui-chart--tooltip cx layer rec)))
@@ -2008,6 +2072,8 @@ POINTS are (X Y REC), sorted by x, without breaks."
           :datum (a2ui-chart--rec-datum rec)
           :tooltip (mapconcat (lambda (p) (concat (car p) ": " (cdr p))) pairs "\n")
           :echo (mapconcat (lambda (p) (concat (car p) ": " (cdr p))) pairs ", ")
+          :cells (a2ui-chart--cells cx layer rec)
+          :vals (a2ui-chart--rec-vals rec)
           :layer (a2ui-chart--layer-index layer)
           :series (a2ui-chart--rec-series rec)
           :x (round x) :y (round y))))
@@ -2400,6 +2466,8 @@ and the font and colours `a2ui-chart-svg' needs.  Signal
           :fg (plist-get theme :fg) :focus-colour (plist-get theme :focus)
           :nodes nodes
           :hotspots (seq-take hotspots a2ui-chart-max-marks)
+          :columns (a2ui-chart--columns cx)
+          :sparkline (a2ui-chart--sparkline cx hotspots)
           :captions (a2ui-chart--cx-captions cx)
           :plot (list (a2ui-chart--cx-px0 cx) (a2ui-chart--cx-py0 cx)
                       (a2ui-chart--cx-px1 cx) (a2ui-chart--cx-py1 cx)))))
@@ -2445,6 +2513,24 @@ hand pointer."
             (list (plist-get spot :shape) 'a2ui-chart
                   (list 'help-echo (plist-get spot :tooltip) 'pointer 'hand)))
           hotspots))
+
+;;;; Hit-testing
+
+(defun a2ui-chart--inside-p (shape x y)
+  "Return non-nil when the point X, Y lies in image map SHAPE."
+  (pcase shape
+    (`(rect (,x0 . ,y0) . (,x1 . ,y1)) (and (<= x0 x x1) (<= y0 y y1)))
+    (`(circle (,cx . ,cy) . ,r)
+     (<= (+ (* (- x cx) (- x cx)) (* (- y cy) (- y cy))) (* r r)))))
+
+(defun a2ui-chart-hit (hotspots x y)
+  "Return the index in HOTSPOTS of the topmost one containing X, Y, or nil.
+X and Y are pixels of the image, as `posn-object-x-y' gives them.
+Later hotspots are drawn over earlier ones."
+  (let ((spots (vconcat hotspots)))
+    (cl-loop for i downfrom (1- (length spots)) to 0
+             when (a2ui-chart--inside-p (plist-get (aref spots i) :shape) x y)
+             return i)))
 
 (cl-defun a2ui-chart-render (spec rows width height &optional theme
                                   &key title font-size font-family focus)

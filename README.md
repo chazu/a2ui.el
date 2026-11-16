@@ -23,11 +23,12 @@ Let AI agents draw native, interactive UI in Emacs: forms, tables, diffs and pic
   - Code (fontified by the language's major mode)
   - Picker (`completing-read`), FileRef and OrgText
   - Progress and Sparkline
+  - Chart (a Vega-Lite subset drawn as SVG in your theme's colours; it redraws as its bound data changes, a click or RET on a mark sends the agent that datum, and where images can't show it is a table)
 - **Status colours and conditional parts**: Text, Progress, Sparkline and Table cells take a `tone` (`success`, `warning`, `error` or `muted`) drawn with your theme's faces. Any component takes `visible`, bound to data, so an agent can show or hide parts of a surface without resending it.
-- **Live binding**: inputs write to the data model as you type, and checks run as you go. A field's errors show once you've touched it, or after a blocked submit.
+- **Live binding**: inputs write to the data model as you type, and checks run as you go. A field's errors show once you've touched it, or after a blocked submit. Charts and tables bound to data redraw as an agent streams updates into it.
 - **Works with the agents you already use**: gptel (native tools), agent-shell (Claude Code, Codex and other ACP agents), Claude Code or Codex in a terminal (through an MCP server inside Emacs), and any [AG-UI](https://docs.ag-ui.com) agent. See [Connecting an agent](#connecting-an-agent).
 - **Feedback for the model**: invalid surfaces come back to it as compact errors so it can fix them. AG-UI interrupts become forms generated from their `responseSchema`, or Approve/Reject surfaces without one.
-- **Token-efficient prompting**: models get a compact catalog digest of about 1,200 tokens, only when they ask for it, instead of a 5,000-token JSON Schema. `update_a2ui` changes part of a surface without resending it.
+- **Token-efficient prompting**: models get a compact catalog digest of about 1,300 tokens, only when they ask for it, instead of a 5,000-token JSON Schema. `update_a2ui` changes part of a surface without resending it.
 - **Saved UIs**: agents can save named surfaces in a repository folder, list them, and recall them in a later conversation with their field values intact, or with new values filled in.
 - **Knowing when an agent waits**: while an agent waits for your button press or an AG-UI interrupt waits for your answer, the mode line says so, and you're told if its surface is off screen. `M-x a2ui-goto-waiting` takes you there.
 - **No agent required**: `a2ui-replay-file` renders a file of A2UI messages.
@@ -84,6 +85,7 @@ Press `[Merge]` without picking a reviewer and the button refuses. Pick one, pre
 - **A Kubernetes rollout, live** (`examples/k8s-rollout.el`, shown above). A scripted agent runs a simulated rollout through one surface that updates every second: pods, telemetry with sparklines, the PodDisruptionBudget and events. When the new pods run out of memory, it pauses and asks you what to do.
 - **Asking questions with a form** (`examples/intake-form.jsonl`). Instead of asking five questions in prose, an agent shows a form with its guesses filled in, and gets the whole spec back in one action.
 - **A saved release checklist** (`examples/release-checklist.jsonl`, saved as `.a2ui/release.json`). An agent working in this repository can recall it and fill it in from `git log`.
+- **A live chart** (`examples/live-chart.el`). A scripted agent streams a load test into two Charts bound to the data model; click a point and it tells you about it.
 - **A code review** (`examples/code-review.jsonl`), the Quick start surface.
 
 ```elisp
@@ -165,7 +167,7 @@ frontend tools that run in Emacs, and the library is the one for the
 
 Ask for UI in any gptel chat buffer, e.g. *"Show me a form to collect the deploy target and replica count."* When you press a button, the press is typed into the chat as `User performed action "…" … Context: {…}` and sent, so the model answers in the conversation. Set `a2ui-gptel-send-actions` to nil to have the model wait in `a2ui_await_action` instead. Each chat buffer has its own surfaces.
 
-You can turn the tools on or off per buffer from gptel's tool menu (category `a2ui`). Small local models often skip `a2ui_catalog` and guess component shapes. Setting `a2ui-tools-catalog-in-description` to t puts the digest in the tool description, at about 1,200 tokens per request.
+You can turn the tools on or off per buffer from gptel's tool menu (category `a2ui`). Small local models often skip `a2ui_catalog` and guess component shapes. Setting `a2ui-tools-catalog-in-description` to t puts the digest in the tool description, at about 1,300 tokens per request.
 
 Use a model that calls tools reliably. These were checked live with `examples/agents/drive-gptel.el`, through OpenRouter:
 - Claude Haiku 5.5 got it right on the first try, both waiting in `a2ui_await_action` and taking the press as a chat message.
