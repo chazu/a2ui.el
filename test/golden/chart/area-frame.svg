@@ -1,0 +1,25 @@
+<svg width="400" height="240" version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g font-family="Sans" font-size="11" fill="#1a1a1a">
+<text x="37.6" y="212.8" text-anchor="middle">0</text>
+<text x="84.63" y="212.8" text-anchor="middle">0.5</text>
+<text x="131.67" y="212.8" text-anchor="middle">1</text>
+<text x="178.7" y="212.8" text-anchor="middle">1.5</text>
+<text x="225.73" y="212.8" text-anchor="middle">2</text>
+<text x="272.77" y="212.8" text-anchor="middle">2.5</text>
+<text x="319.8" y="212.8" text-anchor="middle">3</text>
+<text x="178.7" y="229.8" text-anchor="middle" font-weight="bold">hour</text>
+<text x="31.6" y="201.85" text-anchor="end">0</text>
+<text x="31.6" y="157.35" text-anchor="end">2</text>
+<text x="31.6" y="112.85" text-anchor="end">4</text>
+<text x="31.6" y="68.35" text-anchor="end">6</text>
+<text x="31.6" y="23.85" text-anchor="end">8</text>
+<text x="16.8" y="109" text-anchor="middle" font-weight="bold" transform="rotate(-90 16.8 109)">gb</text>
+<text x="345" y="29.35" font-weight="bold">kind</text>
+<rect x="345" y="38.1" width="10" height="10" fill="#7b2fbf">
+</rect>
+<text x="359" y="46.95">read</text>
+<rect x="345" y="53.5" width="10" height="10" fill="#0055cc">
+</rect>
+<text x="359" y="62.35">write</text>
+</g>
+</svg>

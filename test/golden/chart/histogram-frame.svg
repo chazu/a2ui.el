@@ -1,0 +1,19 @@
+<svg width="400" height="240" version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g font-family="Sans" font-size="11" fill="#1a1a1a">
+<text x="37.6" y="212.8" text-anchor="middle">10</text>
+<text x="86.34" y="212.8" text-anchor="middle">20</text>
+<text x="135.09" y="212.8" text-anchor="middle">30</text>
+<text x="183.83" y="212.8" text-anchor="middle">40</text>
+<text x="232.57" y="212.8" text-anchor="middle">50</text>
+<text x="281.31" y="212.8" text-anchor="middle">60</text>
+<text x="330.06" y="212.8" text-anchor="middle">70</text>
+<text x="378.8" y="212.8" text-anchor="middle">80</text>
+<text x="208.2" y="229.8" text-anchor="middle" font-weight="bold">ms (binned)</text>
+<text x="31.6" y="201.85" text-anchor="end">0</text>
+<text x="31.6" y="157.35" text-anchor="end">1</text>
+<text x="31.6" y="112.85" text-anchor="end">2</text>
+<text x="31.6" y="68.35" text-anchor="end">3</text>
+<text x="31.6" y="23.85" text-anchor="end">4</text>
+<text x="16.8" y="109" text-anchor="middle" font-weight="bold" transform="rotate(-90 16.8 109)">Count of Records</text>
+</g>
+</svg>

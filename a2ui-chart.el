@@ -1190,7 +1190,8 @@ TEMPORAL-FIELDS are the fields the layer encodes as temporal."
 (cl-defstruct (a2ui-chart--cx (:constructor a2ui-chart--cx-make) (:copier nil))
   "The state of one chart while it is laid out."
   width height fs family theme title layers kinds xs ys color size
-  legends captions px0 px1 py0 py1 invalid downsampled clip)
+  legends captions px0 px1 py0 py1 invalid downsampled clip
+  max-marks canvas strip-min lazy)
 
 (defun a2ui-chart--kind (cx axis)
   "Return the scale kind of AXIS (x, y, color or size) in CX."
@@ -1890,8 +1891,14 @@ BELOW lays them out in rows under the plot.  Return (WIDTH HEIGHT NODES)."
                        (+ 6 fs (if (a2ui-chart--axis-title cx 'x) (+ fs 6) 0))
                      0))
          (caption-h (* 1.4 fs (length (a2ui-chart--cx-captions cx))))
-         (py0 (+ pad title-h (* 0.5 fs)))
-         (py1 (max (+ py0 20) (- h pad caption-h legend-h x-axis-h)))
+         ;; In hybrid layout the top and bottom strips around the
+         ;; canvas rect are at least STRIP pixels tall.
+         (strip (and (a2ui-chart--cx-canvas cx) (a2ui-chart--cx-strip-min cx)))
+         (py0 (let ((y (+ pad title-h (* 0.5 fs))))
+                (if strip (max y (ceiling strip)) y)))
+         (py1 (max (+ py0 20)
+                   (let ((y (- h pad caption-h legend-h x-axis-h)))
+                     (if strip (min y (- (floor (- h strip)) 4)) y))))
          (y-band (eq (a2ui-chart--kind cx 'y) 'band))
          (ys (a2ui-chart--position-scale cx 'y (if y-band py0 py1) (if y-band py1 py0)))
          (y-label-w (if (a2ui-chart--axis-on cx 'y)
@@ -2065,18 +2072,57 @@ quantitative y.  VALUES are its y values in x order, from HOTSPOTS."
                     (sort (copy-sequence hotspots)
                           (lambda (a b) (< (plist-get a :x) (plist-get b :x)))))))))
 
+(defun a2ui-chart--join-tooltip (pairs separator)
+  "Return tooltip PAIRS, (TITLE . VALUE), as one string joined by SEPARATOR."
+  (mapconcat (lambda (p) (concat (car p) ": " (cdr p))) pairs separator))
+
 (defun a2ui-chart--hotspot (cx layer rec shape x y)
-  "Return the hotspot of REC in LAYER of CX: SHAPE, centred at X, Y."
-  (let ((pairs (a2ui-chart--tooltip cx layer rec)))
-    (list :shape shape
-          :datum (a2ui-chart--rec-datum rec)
-          :tooltip (mapconcat (lambda (p) (concat (car p) ": " (cdr p))) pairs "\n")
-          :echo (mapconcat (lambda (p) (concat (car p) ": " (cdr p))) pairs ", ")
-          :cells (a2ui-chart--cells cx layer rec)
-          :vals (a2ui-chart--rec-vals rec)
-          :layer (a2ui-chart--layer-index layer)
-          :series (a2ui-chart--rec-series rec)
-          :x (round x) :y (round y))))
+  "Return the hotspot of REC in LAYER of CX: SHAPE, centred at X, Y.
+When CX's tooltips are lazy, the hotspot has a :source, (CX LAYER
+REC), in place of :tooltip, :echo and :cells."
+  (if (a2ui-chart--cx-lazy cx)
+      (list :shape shape
+            :datum (a2ui-chart--rec-datum rec)
+            :source (list cx layer rec)
+            :vals (a2ui-chart--rec-vals rec)
+            :layer (a2ui-chart--layer-index layer)
+            :series (a2ui-chart--rec-series rec)
+            :x (round x) :y (round y))
+    (let ((pairs (a2ui-chart--tooltip cx layer rec)))
+      (list :shape shape
+            :datum (a2ui-chart--rec-datum rec)
+            :tooltip (a2ui-chart--join-tooltip pairs "\n")
+            :echo (a2ui-chart--join-tooltip pairs ", ")
+            :cells (a2ui-chart--cells cx layer rec)
+            :vals (a2ui-chart--rec-vals rec)
+            :layer (a2ui-chart--layer-index layer)
+            :series (a2ui-chart--rec-series rec)
+            :x (round x) :y (round y)))))
+
+(defun a2ui-chart--hotspot-pairs (hotspot)
+  "Return the tooltip pairs of HOTSPOT, a lazy one, from its :source."
+  (apply #'a2ui-chart--tooltip (plist-get hotspot :source)))
+
+(defun a2ui-chart-hotspot-tooltip (hotspot)
+  "Return HOTSPOT's tooltip, its lines joined by newlines.
+HOTSPOT is from `a2ui-chart-scene', with lazy tooltips or without."
+  (if (plist-member hotspot :tooltip)
+      (plist-get hotspot :tooltip)
+    (a2ui-chart--join-tooltip (a2ui-chart--hotspot-pairs hotspot) "\n")))
+
+(defun a2ui-chart-hotspot-echo (hotspot)
+  "Return HOTSPOT's tooltip for the echo area, its lines joined by commas.
+HOTSPOT is from `a2ui-chart-scene', with lazy tooltips or without."
+  (if (plist-member hotspot :echo)
+      (plist-get hotspot :echo)
+    (a2ui-chart--join-tooltip (a2ui-chart--hotspot-pairs hotspot) ", ")))
+
+(defun a2ui-chart-hotspot-cells (hotspot)
+  "Return HOTSPOT's cells for the text table, an alist.
+HOTSPOT is from `a2ui-chart-scene', with lazy tooltips or without."
+  (if (plist-member hotspot :cells)
+      (plist-get hotspot :cells)
+    (apply #'a2ui-chart--cells (plist-get hotspot :source))))
 
 (defun a2ui-chart--rect-shape (x0 y0 x1 y1)
   "Return an image map rectangle from X0, Y0 to X1, Y1."
@@ -2345,7 +2391,9 @@ Bands lose PADDING of their step."
         (unless (member (a2ui-chart--layer-type layer) '("line" "area")) (cl-incf other n))))
     (cons total other)))
 
-(cl-defun a2ui-chart-scene (spec rows width height theme &key title font-size font-family)
+(cl-defun a2ui-chart-scene (spec rows width height theme
+                                 &key title font-size font-family
+                                 canvas strip-min max-marks lazy-tooltips)
   "Lay out chart SPEC over ROWS in WIDTH by HEIGHT pixels, coloured by THEME.
 ROWS is a vector of row objects, or nil for spec.data.values.  THEME is
 a plist from `a2ui-chart-theme'.  TITLE, when non-nil, wins over the
@@ -2355,18 +2403,36 @@ name or nil.
 Return a plist: :width, :height, :nodes (SVG nodes), :hotspots (in
 datum order, each a plist with :shape, an image map area; :datum;
 :tooltip, its lines joined by newlines; :echo, joined by commas;
-:layer, :series, :x and :y), :captions (strings), :plot (X0 Y0 X1 Y1)
-and the font and colours `a2ui-chart-svg' needs.  Signal
-`a2ui-chart-error' when SPEC or ROWS cannot be drawn."
+:cells; :layer, :series, :x and :y), :captions (strings), :plot (X0
+Y0 X1 Y1) and the font and colours `a2ui-chart-svg' needs.  Signal
+`a2ui-chart-error' when SPEC or ROWS cannot be drawn.
+
+CANVAS non-nil asks for the hybrid layout, where marks are painted
+on a canvas.  The scene then also has :canvas (X0 Y0 X1 Y1), the
+plot rounded outward to integers and grown by 4 pixels on the left
+and bottom to hold the axis lines and ticks; :mark-nodes, the
+gridlines, marks, axis lines and ticks in draw order; and
+:frame-nodes, everything else, none of it inside :canvas.  STRIP-MIN,
+in pixels, is then the least height of the strips above and below
+:canvas.
+
+MAX-MARKS, by default `a2ui-chart-max-marks', limits the marks that
+are not on lines or areas, and the hotspots.  LAZY-TOOLTIPS non-nil
+leaves :tooltip, :echo and :cells out of the hotspots, to be made
+when needed by `a2ui-chart-hotspot-tooltip', `a2ui-chart-hotspot-echo'
+and `a2ui-chart-hotspot-cells'."
   (let ((problems (a2ui-chart-validate spec rows)))
     (when problems (a2ui-chart--signal (car problems))))
   (let* ((rows (append (or rows (a2ui-chart--get (a2ui-chart--get spec "data") "values")) nil))
          (fs (or font-size 11))
          (layers (a2ui-chart--layers spec))
+         (max-marks (or max-marks a2ui-chart-max-marks))
          (cx (a2ui-chart--cx-make
               :width width :height height :fs fs :family font-family :theme theme
               :title (or title (a2ui-chart--spec-title spec))
-              :layers layers :invalid (make-hash-table :test 'eq))))
+              :layers layers :invalid (make-hash-table :test 'eq)
+              :max-marks max-marks :canvas canvas :strip-min strip-min
+              :lazy lazy-tooltips)))
     (setf (a2ui-chart--cx-kinds cx)
           (list (cons 'x (a2ui-chart--find-kind layers '(x x2)))
                 (cons 'y (a2ui-chart--find-kind layers '(y y2)))
@@ -2380,10 +2446,10 @@ and the font and colours `a2ui-chart-svg' needs.  Signal
     (a2ui-chart--size-scale cx)
     (mapc #'a2ui-chart--stack layers)
     (let ((count (a2ui-chart--mark-count cx)))
-      (when (> (cdr count) a2ui-chart-max-marks)
+      (when (> (cdr count) max-marks)
         (a2ui-chart--signal
          (format "Chart would draw %d marks; at most %d; aggregate (aggregate, bin or timeUnit) or filter first"
-                 (car count) a2ui-chart-max-marks))))
+                 (car count) max-marks))))
     (setf (a2ui-chart--cx-legends cx) (a2ui-chart--legend-specs cx))
     (let ((invalid (hash-table-count (a2ui-chart--cx-invalid cx))))
       (when (> invalid 0)
@@ -2405,7 +2471,10 @@ and the font and colours `a2ui-chart-svg' needs.  Signal
          (fs (a2ui-chart--cx-fs cx)) (cw (* 0.6 fs))
          (w (a2ui-chart--cx-width cx)) (h (a2ui-chart--cx-height cx)) (pad 8)
          (axes (a2ui-chart--draw-axes cx))
-         (marks nil) (hotspots nil) (nodes nil))
+         ;; Axis lines and ticks are lines; their labels are text.
+         (axis-lines (seq-filter (lambda (n) (eq (dom-tag n) 'line)) (cdr axes)))
+         (axis-labels (seq-remove (lambda (n) (eq (dom-tag n) 'line)) (cdr axes)))
+         (marks nil) (hotspots nil) (nodes nil) (plotted nil) (frame nil))
     (dolist (layer (a2ui-chart--cx-layers cx))
       (let ((drawn (pcase (a2ui-chart--layer-type layer)
                      ((or "bar" "rect") (a2ui-chart--draw-bars cx layer))
@@ -2423,21 +2492,19 @@ and the font and colours `a2ui-chart-svg' needs.  Signal
                                          (or (< (plist-get a :x) (plist-get b :x))
                                              (and (= (plist-get a :x) (plist-get b :x))
                                                   (< (plist-get a :y) (plist-get b :y)))))))))))))
-    (setq nodes (car axes))
     (let ((ys (a2ui-chart--cx-ys cx)) (xs (a2ui-chart--cx-xs cx)))
-      (if (or (a2ui-chart--scale-fixed xs) (a2ui-chart--scale-fixed ys))
-          (let ((x0 (a2ui-chart--cx-px0 cx)) (y0 (a2ui-chart--cx-py0 cx)))
-            (setq nodes
-                  (append nodes
-                          (list (a2ui-chart--node
-                                 'clipPath '(id "a2ui-chart-clip")
-                                 (a2ui-chart--node 'rect (list 'x x0 'y y0
-                                                               'width (- (a2ui-chart--cx-px1 cx) x0)
-                                                               'height (- (a2ui-chart--cx-py1 cx) y0))))
-                                (apply #'a2ui-chart--node 'g '(clip-path "url(#a2ui-chart-clip)")
-                                       marks)))))
-        (setq nodes (append nodes marks))))
-    (setq nodes (append nodes (cdr axes)))
+      (setq plotted
+            (if (or (a2ui-chart--scale-fixed xs) (a2ui-chart--scale-fixed ys))
+                (let ((x0 (a2ui-chart--cx-px0 cx)) (y0 (a2ui-chart--cx-py0 cx)))
+                  (list (a2ui-chart--node
+                         'clipPath '(id "a2ui-chart-clip")
+                         (a2ui-chart--node 'rect (list 'x x0 'y y0
+                                                       'width (- (a2ui-chart--cx-px1 cx) x0)
+                                                       'height (- (a2ui-chart--cx-py1 cx) y0))))
+                        (apply #'a2ui-chart--node 'g '(clip-path "url(#a2ui-chart-clip)")
+                               marks)))
+              marks)))
+    (setq nodes (append (car axes) plotted (cdr axes)))
     (when (a2ui-chart--cx-legends cx)
       (let* ((right (>= w 360))
              (box (if right
@@ -2447,9 +2514,9 @@ and the font and colours `a2ui-chart-svg' needs.  Signal
                       (a2ui-chart--legends
                        cx pad (- h pad (* 1.4 fs (length (a2ui-chart--cx-captions cx))) lh)
                        (- w (* 2 pad)) t)))))
-        (setq nodes (append nodes (nth 2 box)))))
+        (setq frame (append frame (nth 2 box)))))
     (when (a2ui-chart--cx-title cx)
-      (setq nodes (append nodes
+      (setq frame (append frame
                           (list (a2ui-chart--text (/ w 2.0) (+ pad (* 1.15 fs))
                                                   (a2ui-chart--fit (a2ui-chart--cx-title cx) (- w (* 2 pad))
                                                                    (* 1.15 cw))
@@ -2457,20 +2524,28 @@ and the font and colours `a2ui-chart-svg' needs.  Signal
                                                   'font-size (round (* 1.15 fs)))))))
     (let ((captions (a2ui-chart--cx-captions cx)))
       (cl-loop for caption in captions for i from 0
-               do (setq nodes
-                        (append nodes
+               do (setq frame
+                        (append frame
                                 (list (a2ui-chart--text
                                        pad (- h pad (* 1.4 fs (- (length captions) i 1)) (* 0.3 fs))
                                        caption 'fill (plist-get theme :axis)))))))
-    (list :width w :height h :font-size fs :font-family (a2ui-chart--cx-family cx)
-          :fg (plist-get theme :fg) :focus-colour (plist-get theme :focus)
-          :nodes nodes
-          :hotspots (seq-take hotspots a2ui-chart-max-marks)
-          :columns (a2ui-chart--columns cx)
-          :sparkline (a2ui-chart--sparkline cx hotspots)
-          :captions (a2ui-chart--cx-captions cx)
-          :plot (list (a2ui-chart--cx-px0 cx) (a2ui-chart--cx-py0 cx)
-                      (a2ui-chart--cx-px1 cx) (a2ui-chart--cx-py1 cx)))))
+    (append
+     (list :width w :height h :font-size fs :font-family (a2ui-chart--cx-family cx)
+           :fg (plist-get theme :fg) :focus-colour (plist-get theme :focus)
+           :nodes (append nodes frame)
+           :hotspots (seq-take hotspots (a2ui-chart--cx-max-marks cx))
+           :columns (a2ui-chart--columns cx)
+           :sparkline (a2ui-chart--sparkline cx hotspots)
+           :captions (a2ui-chart--cx-captions cx)
+           :plot (list (a2ui-chart--cx-px0 cx) (a2ui-chart--cx-py0 cx)
+                       (a2ui-chart--cx-px1 cx) (a2ui-chart--cx-py1 cx)))
+     (and (a2ui-chart--cx-canvas cx)
+          (list :frame-nodes (append axis-labels frame)
+                :mark-nodes (append (car axes) plotted axis-lines)
+                :canvas (list (floor (- (a2ui-chart--cx-px0 cx) 4))
+                              (floor (a2ui-chart--cx-py0 cx))
+                              (ceiling (a2ui-chart--cx-px1 cx))
+                              (ceiling (+ (a2ui-chart--cx-py1 cx) 4))))))))
 
 (defun a2ui-chart--focus-node (hotspot colour)
   "Return an outline of HOTSPOT's shape in COLOUR."
@@ -2485,19 +2560,30 @@ and the font and colours `a2ui-chart-svg' needs.  Signal
                                          'r (cddr shape) 'fill "none"
                                          'stroke colour 'stroke-width 2))))))
 
-(defun a2ui-chart-svg (scene &optional focus)
-  "Return the SVG of SCENE, from `a2ui-chart-scene', as an svg.el dom.
-FOCUS, an index into the scene's hotspots, draws that datum's outline."
-  (let ((svg (svg-create (round (plist-get scene :width)) (round (plist-get scene :height))))
-        (spot (and focus (nth focus (plist-get scene :hotspots)))))
+(defun a2ui-chart--svg (scene nodes)
+  "Return an svg.el dom the size of SCENE, holding NODES."
+  (let ((svg (svg-create (round (plist-get scene :width)) (round (plist-get scene :height)))))
     (dom-append-child svg (apply #'a2ui-chart--node 'g
                                  (list 'font-family (plist-get scene :font-family)
                                        'font-size (plist-get scene :font-size)
                                        'fill (plist-get scene :fg))
-                                 (plist-get scene :nodes)))
+                                 nodes))
+    svg))
+
+(defun a2ui-chart-svg (scene &optional focus)
+  "Return the SVG of SCENE, from `a2ui-chart-scene', as an svg.el dom.
+FOCUS, an index into the scene's hotspots, draws that datum's outline."
+  (let ((svg (a2ui-chart--svg scene (plist-get scene :nodes)))
+        (spot (and focus (nth focus (plist-get scene :hotspots)))))
     (when spot
       (dom-append-child svg (a2ui-chart--focus-node spot (plist-get scene :focus-colour))))
     svg))
+
+(defun a2ui-chart-frame-svg (scene)
+  "Return the frame SVG of SCENE, a hybrid one, as an svg.el dom.
+It holds SCENE's :frame-nodes, the titles, labels, legends and
+captions around its :canvas rect, and is SCENE's full size."
+  (a2ui-chart--svg scene (plist-get scene :frame-nodes)))
 
 (defun a2ui-chart-svg-string (svg)
   "Return SVG, an svg.el dom, as a string."
