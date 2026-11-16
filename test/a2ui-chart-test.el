@@ -343,6 +343,41 @@ wide, 0.8 of it above the baseline and 0.2 below."
               ,name (a2ui-chart-test--painted (a2ui-chart-test--hybrid ,spec ,rows))))
           t)))
 
+;; Through the native module, when it is compiled: the painter's
+;; primitives then draw into a module buffer, and every marks golden
+;; must come out byte for byte the same.
+(ert-deftest a2ui-chart-module-marks-goldens ()
+  (skip-unless (let ((a2ui-raster-module-inhibit nil))
+                 (and (a2ui-raster-module-load t) (a2ui-raster-module-p))))
+  (dolist (golden a2ui-chart-test--goldens)
+    (ert-info ((nth 0 golden) :prefix "Golden: ")
+      (pcase-let* ((scene (a2ui-chart-test--hybrid (nth 1 golden) (nth 2 golden)))
+                   (`(,x0 ,y0 ,x1 ,y1) (plist-get scene :canvas))
+                   (w (- x1 x0)) (h (- y1 y0))
+                   (lisp (a2ui-chart-paint scene (a2ui-raster-create w h)))
+                   (raster (a2ui-raster-create w h)))
+        (should (a2ui-raster-attach raster (a2ui-raster-module-buffer w h) t))
+        (a2ui-chart-paint scene raster)
+        (should (equal (a2ui-raster-to-ppm raster) (a2ui-raster-to-ppm lisp)))
+        (unless (getenv "A2UI_UPDATE_GOLDEN")
+          (a2ui-chart-test--marks-golden (nth 0 golden) raster))
+        ;; The focus ring, at scale 2, and its removal.
+        (let* ((big (a2ui-chart-paint scene (a2ui-raster-create (* 2 w) (* 2 h)) 2))
+               (module (a2ui-raster-create (* 2 w) (* 2 h)))
+               (spots (length (plist-get scene :hotspots))))
+          (should (a2ui-raster-attach module (a2ui-raster-module-buffer (* 2 w) (* 2 h)) t))
+          (a2ui-chart-paint scene module 2)
+          (when (> spots 0)
+            (let ((index (/ spots 2)))
+              (let ((a (a2ui-chart-paint-focus scene big index nil 2))
+                    (b (a2ui-chart-paint-focus scene module index nil 2)))
+                (should (equal (a2ui-raster-pixels (a2ui-raster-sync module))
+                               (a2ui-raster-pixels big)))
+                (a2ui-chart-paint-focus scene big nil a 2)
+                (a2ui-chart-paint-focus scene module nil b 2))))
+          (should (equal (a2ui-raster-pixels (a2ui-raster-sync module))
+                         (a2ui-raster-pixels big))))))))
+
 (defconst a2ui-chart-test--paint-inks
   '((?. . "#000000") (?# . "#000001") (?o . "#000002"))
   "Picture characters and the colours they stand for in painter tests.")

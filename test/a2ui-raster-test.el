@@ -7,6 +7,11 @@
 ;; background (pixel value 0), "#" for ink 1 and "o" for ink 2.  Larger
 ;; scenes are compared with binary PPM files under golden/raster/.  Set
 ;; A2UI_UPDATE_GOLDEN=1 to rewrite them.
+;;
+;; The native module's tests skip unless it is compiled and loads: run
+;; M-x a2ui-raster-module-compile (or the same through `eldev exec')
+;; first.  They draw into module buffers, so they run on any Emacs with
+;; the module; drawing into a real canvas needs Emacs 32.
 
 ;;; Code:
 
@@ -36,11 +41,28 @@ Pixel values outside `a2ui-raster-test--inks' show as \"?\"."
                             (mapcar (lambda (c) (cdr (assq c a2ui-raster-test--inks))) row))
                           picture)))
 
+(defvar a2ui-raster-test--module nil
+  "Non-nil to make the test rasters draw through the native module.")
+
+(defun a2ui-raster-test--module-p ()
+  "Return non-nil when the native module is compiled and loaded."
+  (let ((a2ui-raster-module-inhibit nil))
+    (and (a2ui-raster-module-load t) (a2ui-raster-module-p))))
+
+(defun a2ui-raster-test--raster (width height &optional colour)
+  "Return a new WIDTH by HEIGHT raster of COLOUR for a test.
+With `a2ui-raster-test--module', it draws into a module buffer."
+  (let ((r (a2ui-raster-create width height colour)))
+    (when a2ui-raster-test--module
+      (should (a2ui-raster-attach r (a2ui-raster-module-buffer width height))))
+    r))
+
 (defmacro a2ui-raster-test--draws (picture &rest body)
   "Check that BODY, drawing into the 8 by 8 raster `r', makes PICTURE."
   (declare (indent 1))
-  `(let ((r (a2ui-raster-create 8 8 0)))
+  `(let ((r (a2ui-raster-test--raster 8 8 0)))
      ,@body
+     (a2ui-raster-sync r)
      (should (equal (a2ui-raster-test--picture r) ',picture))
      (should (equal (a2ui-raster-pixels r) (a2ui-raster-test--vector ',picture)))))
 
@@ -443,12 +465,12 @@ Pixel values outside `a2ui-raster-test--inks' show as \"?\"."
                         '("#268bd2" "#dc322f" "#859900" "#b58900" "#6c71c4" "#2aa198"))
           :faint (a2ui-raster-colour "#268bd2" 0.35 bg))))
 
-(ert-deftest a2ui-raster-golden-plot ()
-  ;; A small chart plot: grid, axes, an area, a line, points, bars and
-  ;; a focus ring, as the Chart painter will draw them.
+(defun a2ui-raster-test--plot (r)
+  "Draw a small chart plot into R, 96 by 64, and return R.
+Grid, axes, an area, a line, points, bars and a focus ring, as the
+Chart painter draws them."
   (let* ((p (a2ui-raster-test--palette))
          (inks (plist-get p :inks))
-         (r (a2ui-raster-create 96 64 (plist-get p :bg)))
          (xs '(8 20 32 44 56 68 80 92))
          (ys '(50 34 40 22 28 12 18 6))
          (points (cl-mapcar #'cons xs ys)))
@@ -463,15 +485,21 @@ Pixel values outside `a2ui-raster-test--inks' show as \"?\"."
     (a2ui-raster-ring r 56 28 5 (nth 4 inks) 2)
     (a2ui-raster-hline r 6 95 58 (plist-get p :axis))
     (a2ui-raster-vline r 6 0 58 (plist-get p :axis))
-    (a2ui-raster-test--golden "plot" r)))
+    r))
 
-(ert-deftest a2ui-raster-golden-shapes ()
-  ;; Discs and rings of radius 1 to 5, a fan of lines for each width
-  ;; from 1 to 4, and an even-odd star with a square hole, the last fan
-  ;; and the star clipped at the edges.
+(ert-deftest a2ui-raster-golden-plot ()
+  (a2ui-raster-test--golden
+   "plot" (a2ui-raster-test--plot
+           (a2ui-raster-create 96 64 (plist-get (a2ui-raster-test--palette) :bg)))))
+
+(defun a2ui-raster-test--shapes (r)
+  "Draw discs, rings, lines and a polygon into R, 128 by 96, and return R.
+Discs and rings of radius 1 to 5, a fan of lines for each width from
+1 to 4, and an even-odd star with a square hole, the last fan and
+the star clipped at the edges."
   (let* ((p (a2ui-raster-test--palette))
-         (inks (plist-get p :inks))
-         (r (a2ui-raster-create 128 96 (plist-get p :bg))))
+         (inks (plist-get p :inks)))
+    (a2ui-raster-clear r (plist-get p :bg))
     (cl-loop for radius from 1 to 5 for x from 4 by 14
              do (a2ui-raster-disc r x 6 radius (nth 0 inks))
              (a2ui-raster-ring r x 20 radius (nth 1 inks)))
@@ -486,7 +514,229 @@ Pixel values outside `a2ui-raster-test--inks' show as \"?\"."
                                                       (cons (+ 108 (* 26 (cos a))) (+ 74 (* 26 (sin a))))))
                                    '(nil (103 . 69) (113 . 69) (113 . 79) (103 . 79)))
                          (nth 5 inks))
-    (a2ui-raster-test--golden "shapes" r)))
+    r))
+
+(ert-deftest a2ui-raster-golden-shapes ()
+  (a2ui-raster-test--golden "shapes" (a2ui-raster-test--shapes (a2ui-raster-create 128 96))))
+
+;;;; Discs in one go, and cells
+
+(ert-deftest a2ui-raster-discs ()
+  (a2ui-raster-test--draws
+      ("##...###" "##...###" "#....###" "........"
+       "........" "........" "......oo" "......o.")
+    (a2ui-raster-discs r '((0 . 0) (6 . 1) (-1 . 1)) 1 1)
+    (a2ui-raster-discs r '((7.5 . 7.5)) 1 2 1))
+  ;; The same as one disc or ring at a time.
+  (let ((points '((1 . 1) (4.5 . 3) (7 . 6) (-3 . 2)))
+        (a (a2ui-raster-create 8 8 0))
+        (b (a2ui-raster-create 8 8 0)))
+    (a2ui-raster-discs a points 2 1)
+    (a2ui-raster-discs a points 3 2 1)
+    (dolist (p points) (a2ui-raster-disc b (car p) (cdr p) 2 1))
+    (dolist (p points) (a2ui-raster-ring b (car p) (cdr p) 3 2 1))
+    (should (equal (a2ui-raster-pixels a) (a2ui-raster-pixels b)))))
+
+(ert-deftest a2ui-raster-cells ()
+  ;; Two by two cells over the whole raster: each a 4 by 4 square.
+  (a2ui-raster-test--draws
+      ("....####" "....####" "....####" "....####"
+       "oooo...." "oooo...." "oooo...." "oooo....")
+    (a2ui-raster-cells r 0 0 8 8 2 [0 1 2 0]))
+  ;; Three columns over 8 pixels share them out by pixel centre (3, 2
+  ;; and 3 pixels), and a partial row of COLOURS is left out; the area
+  ;; clips.
+  (a2ui-raster-test--draws
+      ("##...###" "##...###" "##...###" "........"
+       "........" "........" "........" "........")
+    (a2ui-raster-cells r 0 0 8 3 3 [1 0 1 2])
+    (a2ui-raster-cells r 2 -4 1 7 1 [0]))
+  ;; Areas cover pixel centres, as rects do; nothing for no cells.
+  (a2ui-raster-test--draws
+      ("........" "........" "...##..." "...oo..." "...oo..."
+       "........" "........" "........")
+    (a2ui-raster-cells r 2.6 1.6 2 3 1 [1 2 2])
+    (a2ui-raster-cells r 0 0 8 8 0 [1])
+    (a2ui-raster-cells r 0 0 8 8 2 [1])))
+
+;;;; The native module
+
+(defconst a2ui-raster-test--exact
+  '(a2ui-raster-fill-rect-clips a2ui-raster-fill-rect-covers-pixel-centres
+    a2ui-raster-hline-and-vline-clip a2ui-raster-line-straight-and-single
+    a2ui-raster-line-width a2ui-raster-line-clips a2ui-raster-polyline-breaks
+    a2ui-raster-disc-radii a2ui-raster-disc-clips a2ui-raster-ring
+    a2ui-raster-ring-clips a2ui-raster-polygon-even-odd
+    a2ui-raster-polygon-covers-pixel-centres a2ui-raster-polygon-clips
+    a2ui-raster-discs a2ui-raster-cells)
+  "The tests of exact pictures, drawn with `a2ui-raster-test--draws'.")
+
+(ert-deftest a2ui-raster-module-not-loaded ()
+  ;; Without the module nothing attaches, and nothing complains.
+  (let ((a2ui-raster-module-inhibit t)
+        (r (a2ui-raster-create 2 2 0)))
+    (should-not (a2ui-raster-module-p))
+    (should-not (a2ui-raster-module-canvas-p))
+    (should-not (a2ui-raster-attach r (list 'image :type 'canvas)))
+    (should-not (a2ui-raster-target r))
+    (a2ui-raster-fill-rect r 0 0 1 1 5)
+    (should (equal (a2ui-raster-pixels r) [5 0 0 0])))
+  ;; Before Emacs 32 the module never draws into canvases.
+  (when (< emacs-major-version 32)
+    (should-not (a2ui-raster-module-canvas-p)))
+  ;; A module that was never compiled is not an error, nor a message.
+  (unless (featurep 'a2ui-raster-module)
+    (cl-letf (((symbol-function 'a2ui-raster-module-file)
+               (lambda () "/nonexistent/a2ui-raster-module.so")))
+      (let ((messages (with-current-buffer (messages-buffer) (buffer-size))))
+        (should-not (a2ui-raster-module-load t))
+        (should-error (a2ui-raster-module-load))
+        (let ((a2ui-raster--module-tried nil) (a2ui-raster-module-auto-load t))
+          (should-not (a2ui-raster-module-p))
+          (should a2ui-raster--module-tried))
+        (should (= messages (with-current-buffer (messages-buffer) (buffer-size))))))))
+
+(ert-deftest a2ui-raster-module-draws-as-lisp ()
+  ;; Every exact picture comes out the same through the module.
+  (skip-unless (a2ui-raster-test--module-p))
+  (let ((a2ui-raster-test--module t))
+    (dolist (name a2ui-raster-test--exact)
+      (ert-info ((symbol-name name) :prefix "Test: ")
+        (funcall (ert-test-body (ert-get-test name)))))))
+
+(ert-deftest a2ui-raster-module-goldens ()
+  ;; Every C2 golden, drawn through the module, is the same picture,
+  ;; byte for byte.
+  (skip-unless (a2ui-raster-test--module-p))
+  (let ((a2ui-raster-test--module t))
+    (dolist (case (list (list "plot" #'a2ui-raster-test--plot 96 64)
+                        (list "shapes" #'a2ui-raster-test--shapes 128 96)))
+      (pcase-let* ((`(,name ,draw ,w ,h) case)
+                   (bg (plist-get (a2ui-raster-test--palette) :bg))
+                   (lisp (funcall draw (a2ui-raster-create w h bg)))
+                   (module (funcall draw (a2ui-raster-test--raster w h bg))))
+        (ert-info (name :prefix "Golden: ")
+          (should (a2ui-raster-target module))
+          (should (equal (a2ui-raster-to-ppm module) (a2ui-raster-to-ppm lisp)))
+          (unless (getenv "A2UI_UPDATE_GOLDEN")
+            (a2ui-raster-test--golden name module)))))))
+
+(ert-deftest a2ui-raster-module-big-cases ()
+  ;; The benchmark's cases at full size, compared pixel for pixel.
+  (skip-unless (a2ui-raster-test--module-p))
+  (let* ((w 640) (h 320)
+         (series (cl-loop for i to 1000
+                          collect (cons (* i (/ 639.0 1000))
+                                        (+ 160 (* 120 (sin (* i 0.37))) (* 30 (cos (* i 2.1)))))))
+         (dots (cl-loop for i below 2000
+                        collect (cons (- (% (* i 7919) 700) 30) (- (% (* i 104729) 380) 30))))
+         (colours (apply #'vector (cl-loop for i below 800 collect (logior #xFF000000 (* 4111 i)))))
+         (draw (lambda (r)
+                 (a2ui-raster-cells r 0 0 w h 40 colours)
+                 (a2ui-raster-cells r 13.3 7.7 301.9 211.2 7 colours)
+                 (a2ui-raster-polygon r (append series (list (cons 639 319) (cons 0 319))) #xFF102030)
+                 (a2ui-raster-polyline r (append (seq-take series 400) '(nil) (seq-drop series 401))
+                                       #xFF405060)
+                 (a2ui-raster-polyline r series #xFF708090 3)
+                 (a2ui-raster-discs r dots 1 #xFFA0B0C0)
+                 (a2ui-raster-discs r dots 3 #xFFC0B0A0 2)
+                 (dolist (p (seq-take dots 50)) (a2ui-raster-disc r (car p) (cdr p) 4 #xFF111111))
+                 (a2ui-raster-line r -50 -40 700 400 #xFF222222 4)
+                 r))
+         (lisp (funcall draw (a2ui-raster-create w h #xFFFFFFFF)))
+         (module (let ((a2ui-raster-test--module t))
+                   (funcall draw (a2ui-raster-test--raster w h #xFFFFFFFF)))))
+    (should (equal (a2ui-raster-pixels (a2ui-raster-sync module)) (a2ui-raster-pixels lisp)))))
+
+(ert-deftest a2ui-raster-module-attach-and-detach ()
+  (skip-unless (a2ui-raster-test--module-p))
+  (let* ((r (a2ui-raster-create 4 2 0))
+         (a (a2ui-raster-module-buffer 4 2))
+         (b (a2ui-raster-module-buffer 4 2)))
+    ;; Attaching carries the vector's pixels into the buffer.
+    (a2ui-raster-fill-rect r 0 0 1 1 7)
+    (should (a2ui-raster-attach r a))
+    (should (eq (a2ui-raster-target r) a))
+    (should (a2ui-raster-module-target-p a))
+    (should (equal (a2ui-raster-module-read a (make-vector 8 nil)) [7 0 0 0 0 0 0 0]))
+    ;; Drawing goes to the buffer; the vector waits for a sync.
+    (a2ui-raster-fill-rect r 1 0 1 1 8)
+    (should (equal (a2ui-raster-pixels r) [7 0 0 0 0 0 0 0]))
+    (should (equal (a2ui-raster-pixels (a2ui-raster-sync r)) [7 8 0 0 0 0 0 0]))
+    ;; Moving to another target takes the pixels along, unless discarded.
+    (a2ui-raster-fill-rect r 2 0 1 1 9)
+    (should (a2ui-raster-attach r b))
+    (should-not (a2ui-raster-module-target-p a))
+    (should (a2ui-raster-module-target-p b))
+    (should (equal (a2ui-raster-module-read b (make-vector 8 nil)) [7 8 9 0 0 0 0 0]))
+    (should (a2ui-raster-attach r a t))
+    (should (equal (a2ui-raster-module-read a (make-vector 8 nil)) [7 8 9 0 0 0 0 0]))
+    ;; A target of another size, or not a target, is refused.
+    (should-not (a2ui-raster-attach r (a2ui-raster-module-buffer 2 4)))
+    (should-not (a2ui-raster-attach r "no"))
+    (should (eq (a2ui-raster-target r) a))
+    ;; Detaching copies the pixels back, unless discarded.
+    (a2ui-raster-fill-rect r 3 1 1 1 6)
+    (should (eq (a2ui-raster-detach r) r))
+    (should-not (a2ui-raster-target r))
+    (should-not (a2ui-raster-module-target-p a))
+    (should (equal (a2ui-raster-pixels r) [7 8 9 0 0 0 0 6]))
+    (should (a2ui-raster-attach r b t))
+    (a2ui-raster-clear r 1)
+    (a2ui-raster-detach r t)
+    (should (equal (a2ui-raster-pixels r) [7 8 9 0 0 0 0 6]))
+    ;; Drawing into a target that is not one signals.
+    (setf (a2ui-raster-target r) "no")
+    (should-error (a2ui-raster-clear r 1))
+    (setf (a2ui-raster-target r) nil)))
+
+(ert-deftest a2ui-raster-module-save-and-restore ()
+  (skip-unless (a2ui-raster-test--module-p))
+  (let* ((a2ui-raster-test--module t)
+         (r (a2ui-raster-test--raster 8 8 0))
+         (_ (a2ui-raster-polygon r '((0 . 0) (8 . 0) (0 . 8)) 1))
+         (before (copy-sequence (a2ui-raster-pixels (a2ui-raster-sync r))))
+         (inside (a2ui-raster-save-region r 2 1 4 3))
+         (corner (a2ui-raster-save-region r -2 5 5 9)))
+    (should-not (vectorp (nth 4 inside)))
+    (a2ui-raster-fill-rect r -5 -5 20 20 2)
+    (a2ui-raster-restore-region r inside)
+    (a2ui-raster-restore-region r corner)
+    (should (equal (a2ui-raster-test--picture (a2ui-raster-sync r))
+                   '("oooooooo" "oo####oo" "oo###.oo" "oo##..oo"
+                     "oooooooo" "##.ooooo" "#..ooooo" "...ooooo")))
+    ;; A region saved through the module goes back into a Lisp raster,
+    ;; and one saved in Lisp into a module raster.
+    (let ((lisp (a2ui-raster-create 8 8 2)))
+      (a2ui-raster-restore-region lisp inside)
+      (should (equal (seq-take (a2ui-raster-test--picture lisp) 4)
+                     '("oooooooo" "oo####oo" "oo###.oo" "oo##..oo")))
+      (a2ui-raster-restore-region r (a2ui-raster-save-region (a2ui-raster-create 8 8 0) 0 0 8 8))
+      (a2ui-raster-sync r)
+      (should (equal (a2ui-raster-pixels r) (make-vector 64 0)))
+      (a2ui-raster-restore-region r (a2ui-raster-save-region (a2ui-raster-create 8 8 1) 0 0 8 8))
+      (should (equal (a2ui-raster-pixels (a2ui-raster-sync r)) (make-vector 64 1))))
+    (ignore before)))
+
+(defvar a2ui-raster-test--canvas-serial 0 "Counter for test canvas ids.")
+
+(ert-deftest a2ui-raster-module-canvas ()
+  ;; Emacs 32 only: the module draws into a real canvas.
+  (skip-unless (and (fboundp 'canvas-refresh)
+                    (a2ui-raster-test--module-p)
+                    (a2ui-raster-module-canvas-p)))
+  (let* ((bg (plist-get (a2ui-raster-test--palette) :bg))
+         (r (a2ui-raster-create 96 64 bg))
+         (spec (list 'image :type 'canvas
+                     :id (make-symbol (format "a2ui-raster-test-%d"
+                                              (cl-incf a2ui-raster-test--canvas-serial)))
+                     :data-width 96 :data-height 64 :data (a2ui-raster-pixels r))))
+    (should (a2ui-raster-attach r spec t))
+    (a2ui-raster-test--plot r)
+    (canvas-refresh spec nil)
+    (should (equal (a2ui-raster-to-ppm r)
+                   (a2ui-raster-to-ppm (a2ui-raster-test--plot (a2ui-raster-create 96 64 bg)))))
+    (a2ui-raster-detach r)))
 
 (provide 'a2ui-raster-test)
 ;;; a2ui-raster-test.el ends here

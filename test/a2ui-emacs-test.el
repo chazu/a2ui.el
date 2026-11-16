@@ -510,9 +510,11 @@ SPEC is (SESSION BUFFER SURFACE); see `a2ui-vui-test--with-surface'."
   "Run BODY with the test Chart shown, with canvas images stubbed in.
 SPEC is (SESSION BUFFER SURFACE), as for `a2ui-emacs-test--with-chart'.
 `a2ui-emacs-test--refreshed' collects the specs refreshed, and
-`a2ui-emacs-test--canvas' says whether canvas is available."
+`a2ui-emacs-test--canvas' says whether canvas is available.  The
+native raster module is never used, so rasters hold the pixels."
   (declare (indent 1))
   `(let ((a2ui-emacs-test--refreshed nil)
+         (a2ui-raster-module-inhibit t)
          (a2ui-emacs-test--canvas t)
          (a2ui-chart-renderer 'auto))
      (cl-letf (((symbol-function 'a2ui-emacs-chart-canvas-p)
@@ -920,6 +922,171 @@ and pixels, the frame SVG, and the label with the spec's id taken out."
   (skip-unless (fboundp 'canvas-refresh))
   (let ((raster (a2ui-raster-create 4 3 #xFF102030)))
     (a2ui-emacs--canvas-refresh (a2ui-emacs--canvas-spec raster nil))))
+
+;;;; The native raster module
+
+(defvar a2ui-emacs-test--buffers nil
+  "Canvas spec -> the module buffer standing in for its canvas.")
+
+(defmacro a2ui-emacs-test--with-module-buffers (&rest body)
+  "Run BODY with canvases drawn through the native raster module.
+Each canvas spec gets a module buffer of its size in
+`a2ui-emacs-test--buffers', made when a raster is first attached to
+it, and the raster draws into that buffer as it would into a canvas."
+  (declare (indent 0))
+  `(let ((a2ui-emacs-test--buffers (make-hash-table :test 'eq))
+         (a2ui-raster-module-inhibit nil)
+         (attach (symbol-function 'a2ui-raster-attach)))
+     (cl-letf (((symbol-function 'a2ui-raster-module-canvas-p) #'always)
+               ((symbol-function 'a2ui-raster-attach)
+                (lambda (raster spec &optional discard)
+                  (funcall attach raster
+                           (or (gethash spec a2ui-emacs-test--buffers)
+                               (puthash spec (a2ui-raster-module-buffer
+                                              (plist-get (cdr spec) :data-width)
+                                              (plist-get (cdr spec) :data-height))
+                                        a2ui-emacs-test--buffers))
+                           discard))))
+       ,@body)))
+
+(defun a2ui-emacs-test--module-p ()
+  "Return non-nil when the native raster module is compiled and loaded."
+  (let ((a2ui-raster-module-inhibit nil))
+    (and (a2ui-raster-module-load t) (a2ui-raster-module-p))))
+
+(defun a2ui-emacs-test--canvas-pixels (spec)
+  "Return the pixels of SPEC's stand-in canvas buffer."
+  (let ((buffer (gethash spec a2ui-emacs-test--buffers)))
+    (should buffer)
+    (a2ui-raster-module-read buffer (make-vector (* (plist-get (cdr spec) :data-width)
+                                                    (plist-get (cdr spec) :data-height))
+                                                 nil))))
+
+(defun a2ui-emacs-test--expected (scene raster focus)
+  "Return the pixels of SCENE painted in Lisp, RASTER's size, with FOCUS ringed."
+  (let ((r (a2ui-raster-create (a2ui-raster-width raster) (a2ui-raster-height raster))))
+    (a2ui-chart-paint scene r)
+    (a2ui-chart-paint-focus scene r focus nil)
+    (a2ui-raster-pixels r)))
+
+(ert-deftest a2ui-emacs-canvas-refresh-reload ()
+  ;; A canvas reloads its :data, unless the module drew into it.
+  (defvar native-comp-enable-subr-trampolines)
+  (let ((calls nil)
+        (spec (list 'image :type 'canvas))
+        (native-comp-enable-subr-trampolines nil))
+    (cl-letf (((symbol-function 'canvas-refresh) (lambda (&rest args) (push args calls))))
+      (a2ui-emacs--canvas-refresh spec)
+      (cl-letf (((symbol-function 'a2ui-raster-module-target-p) (lambda (s) (eq s spec))))
+        (a2ui-emacs--canvas-refresh spec)))
+    (should (equal calls (list (list spec nil) (list spec t))))))
+
+(ert-deftest a2ui-emacs-canvas-paint-without-module ()
+  ;; Without the module, PAINT draws the vector and the spec reloads it.
+  (let ((a2ui-raster-module-inhibit t)
+        (raster (a2ui-raster-create 2 1 0))
+        (refreshed nil) (calls nil))
+    (cl-letf (((symbol-function 'a2ui-emacs--canvas-refresh) (lambda (spec) (push spec refreshed))))
+      (a2ui-emacs--canvas-paint raster 'spec nil
+                                (lambda (all) (push all calls) (a2ui-raster-clear raster 3))))
+    (should (equal calls '(nil)))
+    (should (equal refreshed '(spec)))
+    (should (equal (a2ui-raster-pixels raster) [3 3]))
+    (should-not (a2ui-raster-target raster))))
+
+(ert-deftest a2ui-emacs-canvas-paint-falls-back ()
+  ;; When the module fails part way, RASTER is detached and drawn
+  ;; again, all of it, in Lisp, quietly; the canvas reloads it.
+  (let ((raster (a2ui-raster-create 2 1 0))
+        (refreshed nil) (calls nil)
+        (messages (with-current-buffer (messages-buffer) (buffer-size))))
+    (cl-letf (((symbol-function 'a2ui-emacs--canvas-refresh)
+               (lambda (spec) (push (cons spec (a2ui-raster-module-target-p spec)) refreshed)))
+              ((symbol-function 'a2ui-raster-module-canvas-p) #'always)
+              ((symbol-function 'a2ui-raster-attach)
+               (lambda (r target &optional _)
+                 (setf (a2ui-raster-target r) target)
+                 (puthash target r a2ui-raster--attached)
+                 t)))
+      ;; The target is no target: the module, or its absence, signals.
+      (a2ui-emacs--canvas-paint raster (list 'broken) nil
+                                (lambda (all)
+                                  (push all calls)
+                                  (a2ui-raster-clear raster 3)
+                                  (a2ui-raster-fill-rect raster 1 0 1 1 4))))
+    (should (equal calls '(t nil)))
+    (should (equal refreshed '(((broken)))))
+    (should (equal (a2ui-raster-pixels raster) [3 4]))
+    (should-not (a2ui-raster-target raster))
+    (should (= messages (with-current-buffer (messages-buffer) (buffer-size))))))
+
+(ert-deftest a2ui-emacs-chart-canvas-module ()
+  ;; With the module, a hybrid chart's pixels go into its canvas (a
+  ;; module buffer here), not the raster's vector, through a new scene,
+  ;; focus moves and the hover map's new spec; a failure falls back.
+  (skip-unless (a2ui-emacs-test--module-p))
+  (a2ui-emacs-test--with-canvas (session buffer surface)
+    (a2ui-emacs-test--with-module-buffers
+      (setq a2ui-chart-renderer 'canvas)
+      (a2ui-vui-refresh surface)
+      (a2ui-vui-test--settle buffer)
+      (let* ((state (a2ui-emacs-test--chart-state surface))
+             (scene (a2ui-emacs-test--chart-scene surface))
+             (raster (a2ui-emacs--chart-raster state))
+             (spec (a2ui-emacs--chart-canvas-spec state))
+             (stale (copy-sequence (a2ui-raster-pixels raster))))
+        (should (eq (a2ui-raster-target raster) (gethash spec a2ui-emacs-test--buffers)))
+        (should (equal (a2ui-emacs-test--canvas-pixels spec)
+                       (a2ui-emacs-test--expected scene raster nil)))
+        (should (equal a2ui-emacs-test--refreshed (list spec)))
+        (cl-flet ((key (k)
+                    (a2ui-vui-test--settle buffer)
+                    (should (vui-goto-key "root@"))
+                    (cl-letf (((symbol-function 'message) #'ignore))
+                      (call-interactively (lookup-key (get-text-property (point) 'keymap) (kbd k))))
+                    (a2ui-vui-test--settle buffer)))
+          ;; Focus moves draw the ring into the canvas.
+          (key "n")
+          (key "n")
+          (should (equal (a2ui-emacs-test--canvas-pixels spec)
+                         (a2ui-emacs-test--expected scene raster 1)))
+          (should (equal (a2ui-raster-pixels raster) stale))
+          (should (= (length a2ui-emacs-test--refreshed) 3))
+          ;; A new spec over the same raster takes the canvas's pixels.
+          (let ((new (a2ui-emacs--canvas-spec raster nil)))
+            (setf (a2ui-emacs--chart-canvas-spec state) new)
+            (a2ui-emacs--chart-paint state nil 1 1)
+            (should (eq (a2ui-raster-target raster) (gethash new a2ui-emacs-test--buffers)))
+            (should (equal (a2ui-emacs-test--canvas-pixels new)
+                           (a2ui-emacs-test--expected scene raster 1)))
+            (should (eq (car a2ui-emacs-test--refreshed) new))
+            (setf (a2ui-emacs--chart-canvas-spec state) spec))
+          ;; The module failing part way falls back to Lisp for good.
+          (cl-letf (((symbol-function 'a2ui-raster-module-restore)
+                     (lambda (&rest _) (error "Broken"))))
+            (key "n"))
+          (should-not (a2ui-raster-target raster))
+          (should (equal (a2ui-raster-pixels raster)
+                         (a2ui-emacs-test--expected scene raster 2))))))))
+
+(ert-deftest a2ui-emacs-sparkline-pixels-module ()
+  ;; With the module, a pixel sparkline draws into its canvas.
+  (skip-unless (a2ui-emacs-test--module-p))
+  (a2ui-emacs-test--with-sparklines
+    (a2ui-emacs-test--with-module-buffers
+      (a2ui-vui-test--with-surface (session buffer (a2ui-vui-test--surface-messages
+                                                    "[{\"id\":\"root\",\"component\":\"Sparkline\",\"label\":\"CPU\",\"values\":{\"path\":\"/v\"}}]"
+                                                    "{\"v\":[0,4,null,8,2]}"
+                                                    a2ui-emacs-catalog-id))
+        (let* ((surface (a2ui-session-surface session "s"))
+               (state (gethash "root@" (gethash surface a2ui-emacs--sparklines)))
+               (raster (a2ui-emacs--spark-raster state))
+               (spec (a2ui-emacs--spark-spec state))
+               (expected (a2ui-emacs-sparkline-paint (a2ui-raster-create 16 5) '(0 4 nil 8 2)
+                                                     nil nil 1 0)))
+          (should (a2ui-raster-target raster))
+          (should (equal (a2ui-emacs-test--canvas-pixels spec) (a2ui-raster-pixels expected)))
+          (should (equal a2ui-emacs-test--refreshed (list spec))))))))
 
 ;;;; Live charts on a canvas
 
@@ -1456,9 +1623,11 @@ non-nil, and `a2ui-emacs-test--refreshed' collects the specs refreshed."
   "Run BODY with sparklines drawn in pixels and canvas images stubbed in.
 A character is 2 by 5 pixels, the ink is 1 (2 in a tone) over 0, and
 `a2ui-emacs-test--refreshed' collects the specs refreshed.
-`a2ui-emacs-test--canvas' says whether canvas is available."
+`a2ui-emacs-test--canvas' says whether canvas is available.  The
+native raster module is never used, so rasters hold the pixels."
   (declare (indent 0))
   `(let ((a2ui-emacs-test--refreshed nil)
+         (a2ui-raster-module-inhibit t)
          (a2ui-emacs-test--canvas t)
          (a2ui-emacs-sparkline-style 'pixels))
      (cl-letf (((symbol-function 'a2ui-emacs-canvas-p) (lambda () a2ui-emacs-test--canvas))
