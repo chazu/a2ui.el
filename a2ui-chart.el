@@ -87,8 +87,11 @@ last change is always drawn."
 as a hybrid: an SVG frame of titles, labels and legends around a
 canvas holding the gridlines, axes and marks.  `auto' draws a chart
 as a hybrid when it has more than `a2ui-chart-canvas-min-marks'
-marks, and as SVG otherwise.  Where canvas images cannot be shown,
-every chart is SVG."
+marks, or once its data has twice in a row changed again before
+`a2ui-chart-max-redraws-per-second' allowed a redraw; otherwise it
+is SVG.  A live chart stays a hybrid, and a dense one becomes SVG
+again only below 80% of the threshold.  Where canvas images cannot
+be shown, every chart is SVG."
   :type '(choice (const :tag "Hybrid when dense" auto)
                  (const :tag "Always SVG" svg)
                  (const :tag "Always hybrid" canvas)))
@@ -103,6 +106,12 @@ Marks are counted after line and area series are downsampled."
 It takes the place of `a2ui-chart-max-marks' for charts drawn on a
 canvas; rows are still limited by `a2ui-chart-max-rows'."
   :type 'natnum)
+
+(defcustom a2ui-chart-canvas-max-fps 30
+  "How often a Chart drawn on a canvas whose data keeps changing is drawn again.
+It takes the place of `a2ui-chart-max-redraws-per-second' for charts
+drawn on a canvas; the last change is always drawn."
+  :type 'number)
 
 (defcustom a2ui-chart-canvas-hover-cell 8
   "Size in logical pixels of the hover cells of a Chart on a canvas.
