@@ -1,0 +1,65 @@
+<svg width="400" height="240" version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g font-family="Sans" font-size="11" fill="#1a1a1a">
+<rect x="50.8" y="13.5" width="74.53" height="61.5" fill="#b789db">
+</rect>
+<rect x="125.33" y="13.5" width="74.53" height="61.5" fill="#ebe0f5">
+</rect>
+<rect x="50.8" y="75" width="74.53" height="61.5" fill="#ebe0f5">
+</rect>
+<rect x="199.87" y="75" width="74.53" height="61.5" fill="#ebe0f5">
+</rect>
+<rect x="125.33" y="136.5" width="74.53" height="61.5" fill="#7b2fbf">
+</rect>
+<rect x="199.87" y="136.5" width="74.53" height="61.5" fill="#ebe0f5">
+</rect>
+<line x1="50.8" y1="198" x2="274.4" y2="198" stroke="#7f7f7f" stroke-width="1">
+</line>
+<line x1="88.07" y1="198" x2="88.07" y2="202" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="88.07" y="212.8" text-anchor="middle">9</text>
+<line x1="162.6" y1="198" x2="162.6" y2="202" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="162.6" y="212.8" text-anchor="middle">10</text>
+<line x1="237.13" y1="198" x2="237.13" y2="202" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="237.13" y="212.8" text-anchor="middle">11</text>
+<text x="162.6" y="229.8" text-anchor="middle" font-weight="bold">Hour</text>
+<line x1="50.8" y1="13.5" x2="50.8" y2="198" stroke="#7f7f7f" stroke-width="1">
+</line>
+<line x1="46.8" y1="44.25" x2="50.8" y2="44.25" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="44.8" y="48.1" text-anchor="end">Mon</text>
+<line x1="46.8" y1="105.75" x2="50.8" y2="105.75" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="44.8" y="109.6" text-anchor="end">Tue</text>
+<line x1="46.8" y1="167.25" x2="50.8" y2="167.25" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="44.8" y="171.1" text-anchor="end">Wed</text>
+<text x="16.8" y="105.75" text-anchor="middle" font-weight="bold" transform="rotate(-90 16.8 105.75)">Day</text>
+<text x="286.4" y="22.85" font-weight="bold">Count of Records</text>
+<linearGradient id="a2ui-chart-ramp" x1="0" y1="1" x2="0" y2="0">
+<stop offset="0%" stop-color="#ebe0f5">
+</stop>
+<stop offset="12%" stop-color="#dfcaef">
+</stop>
+<stop offset="25%" stop-color="#d2b4e9">
+</stop>
+<stop offset="37%" stop-color="#c59ee2">
+</stop>
+<stop offset="50%" stop-color="#b789db">
+</stop>
+<stop offset="62%" stop-color="#a973d4">
+</stop>
+<stop offset="75%" stop-color="#9a5ecd">
+</stop>
+<stop offset="87%" stop-color="#8b47c6">
+</stop>
+<stop offset="100%" stop-color="#7b2fbf">
+</stop>
+</linearGradient>
+<rect x="286.4" y="28.9" width="10" height="100" fill="url(#a2ui-chart-ramp)">
+</rect>
+<text x="300.4" y="36.6">3</text>
+<text x="300.4" y="128.9">1</text>
+</g>
+</svg>

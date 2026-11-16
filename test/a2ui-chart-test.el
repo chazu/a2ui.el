@@ -1,0 +1,543 @@
+;;; a2ui-chart-test.el --- Tests for the chart renderer -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; The chart renderer is pure, so it is tested directly: each golden
+;; chart is drawn with a fixed theme and font and compared with an SVG
+;; file under golden/chart/.  Set A2UI_UPDATE_GOLDEN=1 to rewrite them.
+;; Validation, hotspots, the palette and the mark limit have their own
+;; tests.
+
+;;; Code:
+
+(require 'ert)
+(require 'a2ui-chart)
+
+(defconst a2ui-chart-test--dir
+  (file-name-directory (or load-file-name buffer-file-name))
+  "Directory holding this test file.")
+
+(defconst a2ui-chart-test--light-faces
+  '((default :foreground "#1a1a1a" :background "#ffffff")
+    (shadow :foreground "#7f7f7f")
+    (cursor :background "#ff00aa")
+    (a2ui-tone-success :foreground "#228b22")
+    (a2ui-tone-warning :foreground "#b8860b")
+    (a2ui-tone-error :foreground "#cc0000")
+    (a2ui-tone-muted :foreground "#7f7f7f")
+    (font-lock-keyword-face :foreground "#7b2fbf")
+    ;; Too close to the default foreground to read as a series.
+    (font-lock-string-face :foreground "#262626")
+    (font-lock-function-name-face :foreground "#0055cc")
+    ;; Too pale against white.
+    (font-lock-type-face :foreground "#e8e8e8")
+    ;; Too close to the keyword colour.
+    (font-lock-constant-face :foreground "#7d30c0"))
+  "A light theme's faces; the rest are unspecified.")
+
+(defconst a2ui-chart-test--dark-faces
+  '((default :foreground "#dcdccc" :background "#1e1e1e")
+    ;; Too dark to read against the background, so axes mix fg and bg.
+    (shadow :foreground "#2a2a2a")
+    (font-lock-keyword-face :foreground "#f0dfaf")
+    (font-lock-string-face :foreground "#cc9393")
+    (font-lock-function-name-face :foreground "#93e0e3"))
+  "A dark theme's faces; the rest are unspecified.")
+
+(defun a2ui-chart-test--faces (faces)
+  "Return a face reader for `a2ui-chart-theme' over FACES."
+  (lambda (face attribute) (plist-get (alist-get face faces) attribute)))
+
+(defun a2ui-chart-test--theme (&optional faces)
+  "Return the theme derived from FACES, by default the light ones."
+  (a2ui-chart-theme (a2ui-chart-test--faces (or faces a2ui-chart-test--light-faces))))
+
+(defun a2ui-chart-test--json (string)
+  "Parse STRING as JSON."
+  (a2ui-json-parse string))
+
+(defun a2ui-chart-test--scene (spec &optional rows width height)
+  "Lay out SPEC, a JSON string, over ROWS, a JSON string, in the test theme."
+  (let ((a2ui-time-zone t))
+    (a2ui-chart-scene (a2ui-chart-test--json spec) (and rows (a2ui-chart-test--json rows))
+                      (or width 400) (or height 240) (a2ui-chart-test--theme)
+                      :font-size 11 :font-family "Sans")))
+
+(defun a2ui-chart-test--svg (scene &optional focus)
+  "Return SCENE's SVG as text, one tag per line."
+  (replace-regexp-in-string "><" ">\n<" (a2ui-chart-svg-string (a2ui-chart-svg scene focus)) t t))
+
+(defun a2ui-chart-test--golden (name text)
+  "Compare TEXT with golden/chart/NAME.svg, or rewrite it on request."
+  (let ((file (expand-file-name (format "golden/chart/%s.svg" name) a2ui-chart-test--dir)))
+    (if (getenv "A2UI_UPDATE_GOLDEN")
+        (progn (make-directory (file-name-directory file) t)
+               (with-temp-file file (insert text "\n")))
+      (should (equal (concat text "\n")
+                     (with-temp-buffer
+                       (insert-file-contents file)
+                       (buffer-string)))))))
+
+;;;; Golden charts
+
+(defconst a2ui-chart-test--goldens
+  '(("bar"
+     "{\"mark\": \"bar\", \"title\": \"Builds by stage\",
+       \"encoding\": {\"x\": {\"field\": \"stage\", \"type\": \"nominal\", \"sort\": null},
+                      \"y\": {\"field\": \"minutes\", \"type\": \"quantitative\"}}}"
+     "[{\"stage\": \"lint\", \"minutes\": 2.5}, {\"stage\": \"build\", \"minutes\": 11},
+       {\"stage\": \"test\", \"minutes\": 23}, {\"stage\": \"deploy\", \"minutes\": 7}]")
+    ("bar-colored"
+     "{\"mark\": \"bar\",
+       \"encoding\": {\"x\": {\"field\": \"day\", \"type\": \"ordinal\"},
+                      \"y\": {\"field\": \"runs\", \"type\": \"quantitative\", \"aggregate\": \"sum\"},
+                      \"color\": {\"field\": \"result\", \"type\": \"nominal\", \"title\": \"Result\"}}}"
+     "[{\"day\": \"Mon\", \"result\": \"passed\", \"runs\": 12}, {\"day\": \"Mon\", \"result\": \"failed\", \"runs\": 3},
+       {\"day\": \"Tue\", \"result\": \"passed\", \"runs\": 9}, {\"day\": \"Tue\", \"result\": \"failed\", \"runs\": 1},
+       {\"day\": \"Tue\", \"result\": \"passed\", \"runs\": 4}, {\"day\": \"Wed\", \"result\": \"passed\", \"runs\": 15},
+       {\"day\": \"Wed\", \"result\": \"flaky\", \"runs\": 2}]")
+    ("line"
+     "{\"mark\": \"line\",
+       \"encoding\": {\"x\": {\"field\": \"n\", \"type\": \"quantitative\", \"title\": \"Request\"},
+                      \"y\": {\"field\": \"ms\", \"type\": \"quantitative\"}}}"
+     "[{\"n\": 1, \"ms\": 120}, {\"n\": 2, \"ms\": 95}, {\"n\": 3, \"ms\": 180}, {\"n\": 4, \"ms\": null},
+       {\"n\": 5, \"ms\": 140}, {\"n\": 6, \"ms\": 130}, {\"n\": 7, \"ms\": 210}]")
+    ("line-multi"
+     "{\"mark\": {\"type\": \"line\", \"point\": true},
+       \"encoding\": {\"x\": {\"field\": \"t\", \"type\": \"quantitative\"},
+                      \"y\": {\"field\": \"ms\", \"type\": \"quantitative\", \"scale\": {\"zero\": false}},
+                      \"color\": {\"field\": \"pod\", \"type\": \"nominal\"}}}"
+     "[{\"t\": 0, \"pod\": \"api-1\", \"ms\": 41}, {\"t\": 1, \"pod\": \"api-1\", \"ms\": 45},
+       {\"t\": 2, \"pod\": \"api-1\", \"ms\": 39}, {\"t\": 3, \"pod\": \"api-1\", \"ms\": 52},
+       {\"t\": 0, \"pod\": \"api-2\", \"ms\": 60}, {\"t\": 1, \"pod\": \"api-2\", \"ms\": 58},
+       {\"t\": 2, \"pod\": \"api-2\", \"ms\": 66}, {\"t\": 3, \"pod\": \"api-2\", \"ms\": 61},
+       {\"t\": 0, \"pod\": \"api-3\", \"ms\": 48}, {\"t\": 2, \"pod\": \"api-3\", \"ms\": 50},
+       {\"t\": 3, \"pod\": \"api-3\", \"ms\": 47}]")
+    ("area"
+     "{\"mark\": \"area\",
+       \"encoding\": {\"x\": {\"field\": \"hour\", \"type\": \"quantitative\"},
+                      \"y\": {\"field\": \"gb\", \"type\": \"quantitative\"},
+                      \"color\": {\"field\": \"kind\", \"type\": \"nominal\"}}}"
+     "[{\"hour\": 0, \"kind\": \"read\", \"gb\": 3}, {\"hour\": 1, \"kind\": \"read\", \"gb\": 5},
+       {\"hour\": 2, \"kind\": \"read\", \"gb\": 4}, {\"hour\": 3, \"kind\": \"read\", \"gb\": 6},
+       {\"hour\": 0, \"kind\": \"write\", \"gb\": 1}, {\"hour\": 1, \"kind\": \"write\", \"gb\": 2},
+       {\"hour\": 2, \"kind\": \"write\", \"gb\": 2.5}, {\"hour\": 3, \"kind\": \"write\", \"gb\": 1.5}]")
+    ("point"
+     "{\"mark\": {\"type\": \"point\", \"filled\": true},
+       \"encoding\": {\"x\": {\"field\": \"cpu\", \"type\": \"quantitative\"},
+                      \"y\": {\"field\": \"mem\", \"type\": \"quantitative\"},
+                      \"size\": {\"field\": \"pods\", \"type\": \"quantitative\"},
+                      \"tooltip\": [{\"field\": \"node\"}, {\"field\": \"pods\", \"type\": \"quantitative\"}]}}"
+     "[{\"node\": \"a\", \"cpu\": 0.2, \"mem\": 1.5, \"pods\": 4}, {\"node\": \"b\", \"cpu\": 0.65, \"mem\": 3.1, \"pods\": 12},
+       {\"node\": \"c\", \"cpu\": 0.9, \"mem\": 2.2, \"pods\": 20}, {\"node\": \"d\", \"cpu\": 0.4, \"mem\": \"n/a\", \"pods\": 3}]")
+    ("rect"
+     "{\"mark\": \"rect\",
+       \"encoding\": {\"x\": {\"field\": \"start\", \"type\": \"quantitative\", \"title\": \"Minute\"},
+                      \"x2\": {\"field\": \"end\"},
+                      \"y\": {\"field\": \"job\", \"type\": \"nominal\"},
+                      \"color\": {\"value\": \"category3\"}}}"
+     "[{\"job\": \"fetch\", \"start\": 0, \"end\": 4}, {\"job\": \"compile\", \"start\": 4, \"end\": 13},
+       {\"job\": \"test\", \"start\": 13, \"end\": 21}, {\"job\": \"package\", \"start\": 13, \"end\": 16}]")
+    ("rule"
+     "{\"mark\": {\"type\": \"rule\", \"color\": \"warning\", \"strokeWidth\": 2},
+       \"encoding\": {\"y\": {\"datum\": 250}}}"
+     nil)
+    ("heatmap"
+     "{\"mark\": \"rect\",
+       \"encoding\": {\"x\": {\"field\": \"t\", \"timeUnit\": \"utchours\", \"title\": \"Hour\"},
+                      \"y\": {\"field\": \"t\", \"timeUnit\": \"utcday\", \"title\": \"Day\"},
+                      \"color\": {\"aggregate\": \"count\"}}}"
+     "[{\"t\": \"2026-11-02T09:15:00Z\"}, {\"t\": \"2026-11-02T09:40:00Z\"}, {\"t\": \"2026-11-02T10:05:00Z\"},
+       {\"t\": \"2026-11-03T09:30:00Z\"}, {\"t\": \"2026-11-03T11:00:00Z\"}, {\"t\": \"2026-11-04T10:10:00Z\"},
+       {\"t\": \"2026-11-04T10:20:00Z\"}, {\"t\": \"2026-11-04T10:30:00Z\"}, {\"t\": \"2026-11-04T11:45:00Z\"}]")
+    ("histogram"
+     "{\"mark\": \"bar\",
+       \"encoding\": {\"x\": {\"field\": \"ms\", \"bin\": {\"maxbins\": 8}},
+                      \"y\": {\"aggregate\": \"count\"}}}"
+     "[{\"ms\": 12}, {\"ms\": 18}, {\"ms\": 21}, {\"ms\": 22}, {\"ms\": 25}, {\"ms\": 27}, {\"ms\": 31},
+       {\"ms\": 33}, {\"ms\": 34}, {\"ms\": 38}, {\"ms\": 44}, {\"ms\": 47}, {\"ms\": 52}, {\"ms\": 75}]")
+    ("layer"
+     "{\"title\": {\"text\": \"Latency against budget\"},
+       \"encoding\": {\"x\": {\"field\": \"build\", \"type\": \"ordinal\"}},
+       \"layer\": [{\"mark\": \"bar\", \"encoding\": {\"y\": {\"field\": \"ms\", \"type\": \"quantitative\"}}},
+                   {\"mark\": {\"type\": \"rule\", \"color\": \"error\"},
+                    \"encoding\": {\"x\": null, \"y\": {\"datum\": 300}}},
+                   {\"mark\": {\"type\": \"point\", \"filled\": true, \"color\": \"category2\"},
+                    \"transform\": [{\"filter\": {\"field\": \"ms\", \"gt\": 300}}],
+                    \"encoding\": {\"y\": {\"field\": \"ms\", \"type\": \"quantitative\"}}}]}"
+     "[{\"build\": 101, \"ms\": 240}, {\"build\": 102, \"ms\": 310}, {\"build\": 103, \"ms\": 280},
+       {\"build\": 104, \"ms\": 355}, {\"build\": 105, \"ms\": 190}]")
+    ("time-axis"
+     "{\"mark\": \"line\",
+       \"encoding\": {\"x\": {\"field\": \"t\", \"type\": \"temporal\", \"title\": \"Time\"},
+                      \"y\": {\"field\": \"ms\", \"type\": \"quantitative\", \"title\": \"p95 ms\"}}}"
+     "[{\"t\": \"2026-11-01T00:00:00Z\", \"ms\": 120}, {\"t\": \"2026-11-04T06:00:00Z\", \"ms\": 135},
+       {\"t\": \"2026-11-08T12:00:00Z\", \"ms\": 128}, {\"t\": \"2026-11-12T00:00:00Z\", \"ms\": 190},
+       {\"t\": \"2026-11-15T18:00:00Z\", \"ms\": 150}]")
+    ("log-scale"
+     "{\"mark\": \"point\",
+       \"encoding\": {\"x\": {\"field\": \"size\", \"type\": \"quantitative\", \"scale\": {\"type\": \"log\"}},
+                      \"y\": {\"field\": \"ms\", \"type\": \"quantitative\", \"scale\": {\"type\": \"log\"}}}}"
+     "[{\"size\": 3, \"ms\": 0.4}, {\"size\": 40, \"ms\": 2}, {\"size\": 700, \"ms\": 31},
+       {\"size\": 12000, \"ms\": 450}, {\"size\": 0, \"ms\": 1}]"))
+  "Golden charts: name, spec and rows.")
+
+(dolist (golden a2ui-chart-test--goldens)
+  (let ((name (nth 0 golden)) (spec (nth 1 golden)) (rows (nth 2 golden)))
+    (eval `(ert-deftest ,(intern (format "a2ui-chart-golden-%s" name)) ()
+             (a2ui-chart-test--golden ,name (a2ui-chart-test--svg (a2ui-chart-test--scene ,spec ,rows))))
+          t)))
+
+(ert-deftest a2ui-chart-deterministic ()
+  (dolist (golden a2ui-chart-test--goldens)
+    (should (equal (a2ui-chart-test--svg (a2ui-chart-test--scene (nth 1 golden) (nth 2 golden)))
+                   (a2ui-chart-test--svg (a2ui-chart-test--scene (nth 1 golden) (nth 2 golden)))))))
+
+(ert-deftest a2ui-chart-spec-data-values ()
+  ;; With no rows given, spec.data.values are drawn; given rows win.
+  (let ((spec "{\"mark\": \"point\", \"data\": {\"values\": [{\"a\": 1, \"b\": 2}]},
+                \"encoding\": {\"x\": {\"field\": \"a\", \"type\": \"quantitative\"},
+                               \"y\": {\"field\": \"b\", \"type\": \"quantitative\"}}}"))
+    (should (= 1 (length (plist-get (a2ui-chart-test--scene spec) :hotspots))))
+    (should (= 2 (length (plist-get (a2ui-chart-test--scene spec "[{\"a\": 1, \"b\": 2}, {\"a\": 3, \"b\": 4}]")
+                                    :hotspots))))
+    (should (= 0 (length (plist-get (a2ui-chart-test--scene spec "[]") :hotspots))))))
+
+;;;; Validation
+
+(defconst a2ui-chart-test--invalid
+  '(("{\"mark\": \"bar\", \"facet\": {}, \"encoding\": {\"x\": {\"field\": \"a\"}, \"y\": {\"field\": \"b\"}}}"
+     "/facet"
+     "Chart spec key \"facet\" is not supported; use mark or layer, encoding, data, transform, title, width, height")
+    ("{\"encoding\": {}}" ""
+     "A chart spec has either mark or layer")
+    ("{\"mark\": \"bar\", \"layer\": []}" ""
+     "A chart spec has either mark or layer")
+    ("{\"layer\": [{\"layer\": []}]}" "/layer/0/layer"
+     "layer holds 1 to 4 specs, each {mark, encoding, transform}; nested layers, facet, concat and repeat are not supported")
+    ("{\"layer\": [{\"mark\": \"rule\", \"encoding\": {\"y\": {\"datum\": 1}}}, {\"mark\": \"rule\"}, {\"mark\": \"rule\"}, {\"mark\": \"rule\"}, {\"mark\": \"rule\"}]}"
+     "/layer"
+     "layer holds 1 to 4 specs, each {mark, encoding, transform}; nested layers, facet, concat and repeat are not supported")
+    ("{\"layer\": [{\"mark\": \"rule\", \"data\": {\"values\": []}, \"encoding\": {\"y\": {\"datum\": 1}}}]}"
+     "/layer/0/data"
+     "Layers share the chart's data; move data to the top level or the data prop")
+    ("{\"mark\": \"arc\"}" "/mark"
+     "Mark \"arc\" is not supported; use bar, line, area, point, rect or rule")
+    ("{\"mark\": {\"type\": \"line\", \"interpolate\": \"step\"}, \"encoding\": {\"x\": {\"field\": \"a\"}, \"y\": {\"field\": \"b\"}}}"
+     "/mark/interpolate"
+     "Mark property \"interpolate\" is not supported; use type, color, opacity, filled, size, strokeWidth, point or tooltip")
+    ("{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"a\"}, \"y\": {\"field\": \"b\"}, \"theta\": {\"field\": \"c\"}}}"
+     "/encoding/theta"
+     "Encoding channel \"theta\" is not supported; use x, y, x2, y2, color, size or tooltip")
+    ("{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"a\"}, \"y\": {\"field\": \"b\"}, \"size\": {\"field\": \"c\"}}}"
+     "/encoding/size" "size works only with point marks")
+    ("{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"a\"}, \"y\": {\"field\": \"b\"}, \"x2\": {\"field\": \"c\"}}}"
+     "/encoding/x2" "x2 and y2 work only with rule and rect marks")
+    ("{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"a\"}, \"y\": {\"datum\": 3}}}"
+     "/encoding/y/datum" "datum works only on the position channels of a rule")
+    ("{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"a\"}}}"
+     "/encoding" "A bar needs x and y")
+    ("{\"mark\": \"rule\", \"encoding\": {\"color\": {\"value\": \"muted\"}}}"
+     "/encoding" "A rule needs x or y")
+    ("{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"a\", \"format\": \",d\"}, \"y\": {\"field\": \"b\"}}}"
+     "/encoding/x/format"
+     "Encoding property \"format\" is not supported; use field, type, aggregate, bin, timeUnit, title, scale, axis, legend, sort, stack, datum or value")
+    ("{\"mark\": \"bar\", \"encoding\": {\"x\": {\"type\": \"nominal\"}, \"y\": {\"field\": \"b\"}}}"
+     "/encoding/x" "x needs a field (or aggregate \"count\")")
+    ("{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"a\", \"type\": \"geojson\"}, \"y\": {\"field\": \"b\"}}}"
+     "/encoding/x/type"
+     "type \"geojson\" is not supported; use quantitative, temporal, ordinal or nominal")
+    ("{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"a\"}, \"y\": {\"field\": \"b\", \"aggregate\": \"median\"}}}"
+     "/encoding/y/aggregate"
+     "aggregate \"median\" is not supported; use count, sum, mean, min or max")
+    ("{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"a\", \"bin\": {\"maxbins\": 500}}, \"y\": {\"aggregate\": \"count\"}}}"
+     "/encoding/x/bin"
+     "bin takes true or {\"maxbins\": N} with N from 2 to 100")
+    ("{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"a\", \"timeUnit\": \"week\"}, \"y\": {\"aggregate\": \"count\"}}}"
+     "/encoding/x/timeUnit"
+     "timeUnit \"week\" is not supported; use year, yearmonth, yearmonthdate, yearmonthdatehours, month, date, day or hours, optionally with a utc prefix")
+    ("{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"a\"}, \"y\": {\"field\": \"b\", \"type\": \"quantitative\", \"scale\": {\"range\": [0, 1]}}}}"
+     "/encoding/y/scale/range"
+     "scale \"range\" is not supported; scale takes domain, zero and type, and colours come from the user's theme")
+    ("{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"a\"}, \"y\": {\"field\": \"b\", \"type\": \"quantitative\", \"scale\": {\"type\": \"sqrt\"}}}}"
+     "/encoding/y/scale/type"
+     "scale type \"sqrt\" is not supported; use linear, log, time or band")
+    ("{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"a\"}, \"y\": {\"field\": \"b\", \"type\": \"quantitative\", \"scale\": {\"type\": \"time\"}}}}"
+     "/encoding/y/scale/type"
+     "scale type \"time\" needs a temporal field")
+    ("{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"a\", \"axis\": {\"labelAngle\": 45}}, \"y\": {\"field\": \"b\"}}}"
+     "/encoding/x/axis" "axis takes only title (or null for no axis)")
+    ("{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"a\", \"sort\": \"random\"}, \"y\": {\"field\": \"b\"}}}"
+     "/encoding/x/sort"
+     "sort takes \"ascending\", \"descending\", null, an array of values, or \"x\", \"-x\", \"y\", \"-y\"")
+    ("{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"a\"}, \"y\": {\"field\": \"b\", \"type\": \"quantitative\", \"stack\": \"normalize\"}}}"
+     "/encoding/y/stack" "stack takes \"zero\" or null")
+    ("{\"mark\": {\"type\": \"bar\", \"color\": \"#ff0000\"}, \"encoding\": {\"x\": {\"field\": \"a\"}, \"y\": {\"field\": \"b\"}}}"
+     "/mark/color"
+     "Colour \"#ff0000\" is not supported: colours come from the user's theme; use a tone (success, warning, error, muted) or category1 to category8")
+    ("{\"mark\": \"bar\", \"data\": {\"url\": \"https://example.com/x.json\"}, \"encoding\": {\"x\": {\"field\": \"a\"}, \"y\": {\"field\": \"b\"}}}"
+     "/data/url"
+     "data.url is not supported: charts never fetch; put rows in data.values or bind the data prop to a path")
+    ("{\"mark\": \"bar\", \"transform\": [{\"calculate\": \"datum.a * 2\", \"as\": \"b\"}], \"encoding\": {\"x\": {\"field\": \"a\"}, \"y\": {\"field\": \"b\"}}}"
+     "/transform/0/calculate"
+     "transform \"calculate\" is not supported; use filter with a field predicate, e.g. {\"filter\": {\"field\": \"status\", \"equal\": \"failed\"}}")
+    ("{\"mark\": \"bar\", \"transform\": [{\"filter\": \"datum.ms > 100\"}], \"encoding\": {\"x\": {\"field\": \"a\"}, \"y\": {\"field\": \"b\"}}}"
+     "/transform/0/filter"
+     "Filter expressions are not evaluated; use a field predicate, e.g. {\"field\": \"ms\", \"gt\": 100}")
+    ("{\"mark\": \"bar\", \"transform\": [{\"filter\": {\"field\": \"ms\", \"gt\": 1, \"lt\": 5}}], \"encoding\": {\"x\": {\"field\": \"a\"}, \"y\": {\"field\": \"b\"}}}"
+     "/transform/0/filter"
+     "A filter predicate is {\"field\"} plus one of equal, lt, lte, gt, gte, range, oneOf, valid; or and, or, not of predicates")
+    ("{\"mark\": \"bar\", \"params\": [], \"encoding\": {\"x\": {\"field\": \"a\"}, \"y\": {\"field\": \"b\"}}}"
+     "/params"
+     "\"params\" is not supported: charts have no selections; clicking a mark sends the action with context.datum")
+    ("{\"mark\": \"bar\", \"config\": {}, \"encoding\": {\"x\": {\"field\": \"a\"}, \"y\": {\"field\": \"b\"}}}"
+     "/config"
+     "\"config\" is not supported: layout and colours come from Emacs and the user's theme")
+    ("{\"mark\": \"bar\", \"data\": {\"values\": [{\"a\": 1}, {\"a\": 2}, {\"a\": 3}, 4]}, \"encoding\": {\"x\": {\"field\": \"a\"}, \"y\": {\"field\": \"a\"}}}"
+     "/data/values/3"
+     "Chart data rows must be objects; row 3 is a number"))
+  "Specs outside the subset, with the path and message of their problem.")
+
+(ert-deftest a2ui-chart-validate-unsupported ()
+  (pcase-dolist (`(,spec ,path ,message) a2ui-chart-test--invalid)
+    (let ((parsed (a2ui-chart-test--json spec)))
+      (ert-info (spec :prefix "Spec: ")
+        (should (member (cons path message) (a2ui-chart-validate-spec parsed)))
+        (should (member message (a2ui-chart-validate parsed)))))))
+
+(ert-deftest a2ui-chart-validate-accepts-subset ()
+  (dolist (golden a2ui-chart-test--goldens)
+    (ert-info ((car golden) :prefix "Golden: ")
+      (should-not (a2ui-chart-validate (a2ui-chart-test--json (nth 1 golden))
+                                       (and (nth 2 golden) (a2ui-chart-test--json (nth 2 golden))))))))
+
+(ert-deftest a2ui-chart-validate-data ()
+  (let ((spec (a2ui-chart-test--json
+               "{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"t\"}, \"y\": {\"field\": \"latency\"}}}")))
+    (should (equal (a2ui-chart-validate spec (a2ui-chart-test--json "{\"a\": 1}"))
+                   '("Chart data must be an array of row objects")))
+    (should (equal (a2ui-chart-validate spec (a2ui-chart-test--json "[{\"t\": 1}, \"x\"]"))
+                   '("Chart data rows must be objects; row 1 is a string")))
+    (should (equal (a2ui-chart-validate
+                    spec (a2ui-chart-test--json "[{\"t\": 1, \"ms\": 2}, {\"t\": 2, \"pod\": \"a\"}]"))
+                   '("Field \"latency\" is in none of the 2 rows; their fields are t, ms, pod")))
+    (let ((a2ui-chart-max-rows 2))
+      (should (equal (a2ui-chart-validate spec (a2ui-chart-test--json "[{}, {}, {}]"))
+                     '("Chart data has 3 rows; at most 2; aggregate or filter on your side"))))
+    ;; Nested fields and escaped dots.
+    (let ((nested (a2ui-chart-test--json
+                   "{\"mark\": \"point\", \"encoding\": {\"x\": {\"field\": \"a.b\"}, \"y\": {\"field\": \"c\\\\.d\"}}}")))
+      (should-not (a2ui-chart-validate nested (a2ui-chart-test--json "[{\"a\": {\"b\": 1}, \"c.d\": 2}]"))))
+    ;; The render reports the same errors.
+    (should (equal (cdr (should-error (a2ui-chart-test--scene
+                                       "{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"t\"}, \"y\": {\"field\": \"latency\"}}}"
+                                       "[{\"t\": 1}]")
+                                      :type 'a2ui-chart-error))
+                   '("Field \"latency\" is in none of the 1 rows; their fields are t")))))
+
+;;;; Records
+
+(ert-deftest a2ui-chart-aggregate-datum ()
+  (let* ((scene (a2ui-chart-test--scene (nth 1 (assoc "bar-colored" a2ui-chart-test--goldens))
+                                        (nth 2 (assoc "bar-colored" a2ui-chart-test--goldens))))
+         (data (mapcar (lambda (h) (a2ui-json-encode (plist-get h :datum))) (plist-get scene :hotspots))))
+    ;; Series in legend order (failed, flaky, passed), then by x.
+    (should (equal data '("{\"day\":\"Mon\",\"result\":\"failed\",\"sum_runs\":3}"
+                          "{\"day\":\"Tue\",\"result\":\"failed\",\"sum_runs\":1}"
+                          "{\"day\":\"Wed\",\"result\":\"flaky\",\"sum_runs\":2}"
+                          "{\"day\":\"Mon\",\"result\":\"passed\",\"sum_runs\":12}"
+                          "{\"day\":\"Tue\",\"result\":\"passed\",\"sum_runs\":13}"
+                          "{\"day\":\"Wed\",\"result\":\"passed\",\"sum_runs\":15}")))))
+
+(ert-deftest a2ui-chart-bin-and-time-unit-datum ()
+  (let ((histogram (a2ui-chart-test--scene (nth 1 (assoc "histogram" a2ui-chart-test--goldens))
+                                           (nth 2 (assoc "histogram" a2ui-chart-test--goldens))))
+        (heatmap (a2ui-chart-test--scene (nth 1 (assoc "heatmap" a2ui-chart-test--goldens))
+                                         (nth 2 (assoc "heatmap" a2ui-chart-test--goldens)))))
+    (should (equal (a2ui-json-encode (plist-get (car (plist-get histogram :hotspots)) :datum))
+                   "{\"ms\":10,\"ms_end\":20,\"count\":2}"))
+    (should (equal (plist-get (car (plist-get histogram :hotspots)) :tooltip)
+                   "ms (binned): 10 – 20\nCount of Records: 2"))
+    ;; Both channels read t; the datum holds the last, the weekday,
+    ;; as a time in 2012.  Monday 2 November had two runs at 9:00.
+    (should (equal (a2ui-json-encode (plist-get (car (plist-get heatmap :hotspots)) :datum))
+                   "{\"t\":\"2012-01-02T00:00:00+00:00\",\"count\":2}"))
+    (should (equal (plist-get (car (plist-get heatmap :hotspots)) :tooltip)
+                   "Hour: 9\nDay: Mon\nCount of Records: 2"))
+    (let ((months (a2ui-chart-test--scene
+                   "{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"t\", \"timeUnit\": \"yearmonth\"},
+                                                  \"y\": {\"aggregate\": \"count\"}}}"
+                   "[{\"t\": \"2026-01-05T10:00:00Z\"}, {\"t\": \"2026-01-20T00:00:00Z\"}, {\"t\": \"2026-03-02T00:00:00Z\"}]")))
+      (should (equal (mapcar (lambda (h) (a2ui-json-encode (plist-get h :datum))) (plist-get months :hotspots))
+                     '("{\"t\":\"2026-01-01T00:00:00+00:00\",\"count\":2}"
+                       "{\"t\":\"2026-03-01T00:00:00+00:00\",\"count\":1}"))))))
+
+(ert-deftest a2ui-chart-filter-predicates ()
+  (let ((rows "[{\"s\": \"ok\", \"ms\": 5, \"t\": \"2026-01-01\"}, {\"s\": \"failed\", \"ms\": 50, \"t\": \"2026-02-01\"},
+                {\"s\": \"failed\", \"ms\": 500, \"t\": \"2026-03-01\"}, {\"s\": \"ok\", \"ms\": null, \"t\": \"2026-04-01\"}]")
+        (count (lambda (filter rows)
+                 (length (plist-get (a2ui-chart-test--scene
+                                     (format "{\"mark\": \"point\", \"transform\": [{\"filter\": %s}],
+                                               \"encoding\": {\"x\": {\"field\": \"t\", \"type\": \"temporal\"},
+                                                              \"y\": {\"field\": \"s\"}}}"
+                                             filter)
+                                     rows)
+                                    :hotspots)))))
+    (should (= 2 (funcall count "{\"field\": \"s\", \"equal\": \"failed\"}" rows)))
+    (should (= 2 (funcall count "{\"field\": \"ms\", \"gt\": 10}" rows)))
+    (should (= 2 (funcall count "{\"field\": \"ms\", \"range\": [5, 50]}" rows)))
+    (should (= 3 (funcall count "{\"field\": \"ms\", \"valid\": true}" rows)))
+    (should (= 2 (funcall count "{\"field\": \"t\", \"lt\": \"2026-02-15\"}" rows)))
+    (should (= 1 (funcall count "{\"and\": [{\"field\": \"s\", \"oneOf\": [\"failed\"]}, {\"not\": {\"field\": \"ms\", \"lte\": 50}}]}" rows)))
+    (should (= 3 (funcall count "{\"or\": [{\"field\": \"s\", \"equal\": \"ok\"}, {\"field\": \"ms\", \"gte\": 500}]}" rows)))))
+
+(ert-deftest a2ui-chart-invalid-rows-caption ()
+  (let ((scene (a2ui-chart-test--scene (nth 1 (assoc "line" a2ui-chart-test--goldens))
+                                       (nth 2 (assoc "line" a2ui-chart-test--goldens)))))
+    (should (equal (plist-get scene :captions) '("1 row without valid values not drawn")))
+    ;; The line breaks at the missing value: two paths.
+    (should (= 2 (length (dom-by-tag (a2ui-chart-svg scene) 'path))))))
+
+;;;; Hotspots
+
+(ert-deftest a2ui-chart-hotspots-bar ()
+  (let* ((scene (a2ui-chart-test--scene (nth 1 (assoc "bar" a2ui-chart-test--goldens))
+                                        (nth 2 (assoc "bar" a2ui-chart-test--goldens))))
+         (spots (plist-get scene :hotspots))
+         (rects (dom-by-tag (a2ui-chart-svg scene) 'rect)))
+    (should (equal (mapcar (lambda (h) (plist-get h :shape)) spots)
+                   '((rect (49 . 184) 127 . 198)
+                     (rect (135 . 138) 214 . 198)
+                     (rect (222 . 72) 301 . 198)
+                     (rect (309 . 160) 388 . 198))))
+    ;; Each hotspot is its bar, rounded.
+    (cl-loop for spot in spots for rect in rects
+             do (let ((x (string-to-number (dom-attr rect 'x)))
+                      (y (string-to-number (dom-attr rect 'y))))
+                  ;; The SVG has 2 decimals, so allow half a pixel.
+                  (should (<= (abs (- x (car (cadr (plist-get spot :shape))))) 0.5))
+                  (should (<= (abs (- y (cdr (cadr (plist-get spot :shape))))) 0.5))))
+    (should (equal (plist-get (car spots) :tooltip) "stage: lint\nminutes: 2.5"))
+    (should (equal (plist-get (car spots) :echo) "stage: lint, minutes: 2.5"))
+    (should (equal (a2ui-json-encode (plist-get (car spots) :datum)) "{\"stage\":\"lint\",\"minutes\":2.5}"))
+    (should (equal (car (a2ui-chart-image-map spots))
+                   '((rect (49 . 184) 127 . 198) a2ui-chart
+                     (help-echo "stage: lint\nminutes: 2.5" pointer hand))))))
+
+(ert-deftest a2ui-chart-hotspots-point ()
+  (let* ((scene (a2ui-chart-test--scene (nth 1 (assoc "point" a2ui-chart-test--goldens))
+                                        (nth 2 (assoc "point" a2ui-chart-test--goldens))))
+         (spots (plist-get scene :hotspots))
+         (circles (dom-by-tag (a2ui-chart-svg scene) 'circle)))
+    ;; The row with a non-number mem is not drawn; the others go by x.
+    (should (equal (mapcar (lambda (h) (plist-get h :shape)) spots)
+                   '((circle (96 . 119) . 7)
+                     (circle (226 . 52) . 10)
+                     (circle (299 . 90) . 13))))
+    ;; Hotspots are the points' radius plus 2 px.
+    (cl-loop for spot in spots
+             for circle in (list (nth 0 circles) (nth 1 circles) (nth 2 circles))
+             do (should (= (round (+ 2 (string-to-number (dom-attr circle 'r))))
+                           (cddr (plist-get spot :shape)))))
+    (should (equal (plist-get (nth 1 spots) :tooltip) "node: b\npods: 12"))
+    (should (equal (plist-get scene :captions) '("1 row without valid values not drawn")))))
+
+(ert-deftest a2ui-chart-focus-outline ()
+  (let* ((scene (a2ui-chart-test--scene (nth 1 (assoc "bar" a2ui-chart-test--goldens))
+                                        (nth 2 (assoc "bar" a2ui-chart-test--goldens))))
+         (svg (a2ui-chart-svg scene 1))
+         (outline (car (last (dom-children svg)))))
+    (should (eq (dom-tag outline) 'rect))
+    (should (equal (dom-attr outline 'stroke) "#ff00aa"))
+    (should (equal (dom-attr outline 'x) "134"))
+    (should-not (equal (a2ui-chart-test--svg scene) (a2ui-chart-test--svg scene 1)))))
+
+;;;; Palette
+
+(ert-deftest a2ui-chart-theme-light ()
+  (let ((theme (a2ui-chart-test--theme)))
+    (should (plist-get theme :light))
+    (should (equal (plist-get theme :fg) "#1a1a1a"))
+    (should (equal (plist-get theme :bg) "#ffffff"))
+    (should (equal (plist-get theme :axis) "#7f7f7f"))
+    (should (equal (plist-get theme :focus) "#ff00aa"))
+    (should (equal (cdr (assoc "success" (plist-get theme :tones))) "#228b22"))
+    (let ((categories (plist-get theme :categories)))
+      (should (= 8 (length categories)))
+      ;; Keyword and function colours are kept, in face order.  The
+      ;; string colour reads as body text, the type colour is too pale
+      ;; and the constant colour is too close to the keyword's.
+      (should (equal (seq-take categories 5) '("#7b2fbf" "#0055cc" "#228b22" "#b8860b" "#cc0000")))
+      (should-not (member "#262626" categories))
+      (should-not (member "#e8e8e8" categories))
+      (should-not (member "#7d30c0" categories))
+      ;; The rest come from the light fallback list.
+      (should (member "#d55e00" categories)))
+    (let ((ramp (plist-get theme :ramp)))
+      (should (= 9 (length ramp)))
+      (should (equal (car (last ramp)) "#7b2fbf")))))
+
+(ert-deftest a2ui-chart-theme-dark ()
+  (let ((theme (a2ui-chart-test--theme a2ui-chart-test--dark-faces)))
+    (should-not (plist-get theme :light))
+    ;; The shadow colour fails the contrast test: fg mixed 55% with bg.
+    (should (equal (plist-get theme :axis) "#86867e"))
+    (should (equal (plist-get theme :focus) "#dcdccc"))
+    (should (equal (plist-get theme :grid) "#353533"))
+    (should (equal (seq-take (plist-get theme :categories) 3) '("#f0dfaf" "#cc9393" "#93e0e3")))
+    ;; Tones without faces fall back to the dark list.
+    (should (equal (cdr (assoc "success" (plist-get theme :tones))) "#4fd1a5"))))
+
+(ert-deftest a2ui-chart-theme-unspecified ()
+  (let ((theme (a2ui-chart-theme (lambda (_face _attribute) "unspecified-fg"))))
+    (should (equal (plist-get theme :fg) "#000000"))
+    (should (equal (plist-get theme :bg) "#ffffff"))
+    (should (equal (plist-get theme :categories)
+                   (mapcar #'downcase a2ui-chart--light-fallback)))))
+
+(ert-deftest a2ui-chart-theme-cached ()
+  (let ((reads 0))
+    (a2ui-chart-clear-theme-cache)
+    (let ((faces (lambda (face attribute)
+                   (cl-incf reads)
+                   (funcall (a2ui-chart-test--faces a2ui-chart-test--light-faces) face attribute))))
+      (should (eq (a2ui-chart-theme faces) (a2ui-chart-theme faces))))
+    (should (> reads 0))))
+
+;;;; Limits
+
+(ert-deftest a2ui-chart-mark-limit ()
+  (let ((a2ui-chart-max-marks 10)
+        (points "{\"mark\": \"point\", \"encoding\": {\"x\": {\"field\": \"i\", \"type\": \"quantitative\"},
+                                                     \"y\": {\"field\": \"v\", \"type\": \"quantitative\"}}}")
+        (lines "{\"mark\": \"line\", \"encoding\": {\"x\": {\"field\": \"i\", \"type\": \"quantitative\"},
+                                                   \"y\": {\"field\": \"v\", \"type\": \"quantitative\"}}}")
+        (rows (lambda (n)
+                (a2ui-json-encode
+                 (vconcat (cl-loop for i below n
+                                   collect (a2ui-obj "i" i "v" (% (* i 37) 101))))))))
+    (should (= 10 (length (plist-get (a2ui-chart-test--scene points (funcall rows 10)) :hotspots))))
+    (should (equal (cdr (should-error (a2ui-chart-test--scene points (funcall rows 11))
+                                      :type 'a2ui-chart-error))
+                   '("Chart would draw 11 marks; at most 10; aggregate (aggregate, bin or timeUnit) or filter first")))
+    ;; Aggregation brings the count under the limit.
+    (should (a2ui-chart-test--scene
+             "{\"mark\": \"bar\", \"encoding\": {\"x\": {\"field\": \"i\", \"bin\": true}, \"y\": {\"aggregate\": \"count\"}}}"
+             (funcall rows 200)))
+    ;; Lines are downsampled per pixel column instead, and hotspots stop
+    ;; at the limit.
+    (let ((scene (a2ui-chart-test--scene lines (funcall rows 2000) 200 160)))
+      (should (equal (plist-get scene :captions) '("downsampled from 2000 points")))
+      (should (= 10 (length (plist-get scene :hotspots))))
+      (let ((d (dom-attr (car (dom-by-tag (a2ui-chart-svg scene) 'path)) 'd)))
+        (should (< (length (split-string d " L")) 2000))))))
+
+(ert-deftest a2ui-chart-downsample-keeps-extremes ()
+  (let* ((points (cl-loop for i below 12 collect (list (+ 10 (/ i 4.0)) (* (% i 5) 1.0) i)))
+         (kept (a2ui-chart--downsample points)))
+    ;; Columns 10, 11 and 12 each keep first, lowest, highest and last.
+    ;; Column 12 has four points, each one of its extremes.
+    (should (equal (mapcar #'cl-caddr kept) '(0 3 4 5 7 8 9 10 11)))))
+
+(provide 'a2ui-chart-test)
+;;; a2ui-chart-test.el ends here

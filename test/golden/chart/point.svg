@@ -1,0 +1,67 @@
+<svg width="400" height="240" version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g font-family="Sans" font-size="11" fill="#1a1a1a">
+<line x1="37.6" y1="182.6" x2="328.16" y2="182.6" stroke="#e4e4e4" stroke-width="1">
+</line>
+<line x1="37.6" y1="140.32" x2="328.16" y2="140.32" stroke="#e4e4e4" stroke-width="1">
+</line>
+<line x1="37.6" y1="98.05" x2="328.16" y2="98.05" stroke="#e4e4e4" stroke-width="1">
+</line>
+<line x1="37.6" y1="55.78" x2="328.16" y2="55.78" stroke="#e4e4e4" stroke-width="1">
+</line>
+<line x1="37.6" y1="13.5" x2="328.16" y2="13.5" stroke="#e4e4e4" stroke-width="1">
+</line>
+<circle cx="95.71" cy="119.19" r="5.03" fill="#7b2fbf" opacity="0.8">
+</circle>
+<circle cx="226.46" cy="51.55" r="8.37" fill="#7b2fbf" opacity="0.8">
+</circle>
+<circle cx="299.1" cy="89.59" r="10.72" fill="#7b2fbf" opacity="0.8">
+</circle>
+<line x1="37.6" y1="182.6" x2="328.16" y2="182.6" stroke="#7f7f7f" stroke-width="1">
+</line>
+<line x1="37.6" y1="182.6" x2="37.6" y2="186.6" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="37.6" y="197.4" text-anchor="middle">0</text>
+<line x1="95.71" y1="182.6" x2="95.71" y2="186.6" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="95.71" y="197.4" text-anchor="middle">0.2</text>
+<line x1="153.82" y1="182.6" x2="153.82" y2="186.6" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="153.82" y="197.4" text-anchor="middle">0.4</text>
+<line x1="211.94" y1="182.6" x2="211.94" y2="186.6" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="211.94" y="197.4" text-anchor="middle">0.6</text>
+<line x1="270.05" y1="182.6" x2="270.05" y2="186.6" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="270.05" y="197.4" text-anchor="middle">0.8</text>
+<line x1="328.16" y1="182.6" x2="328.16" y2="186.6" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="328.16" y="197.4" text-anchor="middle">1</text>
+<text x="182.88" y="214.4" text-anchor="middle" font-weight="bold">cpu</text>
+<line x1="37.6" y1="13.5" x2="37.6" y2="182.6" stroke="#7f7f7f" stroke-width="1">
+</line>
+<line x1="33.6" y1="182.6" x2="37.6" y2="182.6" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="31.6" y="186.45" text-anchor="end">0</text>
+<line x1="33.6" y1="140.32" x2="37.6" y2="140.32" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="31.6" y="144.17" text-anchor="end">1</text>
+<line x1="33.6" y1="98.05" x2="37.6" y2="98.05" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="31.6" y="101.9" text-anchor="end">2</text>
+<line x1="33.6" y1="55.78" x2="37.6" y2="55.78" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="31.6" y="59.63" text-anchor="end">3</text>
+<line x1="33.6" y1="13.5" x2="37.6" y2="13.5" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="31.6" y="17.35" text-anchor="end">4</text>
+<text x="16.8" y="98.05" text-anchor="middle" font-weight="bold" transform="rotate(-90 16.8 98.05)">mem</text>
+<text x="353.36" y="22.85" font-weight="bold">pods</text>
+<circle cx="364.08" cy="38.57" r="7.67" fill="none" stroke="#7b2fbf">
+</circle>
+<text x="378.8" y="42.42">10</text>
+<circle cx="364.08" cy="60.97" r="10.72" fill="none" stroke="#7b2fbf">
+</circle>
+<text x="378.8" y="64.82">20</text>
+<text x="8" y="228.7" fill="#7f7f7f">1 row without valid values not drawn</text>
+</g>
+</svg>

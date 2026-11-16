@@ -1,0 +1,66 @@
+<svg width="400" height="240" version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g font-family="Sans" font-size="11" fill="#1a1a1a">
+<line x1="44.2" y1="198" x2="326.4" y2="198" stroke="#e4e4e4" stroke-width="1">
+</line>
+<line x1="44.2" y1="151.88" x2="326.4" y2="151.88" stroke="#e4e4e4" stroke-width="1">
+</line>
+<line x1="44.2" y1="105.75" x2="326.4" y2="105.75" stroke="#e4e4e4" stroke-width="1">
+</line>
+<line x1="44.2" y1="59.62" x2="326.4" y2="59.62" stroke="#e4e4e4" stroke-width="1">
+</line>
+<line x1="44.2" y1="13.5" x2="326.4" y2="13.5" stroke="#e4e4e4" stroke-width="1">
+</line>
+<rect x="48.9" y="59.62" width="84.66" height="110.7" fill="#228b22">
+</rect>
+<rect x="48.9" y="170.32" width="84.66" height="27.68" fill="#7b2fbf">
+</rect>
+<rect x="142.97" y="68.85" width="84.66" height="119.93" fill="#228b22">
+</rect>
+<rect x="142.97" y="188.78" width="84.66" height="9.22" fill="#7b2fbf">
+</rect>
+<rect x="237.04" y="41.18" width="84.66" height="138.38" fill="#228b22">
+</rect>
+<rect x="237.04" y="179.55" width="84.66" height="18.45" fill="#0055cc">
+</rect>
+<line x1="44.2" y1="198" x2="326.4" y2="198" stroke="#7f7f7f" stroke-width="1">
+</line>
+<line x1="91.23" y1="198" x2="91.23" y2="202" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="91.23" y="212.8" text-anchor="middle">Mon</text>
+<line x1="185.3" y1="198" x2="185.3" y2="202" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="185.3" y="212.8" text-anchor="middle">Tue</text>
+<line x1="279.37" y1="198" x2="279.37" y2="202" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="279.37" y="212.8" text-anchor="middle">Wed</text>
+<text x="185.3" y="229.8" text-anchor="middle" font-weight="bold">day</text>
+<line x1="44.2" y1="13.5" x2="44.2" y2="198" stroke="#7f7f7f" stroke-width="1">
+</line>
+<line x1="40.2" y1="198" x2="44.2" y2="198" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="38.2" y="201.85" text-anchor="end">0</text>
+<line x1="40.2" y1="151.88" x2="44.2" y2="151.88" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="38.2" y="155.72" text-anchor="end">5</text>
+<line x1="40.2" y1="105.75" x2="44.2" y2="105.75" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="38.2" y="109.6" text-anchor="end">10</text>
+<line x1="40.2" y1="59.62" x2="44.2" y2="59.62" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="38.2" y="63.48" text-anchor="end">15</text>
+<line x1="40.2" y1="13.5" x2="44.2" y2="13.5" stroke="#7f7f7f" stroke-width="1">
+</line>
+<text x="38.2" y="17.35" text-anchor="end">20</text>
+<text x="16.8" y="105.75" text-anchor="middle" font-weight="bold" transform="rotate(-90 16.8 105.75)">Sum of runs</text>
+<text x="338.4" y="22.85" font-weight="bold">Result</text>
+<rect x="338.4" y="31.6" width="10" height="10" fill="#7b2fbf">
+</rect>
+<text x="352.4" y="40.45">failed</text>
+<rect x="338.4" y="47" width="10" height="10" fill="#0055cc">
+</rect>
+<text x="352.4" y="55.85">flaky</text>
+<rect x="338.4" y="62.4" width="10" height="10" fill="#228b22">
+</rect>
+<text x="352.4" y="71.25">passed</text>
+</g>
+</svg>
