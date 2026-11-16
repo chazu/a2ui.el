@@ -204,7 +204,13 @@ These reuse A2UI's component and binding model; only the types are new. Each one
 
 The catalog is a JSON Schema file (with matching `$id` and `catalogId`) shipped in the package, so agents can be prompted with it, and the core's validator uses it too.
 
-Chart and Diagram join this catalog as specified in [Charts, diagrams, schema interrupts, shared state and AG-UI tools](#charts-diagrams-schema-interrupts-shared-state-and-ag-ui-tools).
+Chart and Diagram join this catalog as specified in [Charts, diagrams, schema interrupts, shared state and AG-UI tools](#charts-diagrams-schema-interrupts-shared-state-and-ag-ui-tools). Heatmap joins it as specified in [docs/design/canvas.md](docs/design/canvas.md) §3.2; see [Heatmap: built](#heatmap-built).
+
+| Component | Props | Rendering |
+| --- | --- | --- |
+| Chart | `spec` (Vega-Lite subset), `data` (bound list), `width`, `height`, `title`, `action` | SVG with clickable marks; a canvas hybrid on Emacs 32 when dense or live; a table as text |
+| Heatmap | `values` (bound matrix), `min`, `max`, `columns`, `rows`, `width`, `height`, `title`, `action` | A canvas hybrid on Emacs 32; block-averaged SVG elsewhere; shade characters as text. Clicks and RET send `context.cell` |
+| Diagram | `source` (DOT), `language`, `width`, `action` | Graphviz SVG with clickable nodes; the source as text |
 
 ## Transport layer (a2ui-agui.el)
 
@@ -834,6 +840,21 @@ This agrees with the stages timed alone. Batch cannot show the real `canvas-refr
 
 What the batch numbers already say: the pixel stage is never what misses 30 fps. Paint is at most 7.8 ms at 5,000 points, while the scene is 20 ms for the 5,000-point line and 45 ms for the 5,000-point scatter. The scatter misses 30 fps even with free pixels, so C11 would not rescue it. At 1,000 points a chart's scene, paint and copy take about 10 ms and fit. So on batch evidence C11 stays deferred, and a scene fast path is the follow-up for live charts above about 2,000 points, as canvas.md §8 predicted. Two things in the NS run could change that: a `canvas-refresh` that costs more than the scene at 640 × 320, which would make the pixel cost the larger and argue for C11, or redisplay costs large enough that neither fix reaches 30 fps, which would call for a lower `a2ui-chart-canvas-max-fps` instead.
 
+#### Heatmap: built
+
+Nov 16, 2026. Ticket C9 of [docs/design/canvas.md](docs/design/canvas.md), built as §3.2 there specifies. The library is in `a2ui-chart.el` ("Frames" and "Heatmaps"), and the component in `a2ui-emacs.el` (section "Heatmap"), after Chart's. Where the spec left a choice open, or the code differs:
+
+- **Frame.** `a2ui-chart-frame-scene` lays out a frame of two band axes (`:labels` vectors, `:title`), an optional ramp legend (`:lo`, `:hi`) and captions around an empty plot, with `a2ui-chart--layout`, `a2ui-chart--draw-axes` and the legend and title code that Chart uses (now `a2ui-chart--frame-extras`). Its band channels have the band indices as their domain and a new `labels` slot for the tick text, so repeated labels are fine. On such an axis a tick is drawn only where a label is, since a 250,000-column matrix has a band per fraction of a pixel. Charts never set `labels`, and every chart golden is unchanged.
+- **Scene.** `a2ui-chart-heatmap-scene` returns a frame scene plus `:heatmap` (the matrix, the plot origin, the cell size, the ramp ends and the lookup table). Cells are indexed row by row everywhere: `a2ui-chart-heatmap-hit`, `-cell` (the `context.cell` object), `-cell-text` and `-size`. Without a canvas the matrix is averaged in square blocks of K × K, the least K that gives at most `a2ui-chart-max-marks` cells (300 × 200 becomes 75 × 50), drawn as `<rect>`s in a `crispEdges` group, with one hotspot each, so the SVG path's image, map and focus outline are Chart's own. The caption is `averaged from R×C to R'×C' cells`, rows first. With a canvas there are no hotspots, and `a2ui-chart-paint`, `a2ui-chart-paint-focus` and `a2ui-chart-hover-map` hand a Heatmap scene to `a2ui-chart-heatmap-paint`, the cell's outline and `a2ui-chart--heat-hover-map`.
+- **Colours.** `a2ui-chart-heatmap-lut` interpolates the theme's `:ramp` to 256 entries, hex and ARGB, cached per theme. A value's entry is `round(255 × (v − lo) / (hi − lo))`, clamped, or 128 when the ends meet. Null is the theme's `:grid`. The default ends are the least and greatest value of the whole matrix, before averaging, so colours mean the same in every view.
+- **Painting.** O(pixels): the colour of each cell is looked up once, the cell column of each pixel column once, and then each pixel row copies from them. The axis line and the labelled ticks are painted over the cells with the Chart painter.
+- **Hover.** Cells are grouped in blocks of 2ⁿ cells each way until a block is at least `a2ui-chart-canvas-hover-cell` pixels each way, then doubled on the smaller side until at most `a2ui-chart-max-marks` blocks remain. A one-cell block shows the cell's text; a bigger one its rows, columns and mean, as `Mon–Thu, columns 8–15: 12.5 (mean)`.
+- **Text.** At most 20 rows by 60 columns, averaged per axis. A gap is `·`, since the lowest shade is a space. Then `lo … hi` and the caption, in `shadow`.
+- **Component.** The state is an `a2ui-emacs--chart` in `a2ui-emacs--charts`, so theme changes and resizes reach it. `a2ui-emacs--chart-draw` takes an optional build function; the Heatmap's input is `(VALUES [COLUMNS ROWS] W H FS FAMILY TITLE THEME GRAPHICAL CANVAS MIN MAX)`, keeping the title at index 6 for the hover timer. Where canvas is usable (`a2ui-emacs-chart-canvas-p`, so `a2ui-chart-renderer` `svg` turns it off) every Heatmap is a hybrid, whatever its size, through `a2ui-emacs--chart-canvas`; the C6 throttle, liveness and idle hover map apply unchanged. Values are validated in the build, so only a new input is checked, and errors go to `/components/ID/values`, each once. An empty matrix shows `No data to draw`.
+- **Keys.** The arrow keys move by cell and stop at the edges; `n` and `p` step row by row; `<home>` and `<end>`; `?` echoes `ROW, COLUMN: VALUE`, rows and columns named by their labels or as `row 3`. RET and clicks send the action with `context.cell` = `{row, column, value}` plus `rowLabel` and `columnLabel` when given; for an averaged cell, the block's first row and column and its mean.
+- **Validator.** A literal `values` gets the two messages of §3.2 (plus `Heatmap rows must be arrays of numbers or null; row 2 is a number` and `Heatmap values must be an array of rows, each an array of numbers or null; they are a string`), and literal `columns` or `rows` that are not arrays of strings are refused. Only the first problem in the matrix is reported. The cell count pads short rows to the longest.
+- **Tests.** `test/a2ui-chart-test.el`: the messages, averaging, the lookup table, a 300 × 200 matrix as averaged SVG, labels and fills, tick thinning, the painter at scale 1 and 2 against a hit test of every pixel, the focus ring, the hover map and the shade grid. `test/a2ui-emacs-test.el`: every message through `render_a2ui`, bound errors once, 300 × 200 as averaged SVG with canvas off and as a hybrid with canvas stubbed in, clicks (on the canvas and on the frame) and keys on both paths, a live Heatmap keeping its spec and label, and the text. `test/fixtures/catalog/Heatmap.jsonl` is the text golden. The digest line adds about 90 tokens.
+
 ### 2. Diagram
 
 A graph written in Graphviz's DOT language and drawn by `dot`, in the Emacs catalog, from a new file `a2ui-diagram.el` that `a2ui-emacs.el` requires.
@@ -1277,6 +1298,12 @@ Nov 15, 2026. Built as specified above, in `a2ui-agui.el` (`a2ui-agui--tools`, `
 ```
 Chart: spec:{mark|layer,encoding,data?,transform?,title?} data?:path|[objects] width?:num height?:num title?:str action?:action  (a chart drawn from a Vega-Lite subset: marks bar|line|area|point|rect|rule; channels x y x2 y2 color size tooltip with field, type, aggregate count|sum|mean|min|max, bin, timeUnit, scale{domain,zero,type}, axis/legend{title}; transform: filter by field only; colours come from the theme; bind data to a path for live updates; clicking a mark sends action with context.datum)
 Diagram: source:str language?:dot width?:num action?:action  (a Graphviz graph from dot source, e.g. "digraph{build->test->deploy}": flows, dependencies, state machines; no image, URL or file attributes; clicking a node sends action with context.nodeId)
+```
+
+Heatmap came later (canvas C9), after Chart in `EMACS` and in the description list. `values`, `columns` and `rows` are `ref("DynamicValue")`; `min`, `max`, `width` and `height` `ref("DynamicNumber")`; `title` `ref("DynamicString")`; `action` `ref("Action")`; `values` is required. Its line brings the Emacs digest to about 1,500 tokens:
+
+```
+Heatmap: values:path|[[numbers]] min?:num max?:num columns?:strs rows?:strs title?:str width?:num height?:num action?:action  (a grid of numbers drawn as coloured cells, row 0 at the top: matrices, occupancy, spectrograms; up to 250000 cells; null is a gap; colours come from the theme; clicking a cell sends action with context.cell {row,column,value})
 ```
 
 ### Stories

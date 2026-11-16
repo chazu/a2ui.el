@@ -1172,6 +1172,284 @@ Return the time of the last row, once the last timer has drawn it."
         (should-not (eq (a2ui-emacs--chart-image state) image))
         (should (equal a2ui-emacs-test--flushed (list image)))))))
 
+;;;; Heatmap
+
+(defconst a2ui-emacs-test--heatmap
+  "[{\"id\":\"root\",\"component\":\"Heatmap\",\"values\":{\"path\":\"/m\"},\"rows\":{\"path\":\"/days\"},\"columns\":[\"a\",\"b\",\"c\"],\"action\":{\"event\":{\"name\":\"cell\",\"context\":{\"view\":\"desks\"}}}}]"
+  "Components of a surface with one Heatmap bound to /m, rows labelled from /days.")
+
+(defconst a2ui-emacs-test--heatmap-data
+  "{\"m\":[[1,2,3],[4,null,6]],\"days\":[\"Mon\",\"Tue\"]}"
+  "The data model of `a2ui-emacs-test--heatmap'.")
+
+(defmacro a2ui-emacs-test--with-heatmap (spec &rest body)
+  "Run BODY with the test Heatmap shown, in a frame that shows SVG.
+SPEC is (SESSION BUFFER SURFACE); see `a2ui-vui-test--with-surface'.
+Canvas images are stubbed in while `a2ui-emacs-test--canvas' is
+non-nil, and `a2ui-emacs-test--refreshed' collects the specs refreshed."
+  (declare (indent 1))
+  `(let ((a2ui-emacs-test--refreshed nil)
+         (a2ui-emacs-test--canvas nil)
+         (a2ui-chart-renderer 'auto))
+     (cl-letf (((symbol-function 'a2ui-emacs-chart-graphical-p) #'always)
+               ((symbol-function 'a2ui-emacs-chart-canvas-p)
+                (lambda () (and a2ui-emacs-test--canvas (not (eq a2ui-chart-renderer 'svg)))))
+               ((symbol-function 'a2ui-emacs--canvas-refresh)
+                (lambda (spec) (push spec a2ui-emacs-test--refreshed)))
+               (a2ui-chart-max-redraws-per-second 1e9)
+               (a2ui-chart-canvas-max-fps 1e9))
+       (a2ui-vui-test--with-surface (,(nth 0 spec) ,(nth 1 spec)
+                                     (a2ui-vui-test--surface-messages
+                                      a2ui-emacs-test--heatmap a2ui-emacs-test--heatmap-data
+                                      a2ui-emacs-catalog-id))
+         (let ((,(nth 2 spec) (a2ui-session-surface ,(nth 0 spec) "s")))
+           ,@body)))))
+
+(defun a2ui-emacs-test--big-matrix ()
+  "Return a 300 by 200 matrix, as parsed JSON."
+  (a2ui-json-parse
+   (a2ui-json-encode (vconcat (cl-loop for r below 300
+                                       collect (vconcat (cl-loop for c below 200
+                                                                 collect (% (+ (* 3 r) c) 97))))))))
+
+(defun a2ui-emacs-test--heatmap-key (buffer key)
+  "Press KEY on the Heatmap \"root\" in BUFFER; return the message it shows."
+  (a2ui-vui-test--settle buffer)
+  (should (vui-goto-key "root@"))
+  (let ((messages nil))
+    (cl-letf (((symbol-function 'message)
+               (lambda (fmt &rest args) (push (apply #'format-message fmt args) messages))))
+      (call-interactively (lookup-key (get-text-property (point) 'keymap) (kbd key))))
+    (car messages)))
+
+(defun a2ui-emacs-test--cells-sent ()
+  "Return the context.cell of every action sent, as JSON text."
+  (mapcar (lambda (a) (a2ui-json-encode (gethash "cell" (gethash "context" a))))
+          (a2ui-vui-test--actions)))
+
+(ert-deftest a2ui-emacs-heatmap-validation-is-reported ()
+  ;; Every message comes back from render_a2ui for a literal matrix.
+  (let* ((a2ui-tools-host-functions nil)
+         (a2ui-heatmap-max-cells 6)
+         (host (a2ui-tools-host-create :name "test"))
+         (result nil))
+    (pcase-dolist (`(,values ,path ,message)
+                   '(("\"nope\"" "values" "Heatmap values must be an array of rows, each an array of numbers or null; they are a string")
+                     ("[[1],2]" "values" "Heatmap rows must be arrays of numbers or null; row 1 is a number")
+                     ("[[1,2],[3,\"x\"]]" "values" "Heatmap values must be numbers or null; row 1, column 1 is a string")
+                     ("[[1,2,3],[4],[5]]" "values" "Heatmap has 9 cells; at most 6; downsample on your side")
+                     ("[[1]],\"rows\":[\"a\",2]" "rows" "Heatmap rows must be an array of strings")))
+      (a2ui-tools-call host "render_a2ui"
+                       (a2ui-json-parse (format "{\"surfaceId\":\"h\",\"components\":[{\"id\":\"root\",\"component\":\"Heatmap\",\"values\":%s}]}"
+                                                values))
+                       (lambda (r) (setq result (a2ui-json-parse r))))
+      (should (equal (gethash "status" result) "invalid"))
+      (should (equal (aref (gethash "errors" result) 0)
+                     (format "VALIDATION_FAILED /components/0/%s: %s" path message))))
+    (should-not (a2ui-surface-component (a2ui-session-surface (a2ui-tools-host-session host) "h") "root"))))
+
+(ert-deftest a2ui-emacs-heatmap-bound-errors ()
+  ;; Errors in bound values are found when they come, and reported once.
+  (a2ui-emacs-test--with-heatmap (session buffer surface)
+    (a2ui-set surface "/m" (a2ui-json-parse "[[1,\"x\"]]"))
+    (a2ui-vui-test--settle buffer)
+    (a2ui-vui-refresh surface)
+    (a2ui-vui-test--settle buffer)
+    (should (string-search "row 0, column 1 is a string" (a2ui-vui-test--text buffer)))
+    (a2ui-set surface "/m" "nope")
+    (a2ui-vui-test--settle buffer)
+    (should (equal (mapcar (lambda (e) (list (gethash "path" e) (gethash "message" e))) (a2ui-vui-test--errors))
+                   '(("/components/root/values" "Heatmap values must be numbers or null; row 0, column 1 is a string")
+                     ("/components/root/values" "Heatmap values must be an array of rows, each an array of numbers or null; they are a string"))))
+    ;; Fixed data draws again.
+    (a2ui-set surface "/m" (a2ui-json-parse "[[1]]"))
+    (a2ui-vui-test--settle buffer)
+    (should-not (string-search "Heatmap values" (a2ui-vui-test--text buffer)))))
+
+(ert-deftest a2ui-emacs-heatmap-svg-averaged ()
+  ;; Without canvas a 300×200 matrix is block-averaged SVG, with a
+  ;; caption, at most `a2ui-chart-max-marks' cells and one area each.
+  (a2ui-emacs-test--with-heatmap (session buffer surface)
+    (a2ui-set surface "/m" (a2ui-emacs-test--big-matrix))
+    (a2ui-vui-test--settle buffer)
+    (let* ((state (a2ui-emacs--chart-state surface "root@"))
+           (scene (plist-get (a2ui-emacs--chart-result state) :scene))
+           (image (progn (should (vui-goto-key "root@")) (get-text-property (point) 'display)))
+           (svg (plist-get (cdr image) :data)))
+      (should (eq (a2ui-emacs--chart-mode state) 'svg))
+      (should (eq (plist-get (cdr image) :type) 'svg))
+      (should (equal (plist-get scene :captions) '("averaged from 300×200 to 75×50 cells")))
+      (should (string-search "averaged from 300×200 to 75×50 cells" svg))
+      (should (<= (length (plist-get scene :hotspots)) a2ui-chart-max-marks))
+      (should (= (length (plist-get (cdr image) :map)) (* 75 50)))
+      (should (eq (nth 1 (car (plist-get (cdr image) :map))) 'a2ui-chart))
+      (should-not a2ui-emacs-test--refreshed))))
+
+(ert-deftest a2ui-emacs-heatmap-canvas ()
+  ;; With canvas the same matrix is a hybrid, every cell scaled to
+  ;; pixels, nearest neighbour.
+  (a2ui-emacs-test--with-heatmap (session buffer surface)
+    (setq a2ui-emacs-test--canvas t)
+    (a2ui-set surface "/m" (a2ui-emacs-test--big-matrix))
+    (a2ui-vui-test--settle buffer)
+    (let* ((state (a2ui-emacs--chart-state surface "root@"))
+           (scene (plist-get (a2ui-emacs--chart-result state) :scene))
+           (spec (a2ui-emacs--chart-canvas-spec state))
+           (raster (a2ui-emacs--chart-raster state))
+           (canvas (plist-get scene :canvas))
+           (plot (plist-get scene :plot))
+           (lut (cdr (a2ui-chart-heatmap-lut (a2ui-chart-theme))))
+           (displays (a2ui-emacs-test--displays)))
+      (should (eq (a2ui-emacs--chart-mode state) 'canvas))
+      (should (equal (a2ui-chart-heatmap-size scene) '(300 . 200)))
+      (should-not (plist-get scene :captions))
+      (should (= (length (split-string (a2ui-emacs--chart-label state) "\n")) 3))
+      (should (equal (seq-filter (lambda (d) (eq (plist-get (cdr-safe d) :type) 'canvas)) displays)
+                     (list spec)))
+      (should (eq (plist-get (cdr spec) :data) (a2ui-raster-pixels raster)))
+      (should (= (a2ui-raster-width raster) (- (nth 2 canvas) (nth 0 canvas))))
+      (should (plist-get (cdr spec) :map))
+      (should (<= (length (plist-get (cdr spec) :map)) a2ui-chart-max-marks))
+      (should (equal a2ui-emacs-test--refreshed (list spec)))
+      ;; The pixel under the plot's centre is its cell's colour.
+      (let* ((x (/ (+ (nth 0 plot) (nth 2 plot)) 2.0)) (y (/ (+ (nth 1 plot) (nth 3 plot)) 2.0))
+             (px (floor (- x (nth 0 canvas)))) (py (floor (- y (nth 1 canvas))))
+             (i (a2ui-chart-heatmap-hit scene (+ (nth 0 canvas) px 0.5) (+ (nth 1 canvas) py 0.5))))
+        (should (= (aref (a2ui-raster-pixels raster) (+ px (* py (a2ui-raster-width raster))))
+                   (aref lut (a2ui-chart--heat-entry (% (+ (* 3 (/ i 200)) (% i 200)) 97) 0 96)))))
+      ;; The same input again changes nothing; new values repaint.
+      (setq a2ui-emacs-test--refreshed nil)
+      (a2ui-vui-refresh surface)
+      (a2ui-vui-test--settle buffer)
+      (should-not a2ui-emacs-test--refreshed)
+      (a2ui-set surface "/m/0/0" 50)
+      (a2ui-vui-test--settle buffer)
+      (should (= (length a2ui-emacs-test--refreshed) 1)))))
+
+(ert-deftest a2ui-emacs-heatmap-canvas-live ()
+  ;; Values that outrun the throttle make a Heatmap live, through the
+  ;; Chart's machinery: an update repaints the same canvas under the
+  ;; same label, without a hover map until the values stop.
+  (a2ui-emacs-test--with-clock
+    (a2ui-emacs-test--with-heatmap (session buffer surface)
+      (setq a2ui-emacs-test--canvas t)
+      (let ((a2ui-chart-canvas-max-fps 30)
+            (state (a2ui-emacs--chart-state surface "root@"))
+            (i 0) (now 101.0))
+        (a2ui-emacs-test--advance now buffer)
+        (a2ui-vui-refresh surface)
+        (a2ui-vui-test--settle buffer)
+        (should (eq (a2ui-emacs--chart-mode state) 'canvas))
+        (should (a2ui-emacs-test--map state))
+        ;; Within the range, so the frame stays the same.
+        (while (not (a2ui-emacs--chart-live state))
+          (cl-incf i)
+          (setq now (+ 101.0 (* 0.01 i)))
+          (a2ui-emacs-test--advance now buffer)
+          (a2ui-set surface "/m/1/1" (+ 2 (% i 4)))
+          (a2ui-vui-test--settle buffer)
+          (should (< i 50)))
+        (setq now (+ now 0.1))
+        (a2ui-emacs-test--advance now buffer)
+        (let ((spec (a2ui-emacs--chart-canvas-spec state))
+              (label (a2ui-emacs--chart-label state))
+              (pixels (copy-sequence (a2ui-raster-pixels (a2ui-emacs--chart-raster state)))))
+          (should-not (a2ui-emacs-test--map state))
+          (setq a2ui-emacs-test--refreshed nil)
+          (a2ui-emacs-test--advance (+ now 0.1) buffer)
+          (a2ui-set surface "/m/1/1" 5.5)
+          (a2ui-vui-test--settle buffer)
+          (should-not (equal (a2ui-raster-pixels (a2ui-emacs--chart-raster state)) pixels))
+          (should (eq (a2ui-emacs--chart-canvas-spec state) spec))
+          (should (equal (a2ui-emacs--chart-label state) label))
+          (should (equal a2ui-emacs-test--refreshed (list spec)))
+          (should-not (a2ui-emacs-test--map state))
+          ;; Idle, it gets a map of cells again.
+          (a2ui-emacs-test--advance (+ now 1.0) buffer)
+          (should (equal (mapcar (lambda (a) (plist-get (nth 2 a) 'help-echo)) (a2ui-emacs-test--map state))
+                         '("Mon, a: 1" "Mon, b: 2" "Mon, c: 3" "Tue, a: 4" "Tue, b: 5.5" "Tue, c: 6"))))))))
+
+(ert-deftest a2ui-emacs-heatmap-click-and-keys ()
+  (dolist (canvas '(nil t))
+    (ert-info ((if canvas "canvas" "svg") :prefix "Drawn as: ")
+      (a2ui-emacs-test--with-heatmap (session buffer surface)
+        (setq a2ui-emacs-test--canvas canvas)
+        (a2ui-vui-refresh surface)
+        (a2ui-vui-test--settle buffer)
+        (let* ((state (a2ui-emacs--chart-state surface "root@"))
+               (scene (plist-get (a2ui-emacs--chart-result state) :scene))
+               (geometry (plist-get scene :heatmap))
+               (origin (if canvas (plist-get scene :canvas) '(0 0)))
+               (image (if canvas
+                          (a2ui-emacs--chart-canvas-spec state)
+                        (progn (should (vui-goto-key "root@")) (get-text-property (point) 'display))))
+               (map (progn (should (vui-goto-key "root@")) (get-text-property (point) 'keymap)))
+               (click (lambda (img r c)
+                        ;; At the centre of cell R, C, in the image's pixels.
+                        (let ((x (round (- (+ (plist-get geometry :x0) (* (+ c 0.5) (plist-get geometry :cw)))
+                                           (nth 0 origin))))
+                              (y (round (- (+ (plist-get geometry :y0) (* (+ r 0.5) (plist-get geometry :ch)))
+                                           (nth 1 origin)))))
+                          (funcall (lookup-key map [a2ui-chart mouse-1])
+                                   `(mouse-1 (,(selected-window) ,(point) (0 . 0) 0 nil ,(point) (0 . 0)
+                                              ,img (,x . ,y) (10 . 10))))))))
+          (should (eq (a2ui-emacs--chart-mode state) (if canvas 'canvas 'svg)))
+          (when canvas
+            ;; A click on the frame sends nothing.
+            (funcall click (a2ui-emacs--chart-frame-image state) 0 1)
+            (should-not (a2ui-vui-test--actions)))
+          ;; A click sends context.cell, with the labels, and focuses it.
+          (funcall click image 0 1)
+          (should (equal (a2ui-emacs-test--cells-sent)
+                         '("{\"row\":0,\"column\":1,\"value\":2,\"rowLabel\":\"Mon\",\"columnLabel\":\"b\"}")))
+          (should (equal (gethash "view" (gethash "context" (car (a2ui-vui-test--actions)))) "desks"))
+          (should (eql (a2ui-vui-local surface "root@/focus" nil) 1))
+          ;; The arrow keys move by cell, and stop at the edges.
+          (should (equal (a2ui-emacs-test--heatmap-key buffer "<down>") "Tue, b: no value"))
+          (should (eql (a2ui-vui-local surface "root@/focus" nil) 4))
+          (a2ui-emacs-test--heatmap-key buffer "<right>")
+          (should (eql (a2ui-vui-local surface "root@/focus" nil) 5))
+          (a2ui-emacs-test--heatmap-key buffer "<right>")
+          (should (eql (a2ui-vui-local surface "root@/focus" nil) 5))
+          (a2ui-emacs-test--heatmap-key buffer "<up>")
+          (should (eql (a2ui-vui-local surface "root@/focus" nil) 2))
+          (a2ui-emacs-test--heatmap-key buffer "<left>")
+          (should (eql (a2ui-vui-local surface "root@/focus" nil) 1))
+          ;; n and p go row by row, <home> and <end> to the ends.
+          (a2ui-emacs-test--heatmap-key buffer "n")
+          (a2ui-emacs-test--heatmap-key buffer "n")
+          (should (eql (a2ui-vui-local surface "root@/focus" nil) 3))
+          (a2ui-emacs-test--heatmap-key buffer "p")
+          (should (eql (a2ui-vui-local surface "root@/focus" nil) 2))
+          (a2ui-emacs-test--heatmap-key buffer "<end>")
+          (should (equal (a2ui-emacs-test--heatmap-key buffer "?") "Tue, c: 6"))
+          (a2ui-emacs-test--heatmap-key buffer "<home>")
+          (should (eql (a2ui-vui-local surface "root@/focus" nil) 0))
+          ;; RET sends the focused cell.
+          (a2ui-vui-test--settle buffer)
+          (a2ui-vui-test--press "root@")
+          (should (equal (car (last (a2ui-emacs-test--cells-sent)))
+                         "{\"row\":0,\"column\":0,\"value\":1,\"rowLabel\":\"Mon\",\"columnLabel\":\"a\"}"))
+          ;; On a canvas, focus is painted into the raster.
+          (when canvas
+            (should (eql (a2ui-emacs--chart-canvas-focus state) 0))
+            (should (a2ui-emacs--chart-canvas-saved state))))))))
+
+(ert-deftest a2ui-emacs-heatmap-text ()
+  ;; Where SVG cannot show, the matrix is shade characters.
+  (let ((a2ui-chart-max-redraws-per-second 1e9))
+    (a2ui-vui-test--with-surface (session buffer (a2ui-vui-test--surface-messages
+                                                  a2ui-emacs-test--heatmap a2ui-emacs-test--heatmap-data
+                                                  a2ui-emacs-catalog-id))
+      (should (equal (a2ui-vui-test--text buffer) " ░▒\n▓·█\n1 … 6"))
+      (let ((surface (a2ui-session-surface session "s")))
+        (a2ui-set surface "/m" (a2ui-json-parse "[[]]"))
+        (a2ui-vui-test--settle buffer)
+        (should (equal (a2ui-vui-test--text buffer) "No data to draw"))
+        (a2ui-set surface "/m" nil)
+        (a2ui-vui-test--settle buffer)
+        (should (equal (a2ui-vui-test--text buffer) "Waiting for data…"))))))
+
 ;;;; Pixel sparklines
 
 (defmacro a2ui-emacs-test--with-sparklines (&rest body)
@@ -1608,7 +1886,10 @@ theme.  dot is never run: `a2ui-diagram--start' fails the test."
     (should (string-match-p "^Functions: required(value:any)" emacs))
     (should (string-match-p (concat "^" (regexp-quote "Chart: spec:{mark|layer,encoding,data?,transform?,title?} data?:path|[objects] ")) emacs))
     (should (string-match-p "clicking a mark sends action with context.datum)$" emacs))
-    (should (string-match-p "Sparkline, Chart and Diagram" emacs))
+    (should (string-match-p "Sparkline, Chart, Heatmap and Diagram" emacs))
+    (should (string-match-p
+             (concat "^" (regexp-quote "Heatmap: values:path|[[numbers]] min?:num max?:num columns?:strs rows?:strs title?:str width?:num height?:num action?:action  (a grid of numbers drawn as coloured cells, row 0 at the top: matrices, occupancy, spectrograms; up to 250000 cells; null is a gap; colours come from the theme; clicking a cell sends action with context.cell {row,column,value})") "$")
+             emacs))
     (should (string-match-p (concat "^" (regexp-quote "Diagram: source:str language?:dot width?:num action?:action  (a Graphviz graph")) emacs))
     (should (string-match-p "clicking a node sends action with context.nodeId)$" emacs))
     (let ((diagram (gethash "Diagram" (gethash "components" (a2ui-catalog-schema (a2ui-catalog 'emacs))))))

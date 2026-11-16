@@ -40,6 +40,9 @@
 ;; - Chart: a Vega-Lite subset drawn as SVG (`a2ui-chart'), live
 ;;   from the data model, with clickable marks; text where SVG
 ;;   cannot show
+;; - Heatmap: a matrix of numbers drawn as coloured cells, on a
+;;   canvas where Emacs has one, else as block-averaged SVG, else as
+;;   shade characters
 ;; - Diagram: Graphviz DOT source drawn by a sandboxed `dot'
 ;;   (`a2ui-diagram'), with clickable nodes; the source where SVG
 ;;   cannot show
@@ -811,8 +814,12 @@ is live; see `a2ui-emacs--chart-build-hybrid'."
                                                :title title :font-size fs :font-family family)))
           (a2ui-chart-error (list :errors (list (cadr err)))))))))
 
-(defun a2ui-emacs--chart-draw (state surface input)
+(defun a2ui-emacs--chart-draw (state surface input &optional build)
   "Return what STATE's chart on SURFACE shows for INPUT.
+BUILD, by default `a2ui-emacs--chart-build', makes the result from
+INPUT and how the chart is drawn; see there.  INPUT's first two
+elements are JSON, compared with `a2ui-json-equal' and copied, and
+the rest are compared with `equal'.
 A new input is drawn unless the last build was less than an interval
 ago: of `a2ui-chart-max-redraws-per-second', or for a hybrid of
 `a2ui-chart-canvas-max-fps'.  Then the old result stays, and one
@@ -852,9 +859,9 @@ the chart is idle; see `a2ui-emacs--chart-canvas'."
               (if timed (1+ (a2ui-emacs--chart-timer-builds state)) 0))
         (when (>= (a2ui-emacs--chart-timer-builds state) 2)
           (setf (a2ui-emacs--chart-live state) t))
-        (let ((new (a2ui-emacs--chart-build
-                    input (cond ((a2ui-emacs--chart-live state) 'live)
-                                ((plist-get result :canvas) 'hybrid)))))
+        (let ((new (funcall (or build #'a2ui-emacs--chart-build)
+                            input (cond ((a2ui-emacs--chart-live state) 'live)
+                                        ((plist-get result :canvas) 'hybrid)))))
           (setf (a2ui-emacs--chart-input state)
                 (append (list (a2ui-json-copy (car input)) (a2ui-json-copy (cadr input))) (cddr input))
                 (a2ui-emacs--chart-result state)
@@ -1444,6 +1451,207 @@ window's."
          (t (a2ui-emacs--chart-text c surface scope scene
                                     (or title (a2ui-chart--spec-title spec))))))))))
 
+;;;;; Heatmap
+
+;; A Heatmap shares the Chart's machinery.  Its state is an
+;; `a2ui-emacs--chart' in `a2ui-emacs--charts', drawn through
+;; `a2ui-emacs--chart-draw' with its own build, so the throttle,
+;; liveness, resizing and theme hooks all apply.  Where canvas images
+;; can be shown it is always a hybrid, through
+;; `a2ui-emacs--chart-canvas': `a2ui-chart-paint',
+;; `a2ui-chart-paint-focus' and `a2ui-chart-hover-map' know Heatmap
+;; scenes.  Elsewhere it is block-averaged SVG, or shade characters.
+;; Only its keys, its action (context.cell) and its text differ.
+
+(defun a2ui-emacs--heatmap-labels (c prop surface scope)
+  "Return Heatmap C's PROP on SURFACE in SCOPE as a vector of strings, or nil."
+  (let ((v (a2ui-resolve-prop c prop surface scope)))
+    (and (vectorp v)
+         (vconcat (mapcar (lambda (x) (if (stringp x) x (a2ui-chart--string x))) v)))))
+
+(defun a2ui-emacs--heatmap-build (input &optional _how)
+  "Build the Heatmap INPUT describes.
+INPUT is (VALUES LABELS W H FS FAMILY TITLE THEME GRAPHICAL CANVAS
+MIN MAX): LABELS is [COLUMNS ROWS], CANVAS is from
+`a2ui-emacs--chart-canvas-input', and the rest are as for
+`a2ui-chart-heatmap-scene'.  Return (:scene SCENE :canvas t
+:hover-cell CELL :scale SCALE) where a canvas can be shown, however
+many cells there are; (:scene SCENE), block-averaged SVG, where it
+cannot; (:shades PLIST), from `a2ui-chart-heatmap-text', where SVG
+cannot; (:empty t) when there are no cells; or (:errors MESSAGES).
+How a chart was last drawn does not matter to a Heatmap."
+  (pcase-let ((`(,values ,labels ,w ,h ,fs ,family ,title ,theme ,graphical ,canvas ,lo ,hi) input))
+    (cl-incf a2ui-emacs--chart-builds)
+    (let ((problems (a2ui-chart-heatmap-validate values)))
+      (condition-case err
+          (cond
+           (problems (list :errors problems))
+           ((cl-every (lambda (row) (zerop (length row))) values) (list :empty t))
+           ((not graphical) (list :shades (a2ui-chart-heatmap-text values :min lo :max hi)))
+           (t
+            (let ((scene (a2ui-chart-heatmap-scene
+                          values w h theme :title title :font-size fs :font-family family
+                          :columns (aref labels 0) :rows (aref labels 1) :min lo :max hi
+                          :canvas (and canvas t) :strip-min (nth 1 canvas))))
+              (if canvas
+                  (list :scene scene :canvas t :hover-cell (nth 4 canvas) :scale (or (nth 5 canvas) 1))
+                (list :scene scene)))))
+        (a2ui-chart-error (list :errors (list (cadr err))))))))
+
+(defun a2ui-emacs--heatmap-act (surface c scope scene index)
+  "Send Heatmap C's action on SURFACE in SCOPE for SCENE's cell INDEX.
+The context gets cell, from `a2ui-chart-heatmap-cell'."
+  (when (gethash "action" c)
+    (a2ui-dispatch-action surface c scope (a2ui-obj "cell" (a2ui-chart-heatmap-cell scene index)))))
+
+(defun a2ui-emacs--heatmap-commands (surface c scope fkey scene &optional canvas)
+  "Return (KEYMAP . RET-COMMAND) for Heatmap C on SURFACE in SCOPE.
+SCENE is what it shows and FKEY where its focused cell is kept, an
+index row by row.  The arrow keys move by cell, `n' and `p' step row
+by row, <home> and <end> go to the first and last cell, `?' shows the
+focused cell, and RET or a click sends the action with context.cell.
+CANVAS is as for `a2ui-emacs--chart-commands'."
+  (pcase-let* ((`(,rows . ,columns) (a2ui-chart-heatmap-size scene))
+               (n (* rows columns))
+               (focus (lambda () (a2ui-emacs--chart-focus surface fkey n)))
+               (show (lambda (i) (message "%s" (a2ui-chart-heatmap-cell-text scene i))))
+               (go (lambda (i)
+                     (when (> n 0)
+                       (let ((i (a2ui-emacs--clamp 0 (1- n) i)))
+                         (a2ui-vui-set-local surface fkey i)
+                         (funcall show i)))))
+               (step (lambda (delta)
+                       (let ((f (funcall focus)))
+                         (funcall go (cond (f (+ f delta)) ((> delta 0) 0) (t (1- n)))))))
+               (move (lambda (dr dc)
+                       (if-let* ((f (funcall focus)))
+                           (funcall go (+ (a2ui-emacs--clamp 0 (1- columns) (+ (% f columns) dc))
+                                          (* columns (a2ui-emacs--clamp 0 (1- rows) (+ (/ f columns) dr)))))
+                         (funcall go 0))))
+               (click (lambda (event)
+                        (interactive "e")
+                        (let* ((start (event-start event))
+                               (xy (and (or (null canvas) (eq (posn-image start) (car canvas)))
+                                        (posn-object-x-y start)))
+                               (xy (if (and xy canvas)
+                                       (cons (+ (car xy) (cadr canvas)) (+ (cdr xy) (cddr canvas)))
+                                     xy))
+                               (i (and xy (a2ui-chart-heatmap-hit scene (car xy) (cdr xy)))))
+                          (when i
+                            (funcall go i)
+                            (a2ui-emacs--heatmap-act surface c scope scene i)))))
+               (ret (lambda ()
+                      (if-let* ((f (funcall focus)))
+                          (progn (funcall show f)
+                                 (a2ui-emacs--heatmap-act surface c scope scene f))
+                        (funcall go 0))))
+               (map (define-keymap
+                      "<right>" (lambda () (interactive) (funcall move 0 1))
+                      "<left>" (lambda () (interactive) (funcall move 0 -1))
+                      "<down>" (lambda () (interactive) (funcall move 1 0))
+                      "<up>" (lambda () (interactive) (funcall move -1 0))
+                      "n" (lambda () (interactive) (funcall step 1))
+                      "p" (lambda () (interactive) (funcall step -1))
+                      "<home>" (lambda () (interactive) (funcall go 0))
+                      "<end>" (lambda () (interactive) (funcall go (1- n)))
+                      "?" (lambda () (interactive) (when-let* ((f (funcall focus))) (funcall show f)))
+                      "<down-mouse-1>" #'ignore
+                      "<mouse-1>" click)))
+    (define-key map [a2ui-chart down-mouse-1] #'ignore)
+    (define-key map [a2ui-chart mouse-1] click)
+    (cons map ret)))
+
+(defun a2ui-emacs--heatmap-focus (c surface scope scene)
+  "Return (FKEY . FOCUS), where Heatmap C on SURFACE in SCOPE keeps its focus.
+FOCUS is the focused cell of SCENE, or nil."
+  (let* ((fkey (concat (a2ui-vui-key c scope) "/focus"))
+         (size (a2ui-chart-heatmap-size scene)))
+    (cons fkey (a2ui-emacs--chart-focus surface fkey (* (car size) (cdr size))))))
+
+(defun a2ui-emacs--heatmap-button (c scope label commands)
+  "Return the button of Heatmap C in SCOPE showing LABEL, with COMMANDS."
+  (vui-button label
+    :key (a2ui-vui-key c scope)
+    :no-decoration t
+    :face 'default
+    :help-echo nil
+    :keymap (car commands)
+    :on-click (cdr commands)))
+
+(defun a2ui-emacs--heatmap-graphic (c surface scope state scene title)
+  "Return the vnode showing SCENE of Heatmap C on SURFACE in SCOPE as SVG.
+STATE is its state and TITLE its title or nil."
+  (pcase-let* ((`(,fkey . ,focus) (a2ui-emacs--heatmap-focus c surface scope scene))
+               (image (a2ui-emacs--chart-picture state scene focus)))
+    (a2ui-emacs--heatmap-button
+     c scope
+     (propertize (format "[heatmap %s %s]" (or title "") (cdr image)) 'display (car image))
+     (a2ui-emacs--heatmap-commands surface c scope fkey scene))))
+
+(defun a2ui-emacs--heatmap-hybrid (c surface scope state result title)
+  "Return the vnode showing RESULT of Heatmap C on SURFACE in SCOPE as a hybrid.
+RESULT is STATE's, with :canvas, and TITLE the title or nil."
+  (pcase-let* ((scene (plist-get result :scene))
+               (`(,fkey . ,focus) (a2ui-emacs--heatmap-focus c surface scope scene))
+               (label (a2ui-emacs--chart-canvas state surface result focus title))
+               (canvas (plist-get scene :canvas)))
+    (a2ui-emacs--heatmap-button
+     c scope label
+     (a2ui-emacs--heatmap-commands
+      surface c scope fkey scene
+      (cons (a2ui-emacs--chart-canvas-spec state) (cons (nth 0 canvas) (nth 1 canvas)))))))
+
+(defun a2ui-emacs--heatmap-text (shades title)
+  "Return the vnode showing SHADES, from `a2ui-chart-heatmap-text', as text.
+That is TITLE in bold, the grid, the ends of the ramp and the caption."
+  (apply #'vui-vstack
+         (delq nil
+               (append
+                (list (and title (not (string-empty-p title)) (vui-text title :face 'bold)))
+                (mapcar #'vui-text (plist-get shades :lines))
+                (list (vui-text (format "%s … %s" (plist-get shades :lo) (plist-get shades :hi))
+                                :face 'shadow)
+                      (and (plist-get shades :caption)
+                           (vui-text (plist-get shades :caption) :face 'shadow)))))))
+
+(a2ui-define-component emacs "Heatmap" (c surface scope)
+  (let* ((id (gethash "id" c))
+         (values (a2ui-resolve-prop c "values" surface scope))
+         (title (let ((v (a2ui-resolve-prop c "title" surface scope)))
+                  (if (and v (not (equal v ""))) (a2ui-stringify v) nil)))
+         (error-at (lambda (message)
+                     (a2ui-report-validation-error surface (format "/components/%s/values" id) message)
+                     (vui-text message :face 'a2ui-error))))
+    (if (null values)
+        (vui-text "Waiting for data…" :face 'shadow)
+      (pcase-let* ((graphical (a2ui-emacs-chart-graphical-p))
+                   (canvas (and graphical (a2ui-emacs--chart-canvas-input)))
+                   (`(,w ,h ,fs ,fit) (a2ui-emacs--chart-size c surface scope (make-hash-table)
+                                                              graphical canvas))
+                   (family (and graphical (let ((f (face-attribute 'default :family nil t)))
+                                            (and (stringp f) f))))
+                   (state (a2ui-emacs--chart-state surface (a2ui-vui-key c scope)))
+                   (result (a2ui-emacs--chart-draw
+                            state surface
+                            (list values
+                                  (vector (a2ui-emacs--heatmap-labels c "columns" surface scope)
+                                          (a2ui-emacs--heatmap-labels c "rows" surface scope))
+                                  w h fs family title (a2ui-chart-theme) graphical canvas
+                                  (a2ui-emacs--number-prop c "min" surface scope)
+                                  (a2ui-emacs--number-prop c "max" surface scope))
+                            #'a2ui-emacs--heatmap-build)))
+        (when fit (a2ui-emacs--chart-watch-width surface))
+        (setf (a2ui-emacs--chart-mode state) (if (plist-get result :canvas) 'canvas 'svg))
+        (cond
+         ((plist-get result :errors)
+          (let ((errors (plist-get result :errors)))
+            (mapc error-at (cdr errors))
+            (funcall error-at (car errors))))
+         ((plist-get result :empty) (vui-text "No data to draw" :face 'shadow))
+         ((plist-get result :shades) (a2ui-emacs--heatmap-text (plist-get result :shades) title))
+         ((plist-get result :canvas) (a2ui-emacs--heatmap-hybrid c surface scope state result title))
+         (t (a2ui-emacs--heatmap-graphic c surface scope state (plist-get result :scene) title)))))))
+
 ;;;;; Pixel sparklines
 
 ;; With `a2ui-emacs-sparkline-style' `pixels' and canvas images, a
@@ -1776,6 +1984,21 @@ buttons sending the action, or names without one."
       (when (and (vectorp data) (hash-table-p spec))
         (mapcar (lambda (message) (cons (concat path "/data") message))
                 (a2ui-chart-validate-data spec data))))))
+
+(a2ui-define-validator emacs "Heatmap" (component path)
+  ;; A literal matrix is checked in full when it arrives; a bound one
+  ;; when it is drawn.  Literal labels must be strings.
+  (let ((values (gethash "values" component 'absent)))
+    (append
+     (unless (or (eq values 'absent) (hash-table-p values))
+       (mapcar (lambda (message) (cons (concat path "/values") message))
+               (a2ui-chart-heatmap-validate values)))
+     (cl-loop for prop in '("columns" "rows")
+              for v = (gethash prop component)
+              when (and v (not (hash-table-p v))
+                        (not (and (vectorp v) (cl-every #'stringp v))))
+              collect (cons (concat path "/" prop)
+                            (format "Heatmap %s must be an array of strings" prop))))))
 
 (a2ui-define-validator emacs "Diagram" (component path)
   ;; A literal source is checked in full when it arrives; a bound one
