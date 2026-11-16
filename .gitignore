@@ -4,3 +4,7 @@
 *-autoloads.el
 *-pkg.el
 /docs/*-frames.json
+/a2ui-raster-module.so
+/a2ui-raster-module.dylib
+/a2ui-raster-module.dll
+/a2ui-raster-module.*.new

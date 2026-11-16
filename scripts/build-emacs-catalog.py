@@ -145,6 +145,27 @@ EMACS = {
          "title": ref("DynamicString"),
          "action": ref("Action")},
         ["spec"]),
+    "Heatmap": component(
+        "Heatmap",
+        "A grid of numbers drawn as coloured cells in the user's theme colours, row 0 at the top: matrices, "
+        "occupancy, spectrograms.  Bind values to a path for live updates; clicking a cell sends the action with "
+        "context.cell.  Shown as a grid of shade characters where images cannot be.",
+        "Heatmap: values:path|[[numbers]] min?:num max?:num columns?:strs rows?:strs title?:str width?:num "
+        "height?:num action?:action  (a grid of numbers drawn as coloured cells, row 0 at the top: matrices, "
+        "occupancy, spectrograms; up to 250000 cells; null is a gap; colours come from the theme; clicking a cell "
+        "sends action with context.cell {row,column,value})",
+        {"values": ref("DynamicValue", "An array of rows, each an array of numbers or null (a gap); row 0 is drawn "
+                       "at the top, and short rows are padded with null.  At most 250000 cells."),
+         "min": ref("DynamicNumber", "The low end of the colour ramp; by default the least value."),
+         "max": ref("DynamicNumber", "The high end of the colour ramp; by default the greatest value."),
+         "columns": ref("DynamicValue", "Column labels, an array of strings; by default indices from 0."),
+         "rows": ref("DynamicValue", "Row labels, an array of strings, from the top; by default indices from 0."),
+         "title": ref("DynamicString"),
+         "width": ref("DynamicNumber"),
+         "height": ref("DynamicNumber"),
+         "action": ref("Action", "Sent on a click or RET on a cell, with context.cell: {row, column, value}, "
+                       "and rowLabel and columnLabel when labels are given.")},
+        ["values"]),
     "Diagram": component(
         "Diagram",
         "A graph drawn by Graphviz from DOT source, in the user's theme colours.  Attributes that read files, "
@@ -192,7 +213,7 @@ catalog["$id"] = CATALOG_ID
 catalog["catalogId"] = CATALOG_ID
 catalog["title"] = "a2ui.el Emacs catalog"
 catalog["description"] = ("The A2UI v0.9 basic catalog plus Emacs components: "
-                          "Section, Table, Diff, Code, Picker, FileRef, OrgText, Progress, Sparkline, Chart and Diagram.  Prefer them to "
+                          "Section, Table, Diff, Code, Picker, FileRef, OrgText, Progress, Sparkline, Chart, Heatmap and Diagram.  Prefer them to "
                           "building the same thing from Rows and Text.  Any component takes visible?:bool, "
                           "usually bound to data, to show or hide it without sending components again.")
 # Every component may be shown or hidden from the data model.

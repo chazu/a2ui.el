@@ -41,6 +41,15 @@
 ;;   encodes a scene, optionally with one hotspot focused, and
 ;;   `a2ui-chart-image-map' turns hotspots into an image `:map'.
 ;; - `a2ui-chart-render' does all of that at once.
+;; - For an Emacs 32 canvas (docs/design/canvas.md), a hybrid scene's
+;;   marks are painted into an `a2ui-raster' by `a2ui-chart-paint',
+;;   its focus ring by `a2ui-chart-paint-focus', and
+;;   `a2ui-chart-hover-map' gives the canvas a coarse hover map.
+;; - `a2ui-chart-frame-scene' lays out the frame alone, band axes and
+;;   a ramp legend around an empty plot, and `a2ui-chart-heatmap-scene'
+;;   puts a Heatmap's matrix in one: as SVG cells averaged down to
+;;   `a2ui-chart-max-marks', or for a canvas, painted pixel by pixel.
+;;   `a2ui-chart-heatmap-text' draws the matrix in shade characters.
 ;;
 ;; JSON values are as `a2ui-json-parse' makes them: hash tables,
 ;; vectors, nil for null and `:false'.
@@ -54,6 +63,7 @@
 (require 'color)
 (require 'iso8601)
 (require 'a2ui-core)
+(require 'a2ui-raster)
 
 (defgroup a2ui-chart nil
   "Charts drawn from a Vega-Lite subset."
@@ -75,6 +85,50 @@ error.  At most this many hotspots are made."
 Changes in between show the last image until the interval is up; the
 last change is always drawn."
   :type 'number)
+
+(defcustom a2ui-chart-renderer 'auto
+  "How a Chart is drawn where Emacs can show canvas images (Emacs 32).
+`svg' draws every chart as one SVG image.  `canvas' draws every chart
+as a hybrid: an SVG frame of titles, labels and legends around a
+canvas holding the gridlines, axes and marks.  `auto' draws a chart
+as a hybrid when it has more than `a2ui-chart-canvas-min-marks'
+marks, or once its data has twice in a row changed again before
+`a2ui-chart-max-redraws-per-second' allowed a redraw; otherwise it
+is SVG.  A live chart stays a hybrid, and a dense one becomes SVG
+again only below 80% of the threshold.  Where canvas images cannot
+be shown, every chart is SVG."
+  :type '(choice (const :tag "Hybrid when dense" auto)
+                 (const :tag "Always SVG" svg)
+                 (const :tag "Always hybrid" canvas)))
+
+(defcustom a2ui-chart-canvas-min-marks 2000
+  "Marks above which `auto' in `a2ui-chart-renderer' draws on a canvas.
+Marks are counted after line and area series are downsampled."
+  :type 'natnum)
+
+(defcustom a2ui-chart-max-raster-marks 50000
+  "Most marks a Chart drawn on a canvas draws.
+It takes the place of `a2ui-chart-max-marks' for charts drawn on a
+canvas; rows are still limited by `a2ui-chart-max-rows'."
+  :type 'natnum)
+
+(defcustom a2ui-chart-canvas-max-fps 30
+  "How often a Chart drawn on a canvas whose data keeps changing is drawn again.
+It takes the place of `a2ui-chart-max-redraws-per-second' for charts
+drawn on a canvas; the last change is always drawn."
+  :type 'number)
+
+(defcustom a2ui-chart-canvas-hover-cell 8
+  "Size in logical pixels of the hover cells of a Chart on a canvas.
+Tooltips are one per cell; the cell grows until at most
+`a2ui-chart-max-marks' cells hold a mark."
+  :type 'natnum)
+
+(defcustom a2ui-heatmap-max-cells 250000
+  "Most cells a Heatmap accepts.
+A matrix with more is an error asking the agent to downsample it.
+Short rows count as padded to the longest."
+  :type 'natnum)
 
 (defcustom a2ui-chart-fallback-rows 20
   "Rows of data a Chart shows as text where SVG cannot be displayed."
@@ -972,7 +1026,10 @@ month, the weekday from Sunday as 0, or the hour."
   "A channel definition, normalized."
   name field type aggregate maxbins unit utc title title-given
   axis-off axis-title legend-off legend-title domain zero zero-given stype
-  sort sort-given stack datum datum-given value bin-start bin-step)
+  sort sort-given stack datum datum-given value bin-start bin-step
+  ;; A vector of tick labels, one per band, for a band axis whose
+  ;; domain is the band indices (`a2ui-chart-frame-scene').
+  labels)
 
 (cl-defstruct (a2ui-chart--layer (:constructor a2ui-chart--layer-make) (:copier nil))
   "One layer of a chart: its mark, channels, filters and records."
@@ -1190,7 +1247,8 @@ TEMPORAL-FIELDS are the fields the layer encodes as temporal."
 (cl-defstruct (a2ui-chart--cx (:constructor a2ui-chart--cx-make) (:copier nil))
   "The state of one chart while it is laid out."
   width height fs family theme title layers kinds xs ys color size
-  legends captions px0 px1 py0 py1 invalid downsampled clip)
+  legends captions px0 px1 py0 py1 invalid downsampled clip
+  max-marks canvas strip-min lazy)
 
 (defun a2ui-chart--kind (cx axis)
   "Return the scale kind of AXIS (x, y, color or size) in CX."
@@ -1511,9 +1569,11 @@ Rows that cannot be drawn are noted in CX's invalid table."
           (/ (float (- (a2ui-chart--scale-r1 scale) (a2ui-chart--scale-r0 scale)))
              (max 1 (length values)))
           (a2ui-chart--scale-ticks scale)
-          (let ((cyclic (a2ui-chart--scale-cyclic scale)))
-            (mapcar (lambda (v) (cons v (if cyclic (a2ui-chart--cyclic-label v cyclic)
-                                          (a2ui-chart--string v))))
+          (let ((cyclic (a2ui-chart--scale-cyclic scale))
+                (labels (and ch (a2ui-chart--ch-labels ch))))
+            (mapcar (lambda (v) (cons v (cond (labels (aref labels v))
+                                              (cyclic (a2ui-chart--cyclic-label v cyclic))
+                                              (t (a2ui-chart--string v)))))
                     values)))))
 
 (defun a2ui-chart--linear-ticks (lo hi step)
@@ -1890,8 +1950,14 @@ BELOW lays them out in rows under the plot.  Return (WIDTH HEIGHT NODES)."
                        (+ 6 fs (if (a2ui-chart--axis-title cx 'x) (+ fs 6) 0))
                      0))
          (caption-h (* 1.4 fs (length (a2ui-chart--cx-captions cx))))
-         (py0 (+ pad title-h (* 0.5 fs)))
-         (py1 (max (+ py0 20) (- h pad caption-h legend-h x-axis-h)))
+         ;; In hybrid layout the top and bottom strips around the
+         ;; canvas rect are at least STRIP pixels tall.
+         (strip (and (a2ui-chart--cx-canvas cx) (a2ui-chart--cx-strip-min cx)))
+         (py0 (let ((y (+ pad title-h (* 0.5 fs))))
+                (if strip (max y (ceiling strip)) y)))
+         (py1 (max (+ py0 20)
+                   (let ((y (- h pad caption-h legend-h x-axis-h)))
+                     (if strip (min y (- (floor (- h strip)) 4)) y))))
          (y-band (eq (a2ui-chart--kind cx 'y) 'band))
          (ys (a2ui-chart--position-scale cx 'y (if y-band py0 py1) (if y-band py1 py0)))
          (y-label-w (if (a2ui-chart--axis-on cx 'y)
@@ -2065,18 +2131,57 @@ quantitative y.  VALUES are its y values in x order, from HOTSPOTS."
                     (sort (copy-sequence hotspots)
                           (lambda (a b) (< (plist-get a :x) (plist-get b :x)))))))))
 
+(defun a2ui-chart--join-tooltip (pairs separator)
+  "Return tooltip PAIRS, (TITLE . VALUE), as one string joined by SEPARATOR."
+  (mapconcat (lambda (p) (concat (car p) ": " (cdr p))) pairs separator))
+
 (defun a2ui-chart--hotspot (cx layer rec shape x y)
-  "Return the hotspot of REC in LAYER of CX: SHAPE, centred at X, Y."
-  (let ((pairs (a2ui-chart--tooltip cx layer rec)))
-    (list :shape shape
-          :datum (a2ui-chart--rec-datum rec)
-          :tooltip (mapconcat (lambda (p) (concat (car p) ": " (cdr p))) pairs "\n")
-          :echo (mapconcat (lambda (p) (concat (car p) ": " (cdr p))) pairs ", ")
-          :cells (a2ui-chart--cells cx layer rec)
-          :vals (a2ui-chart--rec-vals rec)
-          :layer (a2ui-chart--layer-index layer)
-          :series (a2ui-chart--rec-series rec)
-          :x (round x) :y (round y))))
+  "Return the hotspot of REC in LAYER of CX: SHAPE, centred at X, Y.
+When CX's tooltips are lazy, the hotspot has a :source, (CX LAYER
+REC), in place of :tooltip, :echo and :cells."
+  (if (a2ui-chart--cx-lazy cx)
+      (list :shape shape
+            :datum (a2ui-chart--rec-datum rec)
+            :source (list cx layer rec)
+            :vals (a2ui-chart--rec-vals rec)
+            :layer (a2ui-chart--layer-index layer)
+            :series (a2ui-chart--rec-series rec)
+            :x (round x) :y (round y))
+    (let ((pairs (a2ui-chart--tooltip cx layer rec)))
+      (list :shape shape
+            :datum (a2ui-chart--rec-datum rec)
+            :tooltip (a2ui-chart--join-tooltip pairs "\n")
+            :echo (a2ui-chart--join-tooltip pairs ", ")
+            :cells (a2ui-chart--cells cx layer rec)
+            :vals (a2ui-chart--rec-vals rec)
+            :layer (a2ui-chart--layer-index layer)
+            :series (a2ui-chart--rec-series rec)
+            :x (round x) :y (round y)))))
+
+(defun a2ui-chart--hotspot-pairs (hotspot)
+  "Return the tooltip pairs of HOTSPOT, a lazy one, from its :source."
+  (apply #'a2ui-chart--tooltip (plist-get hotspot :source)))
+
+(defun a2ui-chart-hotspot-tooltip (hotspot)
+  "Return HOTSPOT's tooltip, its lines joined by newlines.
+HOTSPOT is from `a2ui-chart-scene', with lazy tooltips or without."
+  (if (plist-member hotspot :tooltip)
+      (plist-get hotspot :tooltip)
+    (a2ui-chart--join-tooltip (a2ui-chart--hotspot-pairs hotspot) "\n")))
+
+(defun a2ui-chart-hotspot-echo (hotspot)
+  "Return HOTSPOT's tooltip for the echo area, its lines joined by commas.
+HOTSPOT is from `a2ui-chart-scene', with lazy tooltips or without."
+  (if (plist-member hotspot :echo)
+      (plist-get hotspot :echo)
+    (a2ui-chart--join-tooltip (a2ui-chart--hotspot-pairs hotspot) ", ")))
+
+(defun a2ui-chart-hotspot-cells (hotspot)
+  "Return HOTSPOT's cells for the text table, an alist.
+HOTSPOT is from `a2ui-chart-scene', with lazy tooltips or without."
+  (if (plist-member hotspot :cells)
+      (plist-get hotspot :cells)
+    (apply #'a2ui-chart--cells (plist-get hotspot :source))))
 
 (defun a2ui-chart--rect-shape (x0 y0 x1 y1)
   "Return an image map rectangle from X0, Y0 to X1, Y1."
@@ -2260,6 +2365,13 @@ Bands lose PADDING of their step."
                 nodes))))
     (list (nreverse nodes))))
 
+(defun a2ui-chart--thin-ticks-p (scale)
+  "Return non-nil when SCALE's ticks are drawn only where labelled.
+That is so for the labelled band axes of `a2ui-chart-frame-scene',
+which may have a band per pixel."
+  (let ((ch (a2ui-chart--scale-ch scale)))
+    (and ch (a2ui-chart--ch-labels ch) t)))
+
 (defun a2ui-chart--draw-axes (cx)
   "Return (GRID . AXES), the nodes of CX's gridlines and axes."
   (let* ((theme (a2ui-chart--cx-theme cx))
@@ -2279,7 +2391,8 @@ Bands lose PADDING of their step."
              (band (eq (a2ui-chart--scale-kind xs) 'band))
              (step (and band (abs (a2ui-chart--scale-step xs))))
              (widest (a2ui-chart--label-width cx ticks))
-             (every 1) (avail (and band (- step 2))))
+             (every 1) (avail (and band (- step 2)))
+             (thin (a2ui-chart--thin-ticks-p xs)))
         (when (and band (> widest avail))
           (let ((least (* cw (min 4 (apply #'max 1 (mapcar (lambda (tk) (length (cdr tk))) ticks))))))
             (when (> least avail) (setq every (ceiling (/ (+ least 2) step))))
@@ -2287,7 +2400,8 @@ Bands lose PADDING of their step."
         (cl-loop for (v . label) in ticks for i from 0
                  for x = (a2ui-chart--map xs v)
                  do (when x
-                      (push (a2ui-chart--line x py1 x (+ py1 4) axis-colour) axes)
+                      (when (or (not thin) (zerop (% i every)))
+                        (push (a2ui-chart--line x py1 x (+ py1 4) axis-colour) axes))
                       (when (zerop (% i every))
                         (push (a2ui-chart--text x (+ py1 6 (* 0.8 fs))
                                                 (if band (a2ui-chart--fit label avail cw) label)
@@ -2305,11 +2419,13 @@ Bands lose PADDING of their step."
              (band (eq (a2ui-chart--scale-kind ys) 'band))
              (step (and band (abs (a2ui-chart--scale-step ys))))
              (every (if (and band (< step (* 1.1 fs))) (ceiling (/ (* 1.1 fs) step)) 1))
-             (avail (min (a2ui-chart--label-width cx ticks) (* 0.25 (a2ui-chart--cx-width cx)))))
+             (avail (min (a2ui-chart--label-width cx ticks) (* 0.25 (a2ui-chart--cx-width cx))))
+             (thin (a2ui-chart--thin-ticks-p ys)))
         (cl-loop for (v . label) in ticks for i from 0
                  for y = (a2ui-chart--map ys v)
                  do (when y
-                      (push (a2ui-chart--line (- px0 4) y px0 y axis-colour) axes)
+                      (when (or (not thin) (zerop (% i every)))
+                        (push (a2ui-chart--line (- px0 4) y px0 y axis-colour) axes))
                       (when (zerop (% i every))
                         (push (a2ui-chart--text (- px0 6) (+ y (* 0.35 fs))
                                                 (a2ui-chart--fit label avail cw)
@@ -2345,7 +2461,9 @@ Bands lose PADDING of their step."
         (unless (member (a2ui-chart--layer-type layer) '("line" "area")) (cl-incf other n))))
     (cons total other)))
 
-(cl-defun a2ui-chart-scene (spec rows width height theme &key title font-size font-family)
+(cl-defun a2ui-chart-scene (spec rows width height theme
+                                 &key title font-size font-family
+                                 canvas strip-min max-marks lazy-tooltips)
   "Lay out chart SPEC over ROWS in WIDTH by HEIGHT pixels, coloured by THEME.
 ROWS is a vector of row objects, or nil for spec.data.values.  THEME is
 a plist from `a2ui-chart-theme'.  TITLE, when non-nil, wins over the
@@ -2355,18 +2473,37 @@ name or nil.
 Return a plist: :width, :height, :nodes (SVG nodes), :hotspots (in
 datum order, each a plist with :shape, an image map area; :datum;
 :tooltip, its lines joined by newlines; :echo, joined by commas;
-:layer, :series, :x and :y), :captions (strings), :plot (X0 Y0 X1 Y1)
-and the font and colours `a2ui-chart-svg' needs.  Signal
-`a2ui-chart-error' when SPEC or ROWS cannot be drawn."
+:cells; :layer, :series, :x and :y), :captions (strings), :plot (X0
+Y0 X1 Y1) and the font and colours `a2ui-chart-svg' needs.  Signal
+`a2ui-chart-error' when SPEC or ROWS cannot be drawn.
+
+CANVAS non-nil asks for the hybrid layout, where marks are painted
+on a canvas.  The scene then also has :canvas (X0 Y0 X1 Y1), the
+plot rounded outward to integers and grown by 4 pixels on the left
+and bottom to hold the axis lines and ticks; :mark-nodes, the
+gridlines, marks, axis lines and ticks in draw order;
+:frame-nodes, everything else, none of it inside :canvas; and :bg,
+the theme background the canvas is painted on (`a2ui-chart-paint').
+STRIP-MIN, in pixels, is then the least height of the strips above
+and below :canvas.
+
+MAX-MARKS, by default `a2ui-chart-max-marks', limits the marks that
+are not on lines or areas, and the hotspots.  LAZY-TOOLTIPS non-nil
+leaves :tooltip, :echo and :cells out of the hotspots, to be made
+when needed by `a2ui-chart-hotspot-tooltip', `a2ui-chart-hotspot-echo'
+and `a2ui-chart-hotspot-cells'."
   (let ((problems (a2ui-chart-validate spec rows)))
     (when problems (a2ui-chart--signal (car problems))))
   (let* ((rows (append (or rows (a2ui-chart--get (a2ui-chart--get spec "data") "values")) nil))
          (fs (or font-size 11))
          (layers (a2ui-chart--layers spec))
+         (max-marks (or max-marks a2ui-chart-max-marks))
          (cx (a2ui-chart--cx-make
               :width width :height height :fs fs :family font-family :theme theme
               :title (or title (a2ui-chart--spec-title spec))
-              :layers layers :invalid (make-hash-table :test 'eq))))
+              :layers layers :invalid (make-hash-table :test 'eq)
+              :max-marks max-marks :canvas canvas :strip-min strip-min
+              :lazy lazy-tooltips)))
     (setf (a2ui-chart--cx-kinds cx)
           (list (cons 'x (a2ui-chart--find-kind layers '(x x2)))
                 (cons 'y (a2ui-chart--find-kind layers '(y y2)))
@@ -2380,10 +2517,10 @@ and the font and colours `a2ui-chart-svg' needs.  Signal
     (a2ui-chart--size-scale cx)
     (mapc #'a2ui-chart--stack layers)
     (let ((count (a2ui-chart--mark-count cx)))
-      (when (> (cdr count) a2ui-chart-max-marks)
+      (when (> (cdr count) max-marks)
         (a2ui-chart--signal
          (format "Chart would draw %d marks; at most %d; aggregate (aggregate, bin or timeUnit) or filter first"
-                 (car count) a2ui-chart-max-marks))))
+                 (car count) max-marks))))
     (setf (a2ui-chart--cx-legends cx) (a2ui-chart--legend-specs cx))
     (let ((invalid (hash-table-count (a2ui-chart--cx-invalid cx))))
       (when (> invalid 0)
@@ -2402,10 +2539,13 @@ and the font and colours `a2ui-chart-svg' needs.  Signal
 (defun a2ui-chart--draw (cx)
   "Draw CX, laid out, and return its scene."
   (let* ((theme (a2ui-chart--cx-theme cx))
-         (fs (a2ui-chart--cx-fs cx)) (cw (* 0.6 fs))
-         (w (a2ui-chart--cx-width cx)) (h (a2ui-chart--cx-height cx)) (pad 8)
+         (fs (a2ui-chart--cx-fs cx))
+         (w (a2ui-chart--cx-width cx)) (h (a2ui-chart--cx-height cx))
          (axes (a2ui-chart--draw-axes cx))
-         (marks nil) (hotspots nil) (nodes nil))
+         ;; Axis lines and ticks are lines; their labels are text.
+         (axis-lines (seq-filter (lambda (n) (eq (dom-tag n) 'line)) (cdr axes)))
+         (axis-labels (seq-remove (lambda (n) (eq (dom-tag n) 'line)) (cdr axes)))
+         (marks nil) (hotspots nil) (nodes nil) (plotted nil) (frame nil))
     (dolist (layer (a2ui-chart--cx-layers cx))
       (let ((drawn (pcase (a2ui-chart--layer-type layer)
                      ((or "bar" "rect") (a2ui-chart--draw-bars cx layer))
@@ -2423,21 +2563,51 @@ and the font and colours `a2ui-chart-svg' needs.  Signal
                                          (or (< (plist-get a :x) (plist-get b :x))
                                              (and (= (plist-get a :x) (plist-get b :x))
                                                   (< (plist-get a :y) (plist-get b :y)))))))))))))
-    (setq nodes (car axes))
     (let ((ys (a2ui-chart--cx-ys cx)) (xs (a2ui-chart--cx-xs cx)))
-      (if (or (a2ui-chart--scale-fixed xs) (a2ui-chart--scale-fixed ys))
-          (let ((x0 (a2ui-chart--cx-px0 cx)) (y0 (a2ui-chart--cx-py0 cx)))
-            (setq nodes
-                  (append nodes
-                          (list (a2ui-chart--node
-                                 'clipPath '(id "a2ui-chart-clip")
-                                 (a2ui-chart--node 'rect (list 'x x0 'y y0
-                                                               'width (- (a2ui-chart--cx-px1 cx) x0)
-                                                               'height (- (a2ui-chart--cx-py1 cx) y0))))
-                                (apply #'a2ui-chart--node 'g '(clip-path "url(#a2ui-chart-clip)")
-                                       marks)))))
-        (setq nodes (append nodes marks))))
-    (setq nodes (append nodes (cdr axes)))
+      (setq plotted
+            (if (or (a2ui-chart--scale-fixed xs) (a2ui-chart--scale-fixed ys))
+                (let ((x0 (a2ui-chart--cx-px0 cx)) (y0 (a2ui-chart--cx-py0 cx)))
+                  (list (a2ui-chart--node
+                         'clipPath '(id "a2ui-chart-clip")
+                         (a2ui-chart--node 'rect (list 'x x0 'y y0
+                                                       'width (- (a2ui-chart--cx-px1 cx) x0)
+                                                       'height (- (a2ui-chart--cx-py1 cx) y0))))
+                        (apply #'a2ui-chart--node 'g '(clip-path "url(#a2ui-chart-clip)")
+                               marks)))
+              marks)))
+    (setq nodes (append (car axes) plotted (cdr axes))
+          frame (a2ui-chart--frame-extras cx))
+    (append
+     (list :width w :height h :font-size fs :font-family (a2ui-chart--cx-family cx)
+           :fg (plist-get theme :fg) :focus-colour (plist-get theme :focus)
+           :nodes (append nodes frame)
+           :hotspots (seq-take hotspots (a2ui-chart--cx-max-marks cx))
+           :columns (a2ui-chart--columns cx)
+           :sparkline (a2ui-chart--sparkline cx hotspots)
+           :captions (a2ui-chart--cx-captions cx)
+           :plot (list (a2ui-chart--cx-px0 cx) (a2ui-chart--cx-py0 cx)
+                       (a2ui-chart--cx-px1 cx) (a2ui-chart--cx-py1 cx)))
+     (and (a2ui-chart--cx-canvas cx)
+          (list :bg (plist-get theme :bg)
+                :frame-nodes (append axis-labels frame)
+                :mark-nodes (append (car axes) plotted axis-lines)
+                :canvas (a2ui-chart--canvas-rect cx))))))
+
+(defun a2ui-chart--canvas-rect (cx)
+  "Return the canvas rect (X0 Y0 X1 Y1) of CX, laid out.
+It is the plot rounded outward to integers and grown by 4 pixels on
+the left and bottom, for the axis lines and ticks."
+  (list (floor (- (a2ui-chart--cx-px0 cx) 4))
+        (floor (a2ui-chart--cx-py0 cx))
+        (ceiling (a2ui-chart--cx-px1 cx))
+        (ceiling (+ (a2ui-chart--cx-py1 cx) 4))))
+
+(defun a2ui-chart--frame-extras (cx)
+  "Return the nodes of CX's legends, title and captions, CX laid out."
+  (let* ((theme (a2ui-chart--cx-theme cx))
+         (fs (a2ui-chart--cx-fs cx)) (cw (* 0.6 fs))
+         (w (a2ui-chart--cx-width cx)) (h (a2ui-chart--cx-height cx)) (pad 8)
+         (frame nil))
     (when (a2ui-chart--cx-legends cx)
       (let* ((right (>= w 360))
              (box (if right
@@ -2447,9 +2617,9 @@ and the font and colours `a2ui-chart-svg' needs.  Signal
                       (a2ui-chart--legends
                        cx pad (- h pad (* 1.4 fs (length (a2ui-chart--cx-captions cx))) lh)
                        (- w (* 2 pad)) t)))))
-        (setq nodes (append nodes (nth 2 box)))))
+        (setq frame (append frame (nth 2 box)))))
     (when (a2ui-chart--cx-title cx)
-      (setq nodes (append nodes
+      (setq frame (append frame
                           (list (a2ui-chart--text (/ w 2.0) (+ pad (* 1.15 fs))
                                                   (a2ui-chart--fit (a2ui-chart--cx-title cx) (- w (* 2 pad))
                                                                    (* 1.15 cw))
@@ -2457,20 +2627,12 @@ and the font and colours `a2ui-chart-svg' needs.  Signal
                                                   'font-size (round (* 1.15 fs)))))))
     (let ((captions (a2ui-chart--cx-captions cx)))
       (cl-loop for caption in captions for i from 0
-               do (setq nodes
-                        (append nodes
+               do (setq frame
+                        (append frame
                                 (list (a2ui-chart--text
                                        pad (- h pad (* 1.4 fs (- (length captions) i 1)) (* 0.3 fs))
                                        caption 'fill (plist-get theme :axis)))))))
-    (list :width w :height h :font-size fs :font-family (a2ui-chart--cx-family cx)
-          :fg (plist-get theme :fg) :focus-colour (plist-get theme :focus)
-          :nodes nodes
-          :hotspots (seq-take hotspots a2ui-chart-max-marks)
-          :columns (a2ui-chart--columns cx)
-          :sparkline (a2ui-chart--sparkline cx hotspots)
-          :captions (a2ui-chart--cx-captions cx)
-          :plot (list (a2ui-chart--cx-px0 cx) (a2ui-chart--cx-py0 cx)
-                      (a2ui-chart--cx-px1 cx) (a2ui-chart--cx-py1 cx)))))
+    frame))
 
 (defun a2ui-chart--focus-node (hotspot colour)
   "Return an outline of HOTSPOT's shape in COLOUR."
@@ -2485,19 +2647,30 @@ and the font and colours `a2ui-chart-svg' needs.  Signal
                                          'r (cddr shape) 'fill "none"
                                          'stroke colour 'stroke-width 2))))))
 
-(defun a2ui-chart-svg (scene &optional focus)
-  "Return the SVG of SCENE, from `a2ui-chart-scene', as an svg.el dom.
-FOCUS, an index into the scene's hotspots, draws that datum's outline."
-  (let ((svg (svg-create (round (plist-get scene :width)) (round (plist-get scene :height))))
-        (spot (and focus (nth focus (plist-get scene :hotspots)))))
+(defun a2ui-chart--svg (scene nodes)
+  "Return an svg.el dom the size of SCENE, holding NODES."
+  (let ((svg (svg-create (round (plist-get scene :width)) (round (plist-get scene :height)))))
     (dom-append-child svg (apply #'a2ui-chart--node 'g
                                  (list 'font-family (plist-get scene :font-family)
                                        'font-size (plist-get scene :font-size)
                                        'fill (plist-get scene :fg))
-                                 (plist-get scene :nodes)))
+                                 nodes))
+    svg))
+
+(defun a2ui-chart-svg (scene &optional focus)
+  "Return the SVG of SCENE, from `a2ui-chart-scene', as an svg.el dom.
+FOCUS, an index into the scene's hotspots, draws that datum's outline."
+  (let ((svg (a2ui-chart--svg scene (plist-get scene :nodes)))
+        (spot (and focus (nth focus (plist-get scene :hotspots)))))
     (when spot
       (dom-append-child svg (a2ui-chart--focus-node spot (plist-get scene :focus-colour))))
     svg))
+
+(defun a2ui-chart-frame-svg (scene)
+  "Return the frame SVG of SCENE, a hybrid one, as an svg.el dom.
+It holds SCENE's :frame-nodes, the titles, labels, legends and
+captions around its :canvas rect, and is SCENE's full size."
+  (a2ui-chart--svg scene (plist-get scene :frame-nodes)))
 
 (defun a2ui-chart-svg-string (svg)
   "Return SVG, an svg.el dom, as a string."
@@ -2531,6 +2704,858 @@ Later hotspots are drawn over earlier ones."
     (cl-loop for i downfrom (1- (length spots)) to 0
              when (a2ui-chart--inside-p (plist-get (aref spots i) :shape) x y)
              return i)))
+
+;;;; Painting on a canvas
+
+(cl-defstruct (a2ui-chart--painter (:constructor a2ui-chart--painter-make) (:copier nil))
+  "What painting a hybrid scene into a raster needs.
+RASTER is drawn on; chart coordinates less (OX, OY), times SCALE,
+are its pixels, and SCALE also multiplies widths and radii.  BG and FG are the scene's background and foreground hex colours.
+COLOURS caches pixel values by (COLOUR . OPACITY), and CLIPS holds
+the clip rects seen so far, an alist from id to (X Y WIDTH HEIGHT)."
+  raster ox oy (scale 1) bg fg (colours (make-hash-table :test 'equal)) clips)
+
+(defconst a2ui-chart--paint-attributes
+  '((line x1 y1 x2 y2 stroke stroke-width opacity)
+    (rect x y width height fill stroke stroke-width opacity)
+    (circle cx cy r fill stroke stroke-width opacity)
+    (path d fill stroke stroke-width stroke-linejoin stroke-linecap opacity)
+    (g clip-path)
+    (clipPath id))
+  "The node tags `a2ui-chart-paint' draws, each with the attributes it reads.")
+
+(defun a2ui-chart--paint-error (node)
+  "Signal that NODE is outside the painter's vocabulary."
+  (a2ui-chart--signal
+   (format "Cannot paint a chart node on a canvas: %s"
+           (let ((print-length 4) (print-level 3)) (prin1-to-string node)))))
+
+(defun a2ui-chart--paint-number (node attribute &optional default)
+  "Return NODE's ATTRIBUTE as a number, or DEFAULT when it has none."
+  (let ((v (dom-attr node attribute)))
+    (if v (string-to-number v)
+      (or default (a2ui-chart--paint-error node)))))
+
+(defun a2ui-chart--paint-colour (p node attribute)
+  "Return NODE's ATTRIBUTE colour as a pixel value for painter P, or nil.
+Nil means none.  A missing fill is the scene's foreground, as the
+SVG's enclosing group gives it; a missing stroke is none.  The
+node's opacity is mixed with the background."
+  (let ((colour (or (dom-attr node attribute)
+                    (and (eq attribute 'fill) (a2ui-chart--painter-fg p)))))
+    (unless (or (null colour) (equal colour "none"))
+      (let ((key (cons colour (dom-attr node 'opacity)))
+            (cache (a2ui-chart--painter-colours p)))
+        (or (gethash key cache)
+            (puthash key (condition-case nil
+                             (a2ui-raster-colour colour
+                                                 (and (cdr key) (string-to-number (cdr key)))
+                                                 (a2ui-chart--painter-bg p))
+                           (error (a2ui-chart--paint-error node)))
+                     cache))))))
+
+(defun a2ui-chart--paint-width (node &optional scale)
+  "Return NODE's stroke width, times SCALE, in whole pixels, at least 1."
+  (max 1 (floor (+ (* (a2ui-chart--paint-number node 'stroke-width 1) (or scale 1)) 0.5))))
+
+(defun a2ui-chart--first-pixel (edge)
+  "Return the first pixel whose centre is not left of EDGE."
+  (ceiling (- edge 0.5)))
+
+(defun a2ui-chart--paint-rect-outline (p x y width height stroke colour)
+  "Stroke the rect from X, Y, WIDTH by HEIGHT, for painter P.
+The stroke is STROKE pixels wide, centred on the rect's edges as in
+SVG, in COLOUR; coordinates are the raster's."
+  (let ((r (a2ui-chart--painter-raster p))
+        (half (/ stroke 2.0)))
+    (a2ui-raster-fill-rect r (- x half) (- y half) (+ width stroke) stroke colour)
+    (a2ui-raster-fill-rect r (- x half) (- (+ y height) half) (+ width stroke) stroke colour)
+    (a2ui-raster-fill-rect r (- x half) (+ y half) stroke (- height stroke) colour)
+    (a2ui-raster-fill-rect r (- (+ x width) half) (+ y half) stroke (- height stroke) colour)))
+
+(defun a2ui-chart--disc-radius (r)
+  "Return the whole radius of the raster disc closest to an SVG circle of R.
+A raster disc of radius N reaches N + 1/2 from its centre pixel."
+  (max 0 (floor r)))
+
+(defun a2ui-chart--paint-circle (p x y r fill stroke width)
+  "Paint the circle at X, Y of radius R, in raster coordinates, for painter P.
+FILL and STROKE are pixel values or nil; the stroke is WIDTH pixels
+wide, centred on the circle as in SVG."
+  (let ((raster (a2ui-chart--painter-raster p)))
+    (when fill
+      (a2ui-raster-disc raster x y (a2ui-chart--disc-radius r) fill))
+    (when stroke
+      (a2ui-raster-ring raster x y (a2ui-chart--disc-radius (+ r (/ width 2.0))) stroke width))))
+
+(defun a2ui-chart--path-runs (node ox oy &optional scale)
+  "Return the runs of path NODE's data, less OX and OY, as (CLOSED . POINTS).
+The points are also multiplied by SCALE, if given.  POINTS are
+\(X . Y).  The data may only use absolute M, L and Z, as
+`a2ui-chart--path-data' writes them; anything else signals."
+  (let ((d (string-trim (or (dom-attr node 'd) (a2ui-chart--paint-error node)) "[ \t\n,]+" "[ \t\n,]+"))
+        (pos 0) (command nil) (numbers nil) (run nil) (runs nil) (start nil))
+    (cl-flet ((finish (closed)
+                (when run (push (cons closed (nreverse run)) runs))
+                (setq run nil)))
+      (while (< pos (length d))
+        (unless (and (string-match "[ \t\n,]*\\([MLZ]\\|[-+]?[0-9]*\\.?[0-9]+\\)" d pos)
+                     (= (match-beginning 0) pos))
+          (a2ui-chart--paint-error node))
+        (setq pos (match-end 0))
+        (let ((token (match-string 1 d)))
+          (cond ((equal token "Z")
+                 (when numbers (a2ui-chart--paint-error node))
+                 (finish t)
+                 (setq command nil))
+                ((member token '("M" "L"))
+                 (when numbers (a2ui-chart--paint-error node))
+                 (setq command token))
+                ((null command) (a2ui-chart--paint-error node))
+                ((null numbers) (setq numbers (list (string-to-number token))))
+                (t (let ((point (cons (* (- (car numbers) ox) (or scale 1))
+                                      (* (- (string-to-number token) oy) (or scale 1)))))
+                     (setq numbers nil)
+                     (cond ((equal command "M")
+                            (finish nil)
+                            (setq start point command "L"))
+                           ((null run) (when start (push start run))))
+                     (push point run))))))
+      (when numbers (a2ui-chart--paint-error node))
+      (finish nil))
+    (nreverse runs)))
+
+(defun a2ui-chart--paint-clipped (p rect children)
+  "Paint CHILDREN for painter P, clipped to RECT, (X Y WIDTH HEIGHT).
+The pixels outside RECT are saved first and put back afterwards."
+  (let* ((raster (a2ui-chart--painter-raster p))
+         (w (a2ui-raster-width raster)) (h (a2ui-raster-height raster))
+         (s (a2ui-chart--painter-scale p))
+         (x (* (- (nth 0 rect) (a2ui-chart--painter-ox p)) s))
+         (y (* (- (nth 1 rect) (a2ui-chart--painter-oy p)) s))
+         (x0 (min w (max 0 (a2ui-chart--first-pixel x))))
+         (x1 (min w (max x0 (a2ui-chart--first-pixel (+ x (* (nth 2 rect) s))))))
+         (y0 (min h (max 0 (a2ui-chart--first-pixel y))))
+         (y1 (min h (max y0 (a2ui-chart--first-pixel (+ y (* (nth 3 rect) s))))))
+         (outside (list (a2ui-raster-save-region raster 0 0 w y0)
+                        (a2ui-raster-save-region raster 0 y1 w (- h y1))
+                        (a2ui-raster-save-region raster 0 y0 x0 (- y1 y0))
+                        (a2ui-raster-save-region raster x1 y0 (- w x1) (- y1 y0)))))
+    (dolist (child children) (a2ui-chart--paint-node p child))
+    (dolist (region outside) (a2ui-raster-restore-region raster region))))
+
+(defun a2ui-chart--paint-node (p node)
+  "Paint NODE, a mark node of a hybrid scene, for painter P.
+Signal `a2ui-chart-error' when NODE is outside the painter's vocabulary."
+  (let* ((tag (and (consp node) (symbolp (car node)) (dom-tag node)))
+         (known (assq tag a2ui-chart--paint-attributes))
+         (raster (a2ui-chart--painter-raster p))
+         (ox (a2ui-chart--painter-ox p)) (oy (a2ui-chart--painter-oy p))
+         (s (a2ui-chart--painter-scale p)))
+    (unless (and known
+                 (cl-every (lambda (a) (memq (car-safe a) (cdr known))) (dom-attributes node))
+                 (or (memq tag '(g clipPath)) (null (dom-children node))))
+      (a2ui-chart--paint-error node))
+    (pcase tag
+      ('line
+       (let ((stroke (a2ui-chart--paint-colour p node 'stroke)))
+         (when stroke
+           (a2ui-raster-line raster
+                             (* (- (a2ui-chart--paint-number node 'x1) ox) s)
+                             (* (- (a2ui-chart--paint-number node 'y1) oy) s)
+                             (* (- (a2ui-chart--paint-number node 'x2) ox) s)
+                             (* (- (a2ui-chart--paint-number node 'y2) oy) s)
+                             stroke (a2ui-chart--paint-width node s)))))
+      ('rect
+       (let ((x (* (- (a2ui-chart--paint-number node 'x) ox) s))
+             (y (* (- (a2ui-chart--paint-number node 'y) oy) s))
+             (width (* (a2ui-chart--paint-number node 'width) s))
+             (height (* (a2ui-chart--paint-number node 'height) s))
+             (fill (a2ui-chart--paint-colour p node 'fill))
+             (stroke (a2ui-chart--paint-colour p node 'stroke)))
+         (when fill (a2ui-raster-fill-rect raster x y width height fill))
+         (when stroke
+           (a2ui-chart--paint-rect-outline p x y width height
+                                           (a2ui-chart--paint-width node s) stroke))))
+      ('circle
+       (a2ui-chart--paint-circle p
+                                 (* (- (a2ui-chart--paint-number node 'cx) ox) s)
+                                 (* (- (a2ui-chart--paint-number node 'cy) oy) s)
+                                 (* (a2ui-chart--paint-number node 'r) s)
+                                 (a2ui-chart--paint-colour p node 'fill)
+                                 (a2ui-chart--paint-colour p node 'stroke)
+                                 (a2ui-chart--paint-width node s)))
+      ('path
+       (let ((runs (a2ui-chart--path-runs node ox oy s))
+             (fill (a2ui-chart--paint-colour p node 'fill))
+             (stroke (a2ui-chart--paint-colour p node 'stroke)))
+         (when fill
+           (a2ui-raster-polygon raster (cdr (cl-loop for run in runs
+                                                     nconc (cons nil (copy-sequence (cdr run)))))
+                                fill))
+         (when stroke
+           (a2ui-raster-polyline raster
+                                 (cdr (cl-loop for (closed . points) in runs
+                                               nconc (cons nil (if closed
+                                                                   (append points (list (car points)))
+                                                                 (copy-sequence points)))))
+                                 stroke (a2ui-chart--paint-width node s)))))
+      ('clipPath
+       (let ((children (dom-children node))
+             (id (dom-attr node 'id)))
+         (unless (and id (= (length children) 1) (eq (dom-tag (car children)) 'rect))
+           (a2ui-chart--paint-error node))
+         (let ((rect (car children)))
+           (push (cons id (mapcar (lambda (a) (a2ui-chart--paint-number rect a))
+                                  '(x y width height)))
+                 (a2ui-chart--painter-clips p)))))
+      ('g
+       (let ((clip (dom-attr node 'clip-path)))
+         (if (null clip)
+             (dolist (child (dom-children node)) (a2ui-chart--paint-node p child))
+           (let ((rect (and (string-match "\\`url(#\\(.*\\))\\'" clip)
+                            (cdr (assoc (match-string 1 clip) (a2ui-chart--painter-clips p))))))
+             (unless rect (a2ui-chart--paint-error node))
+             (a2ui-chart--paint-clipped p rect (dom-children node)))))))))
+
+(defun a2ui-chart--painter (scene raster &optional scale)
+  "Return a painter for SCENE, a hybrid one, into RASTER, at SCALE.
+SCALE, a positive integer, is RASTER's pixels per chart pixel; 1 by
+default."
+  (let ((canvas (plist-get scene :canvas))
+        (scale (or scale 1)))
+    (unless canvas
+      (a2ui-chart--signal "Only a hybrid scene (made with :canvas) can be painted"))
+    (unless (and (natnump scale) (> scale 0))
+      (a2ui-chart--signal (format "A canvas scale must be a positive integer, not %S" scale)))
+    (a2ui-chart--painter-make :raster raster :ox (nth 0 canvas) :oy (nth 1 canvas) :scale scale
+                              :bg (plist-get scene :bg) :fg (plist-get scene :fg))))
+
+(defun a2ui-chart-paint (scene raster &optional scale)
+  "Paint the marks of SCENE into RASTER, and return RASTER.
+SCENE is from `a2ui-chart-scene' with :canvas.  RASTER, from
+`a2ui-raster-create', is the canvas: its pixel (0, 0) is the scene's
+canvas origin, and it is usually as big as the canvas rect times
+SCALE.  SCALE, a positive integer and 1 by default, is the canvas
+pixels per chart pixel: at 2, for a HiDPI canvas shown at :scale
+0.5, every coordinate, line width and radius is doubled.  It is
+cleared to the scene's background, and then the scene's :mark-nodes
+are drawn in order: rects, filled or stroked circles, lines, paths
+of M, L and Z, filled or stroked, and clip groups.  Opacity is mixed
+with the background once, so overlapping marks do not darken.
+Signal `a2ui-chart-error' on a node outside that vocabulary, rather
+than leave marks out.  A Heatmap scene is painted by
+`a2ui-chart-heatmap-paint'."
+  (if (plist-get scene :heatmap)
+      (a2ui-chart-heatmap-paint scene raster scale)
+    (let ((p (a2ui-chart--painter scene raster scale)))
+      (a2ui-raster-clear raster (a2ui-raster-colour (a2ui-chart--painter-bg p)))
+      (dolist (node (plist-get scene :mark-nodes))
+        (a2ui-chart--paint-node p node))
+      raster)))
+
+(defun a2ui-chart--focus-box (hotspot ox oy &optional scale)
+  "Return (X Y WIDTH HEIGHT), less OX and OY, holding HOTSPOT's focus ring.
+The box is in canvas pixels at SCALE, by default 1, per chart pixel."
+  (let* ((shape (plist-get hotspot :shape))
+         (box (pcase (car shape)
+                ('rect (let ((x0 (car (cadr shape))) (y0 (cdr (cadr shape)))
+                             (x1 (car (cddr shape))) (y1 (cdr (cddr shape))))
+                         (list (- x0 ox 3) (- y0 oy 3) (+ (- x1 x0) 7) (+ (- y1 y0) 7))))
+                (_ (let ((reach (+ (cddr shape) 3)))
+                     (list (- (car (cadr shape)) ox reach) (- (cdr (cadr shape)) oy reach)
+                           (1+ (* 2 reach)) (1+ (* 2 reach))))))))
+    (mapcar (lambda (n) (* n (or scale 1))) box)))
+
+(defun a2ui-chart-paint-focus (scene raster index saved &optional scale)
+  "Move the focus ring in RASTER, painted from SCENE, to hotspot INDEX.
+SAVED, the value of the last call or nil, is put back first, which
+removes the old ring.  Then the pixels under the new ring are saved
+and a 2 pixel ring, or an outline for a rect, is drawn in the
+scene's focus colour, as `a2ui-chart-svg' draws it.  SCALE is as
+for `a2ui-chart-paint', and must be the one RASTER was painted at;
+the ring is then that many times as wide.  Return the
+saved pixels, for the next call, or nil when INDEX is nil or names
+no hotspot.  In a Heatmap scene, INDEX is a cell's, and its outline
+is drawn."
+  (when saved (a2ui-raster-restore-region raster saved))
+  (let ((spot (and index (if (plist-get scene :heatmap)
+                             (a2ui-chart--heat-spot scene index)
+                           (nth index (plist-get scene :hotspots))))))
+    (when spot
+      (let* ((p (a2ui-chart--painter scene raster scale))
+             (box (a2ui-chart--focus-box spot (a2ui-chart--painter-ox p) (a2ui-chart--painter-oy p)
+                                         (a2ui-chart--painter-scale p)))
+             (region (apply #'a2ui-raster-save-region raster box)))
+        (a2ui-chart--paint-node p (a2ui-chart--focus-node spot (plist-get scene :focus-colour)))
+        region))))
+
+(defun a2ui-chart--hover-cells (spots ox oy width height cell)
+  "Bin SPOTS, a vector of hotspots, into square cells CELL pixels wide.
+The grid starts at OX, OY and covers WIDTH by HEIGHT pixels; hotspots
+whose centre is outside it are left out.  Return a hash table from
+cell number, row by row, to (COUNT . TOPMOST), TOPMOST being the
+index of the last hotspot in the cell."
+  (let ((cells (make-hash-table :test 'eql))
+        (columns (ceiling width (float cell))))
+    (dotimes (i (length spots))
+      (let* ((spot (aref spots i))
+             (x (- (plist-get spot :x) ox)) (y (- (plist-get spot :y) oy)))
+        (when (and (< -1 x width) (< -1 y height))
+          (let* ((key (+ (/ x cell) (* (/ y cell) columns)))
+                 (entry (gethash key cells)))
+            (puthash key (cons (1+ (or (car entry) 0)) i) cells)))))
+    cells))
+
+(defun a2ui-chart-hover-map (scene cell limit)
+  "Return an image `:map' for SCENE's canvas, one area per occupied cell.
+SCENE is a hybrid scene from `a2ui-chart-scene'.  Its canvas is cut
+into square cells CELL pixels wide, from the canvas origin, and the
+cell size doubles until at most LIMIT cells (by default
+`a2ui-chart-max-marks') hold a hotspot's centre.  Each such cell is
+a `rect' area with the id `a2ui-chart', a hand pointer and, as
+`help-echo', the tooltip of its topmost hotspot, followed by
+\"(and N more here)\" when it holds N more.  Only those tooltips are
+formatted, so lazy ones stay cheap.  Areas are in chart pixels from
+the canvas origin, which are the canvas image's pixels as shown,
+whatever scale `a2ui-chart-paint' painted it at: a canvas painted at
+2 and shown at :scale 0.5 takes the same map as one at 1.  A Heatmap
+scene's map is of blocks of cells instead; see
+`a2ui-chart--heat-hover-map'."
+  (if (plist-get scene :heatmap)
+      (a2ui-chart--heat-hover-map scene cell (or limit a2ui-chart-max-marks))
+    (a2ui-chart--hover-map scene cell limit)))
+
+(defun a2ui-chart--hover-map (scene cell limit)
+  "Return the hover map of SCENE, a Chart's, in CELL pixel cells, at most LIMIT.
+See `a2ui-chart-hover-map'."
+  (let* ((canvas (or (plist-get scene :canvas)
+                     (a2ui-chart--signal "Only a hybrid scene (made with :canvas) has a hover map")))
+         (ox (nth 0 canvas)) (oy (nth 1 canvas))
+         (width (- (nth 2 canvas) ox)) (height (- (nth 3 canvas) oy))
+         (spots (vconcat (plist-get scene :hotspots)))
+         (limit (or limit a2ui-chart-max-marks))
+         (cell (max 1 (round cell)))
+         (cells nil) (areas nil))
+    (when (> limit 0)
+      (while (progn (setq cells (a2ui-chart--hover-cells spots ox oy width height cell))
+                    (> (hash-table-count cells) limit))
+        (setq cell (* 2 cell)))
+      (let ((columns (ceiling width (float cell))))
+        (maphash
+         (lambda (key entry)
+           (let* ((x (* cell (% key columns))) (y (* cell (/ key columns)))
+                  (more (1- (car entry)))
+                  (tooltip (a2ui-chart-hotspot-tooltip (aref spots (cdr entry)))))
+             (push (cons key
+                         (list (cons 'rect (cons (cons x y)
+                                                 (cons (min (1- width) (+ x cell -1))
+                                                       (min (1- height) (+ y cell -1)))))
+                               'a2ui-chart
+                               (list 'help-echo (if (> more 0)
+                                                    (format "%s\n(and %d more here)" tooltip more)
+                                                  tooltip)
+                                     'pointer 'hand)))
+                   areas)))
+         cells)))
+    (mapcar #'cdr (sort areas (lambda (a b) (< (car a) (car b)))))))
+
+;;;; Frames
+
+(defun a2ui-chart--band-axis (labels title)
+  "Return the channel of a band axis of LABELS, a vector of strings, titled TITLE.
+Its domain is the band indices, labelled from LABELS."
+  (a2ui-chart--ch-make :domain (vconcat (number-sequence 0 (1- (length labels))))
+                       :labels labels :title title :title-given t))
+
+(cl-defun a2ui-chart-frame-scene (width height theme
+                                        &key title font-size font-family
+                                        x y legend captions canvas strip-min)
+  "Lay out a frame around an empty plot, WIDTH by HEIGHT pixels, in THEME.
+It is what `a2ui-chart-scene' draws around a chart's marks, made from
+the same layout, axes and legends, for a picture whose marks are
+drawn by other means, such as a Heatmap's cells.  X and Y are band
+axes, plists with :labels, a vector of strings, one per band (Y's
+from the top), and :title, a string or nil.  Labels that would
+overlap are thinned to every n-th, and so are the ticks.  LEGEND,
+when non-nil, is a colour ramp legend: a plist with :lo and :hi, the
+strings at its ends, and :title.  CAPTIONS are lines of text at the
+bottom.  TITLE, FONT-SIZE, FONT-FAMILY, CANVAS and STRIP-MIN are as
+for `a2ui-chart-scene'.
+
+Return a scene as `a2ui-chart-scene' does, with no hotspots: :width,
+:height, :font-size, :font-family, :fg, :focus-colour, :nodes,
+:captions and :plot (X0 Y0 X1 Y1), whose bands are equal divisions;
+with CANVAS also :bg, :canvas, :frame-nodes and :mark-nodes, which
+then hold the axis lines and ticks."
+  (let* ((fs (or font-size 11))
+         (cx (a2ui-chart--cx-make
+              :width width :height height :fs fs :family font-family :theme theme
+              :title title :layers nil :invalid (make-hash-table :test 'eq)
+              :max-marks 0 :canvas canvas :strip-min strip-min
+              :kinds (list (cons 'x (cons 'band (a2ui-chart--band-axis (plist-get x :labels)
+                                                                       (plist-get x :title))))
+                           (cons 'y (cons 'band (a2ui-chart--band-axis (plist-get y :labels)
+                                                                       (plist-get y :title))))
+                           (cons 'color (cons 'linear nil))
+                           (cons 'size (cons 'linear nil)))
+              :captions captions
+              :legends (and legend (list (list :kind 'ramp :title (plist-get legend :title)
+                                               :lo (plist-get legend :lo)
+                                               :hi (plist-get legend :hi)))))))
+    (a2ui-chart--layout cx)
+    (let* ((axes (a2ui-chart--draw-axes cx))
+           (axis-lines (seq-filter (lambda (n) (eq (dom-tag n) 'line)) (cdr axes)))
+           (axis-labels (seq-remove (lambda (n) (eq (dom-tag n) 'line)) (cdr axes)))
+           (extras (a2ui-chart--frame-extras cx)))
+      (append
+       (list :width width :height height :font-size fs :font-family font-family
+             :fg (plist-get theme :fg) :focus-colour (plist-get theme :focus)
+             :nodes (append (car axes) (cdr axes) extras)
+             :hotspots nil
+             :captions captions
+             :plot (list (a2ui-chart--cx-px0 cx) (a2ui-chart--cx-py0 cx)
+                         (a2ui-chart--cx-px1 cx) (a2ui-chart--cx-py1 cx)))
+       (and canvas
+            (list :bg (plist-get theme :bg)
+                  :frame-nodes (append axis-labels extras)
+                  :mark-nodes (append (car axes) axis-lines)
+                  :canvas (a2ui-chart--canvas-rect cx)))))))
+
+;;;; Heatmaps
+
+;; A Heatmap is a matrix of numbers drawn as coloured cells, row 0 at
+;; the top, in a frame from `a2ui-chart-frame-scene'.  On a canvas each
+;; cell is scaled to pixels, nearest neighbour; as SVG the matrix is
+;; block-averaged down to `a2ui-chart-max-marks' cells; as text it is a
+;; grid of shade characters.  The colours are the theme's ramp, looked
+;; up in a 256-entry table.
+
+(cl-defstruct (a2ui-chart--heat (:constructor a2ui-chart--heat-make) (:copier nil))
+  "A Heatmap's matrix: ROWS by COLUMNS CELLS, row by row, numbers or nil.
+A block-averaged one has in each cell the mean of KY rows by KX columns
+of the matrix it came from, FROM-ROWS by FROM-COLUMNS."
+  rows columns cells (ky 1) (kx 1) from-rows from-columns)
+
+(defconst a2ui-chart--heat-shades " ░▒▓█"
+  "The characters of a Heatmap drawn as text, from the least value up.")
+
+(defconst a2ui-chart--heat-gap ?·
+  "The character of a null cell in a Heatmap drawn as text.")
+
+(defconst a2ui-chart--heat-text-size '(20 . 60)
+  "The most rows and columns of a Heatmap drawn as text.")
+
+(defun a2ui-chart--heat-width (values)
+  "Return the length of the longest row of VALUES, a vector of vectors."
+  (let ((most 0))
+    (cl-loop for row across values do (setq most (max most (length row))))
+    most))
+
+(defun a2ui-chart-heatmap-validate (values)
+  "Return the problems of VALUES, a Heatmap's matrix, as a list of messages.
+VALUES must be an array of rows, each an array of numbers or nulls,
+with at most `a2ui-heatmap-max-cells' cells, counting short rows as
+padded with nulls to the longest.  Only the first problem is given."
+  (cond
+   ((not (vectorp values))
+    (list (format "Heatmap values must be an array of rows, each an array of numbers or null; they are %s"
+                  (a2ui-chart--describe values))))
+   ((cl-position-if-not #'vectorp values)
+    (let ((r (cl-position-if-not #'vectorp values)))
+      (list (format "Heatmap rows must be arrays of numbers or null; row %d is %s"
+                    r (a2ui-chart--describe (aref values r))))))
+   ((> (* (length values) (a2ui-chart--heat-width values)) a2ui-heatmap-max-cells)
+    (list (format "Heatmap has %d cells; at most %d; downsample on your side"
+                  (* (length values) (a2ui-chart--heat-width values)) a2ui-heatmap-max-cells)))
+   (t
+    (cl-loop for row across values for r from 0
+             for c = (cl-position-if-not (lambda (v) (or (null v) (a2ui-chart--number-p v))) row)
+             when c
+             return (list (format "Heatmap values must be numbers or null; row %d, column %d is %s"
+                                  r c (a2ui-chart--describe (aref row c))))))))
+
+(defun a2ui-chart--heat-grid (values)
+  "Return VALUES, a valid Heatmap matrix, as an `a2ui-chart--heat'."
+  (let* ((rows (length values))
+         (columns (a2ui-chart--heat-width values))
+         (cells (make-vector (* rows columns) nil)))
+    (cl-loop for row across values for base from 0 by columns
+             do (cl-loop for v across row for c from 0
+                         do (aset cells (+ base c) v)))
+    (a2ui-chart--heat-make :rows rows :columns columns :cells cells
+                           :from-rows rows :from-columns columns)))
+
+(defun a2ui-chart--heat-range (heat lo hi)
+  "Return (LO . HI), the ends of HEAT's colour ramp.
+LO and HI win when they are numbers; otherwise they are the least and
+greatest value, or 0 and 1 when there is none."
+  (let ((least nil) (most nil))
+    (unless (and (numberp lo) (numberp hi))
+      (cl-loop for v across (a2ui-chart--heat-cells heat)
+               when v do (setq least (if least (min least v) v)
+                               most (if most (max most v) v))))
+    (cons (cond ((numberp lo) lo) (least) (t 0))
+          (cond ((numberp hi) hi) (most) (t 1)))))
+
+(defun a2ui-chart--heat-block (rows columns most)
+  "Return the least K that averages ROWS by COLUMNS to at most MOST cells.
+The cells are averaged in blocks of K by K."
+  (let ((k 1))
+    (while (> (* (ceiling rows (float k)) (ceiling columns (float k))) (max 1 most))
+      (cl-incf k))
+    k))
+
+(defun a2ui-chart--heat-average (heat ky kx)
+  "Return HEAT averaged over blocks of KY rows by KX columns.
+Each cell of the result is the mean of the numbers in its block, or
+nil when the block has none."
+  (if (and (= ky 1) (= kx 1))
+      heat
+    (let* ((rows (a2ui-chart--heat-rows heat)) (columns (a2ui-chart--heat-columns heat))
+           (cells (a2ui-chart--heat-cells heat))
+           (nr (ceiling rows (float ky))) (nc (ceiling columns (float kx)))
+           (sums (make-vector (* nr nc) 0)) (counts (make-vector (* nr nc) 0)))
+      (dotimes (r rows)
+        (let ((base (* (/ r ky) nc)) (row (* r columns)))
+          (dotimes (c columns)
+            (let ((v (aref cells (+ row c))))
+              (when v
+                (let ((i (+ base (/ c kx))))
+                  (aset sums i (+ (aref sums i) v))
+                  (aset counts i (1+ (aref counts i)))))))))
+      (dotimes (i (length sums))
+        (aset sums i (and (> (aref counts i) 0)
+                          (a2ui-chart--clean (/ (float (aref sums i)) (aref counts i))))))
+      (a2ui-chart--heat-make :rows nr :columns nc :cells sums
+                             :ky (* ky (a2ui-chart--heat-ky heat)) :kx (* kx (a2ui-chart--heat-kx heat))
+                             :from-rows (a2ui-chart--heat-from-rows heat)
+                             :from-columns (a2ui-chart--heat-from-columns heat)))))
+
+(defun a2ui-chart--heat-averaged-p (heat)
+  "Return non-nil when HEAT is block-averaged."
+  (or (> (a2ui-chart--heat-ky heat) 1) (> (a2ui-chart--heat-kx heat) 1)))
+
+(defun a2ui-chart--heat-caption (heat)
+  "Return the caption saying HEAT was averaged, or nil."
+  (and (a2ui-chart--heat-averaged-p heat)
+       (format "averaged from %d×%d to %d×%d cells"
+               (a2ui-chart--heat-from-rows heat) (a2ui-chart--heat-from-columns heat)
+               (a2ui-chart--heat-rows heat) (a2ui-chart--heat-columns heat))))
+
+(defun a2ui-chart--heat-fraction (v lo hi)
+  "Return where V lies from LO to HI, from 0 to 1; 0.5 when LO is not below HI."
+  (if (> hi lo) (max 0.0 (min 1.0 (/ (- v lo) (float (- hi lo))))) 0.5))
+
+(defvar a2ui-chart--heat-luts (make-hash-table :test 'eq :weakness 'key)
+  "Theme -> its Heatmap lookup table.")
+
+(defun a2ui-chart-heatmap-lut (theme)
+  "Return THEME's colour ramp as a 256-entry lookup table, (HEXES . PIXELS).
+HEXES is a vector of #rrggbb strings and PIXELS one of opaque
+#xFFRRGGBB values; entry I is the ramp's colour at I/255."
+  (or (gethash theme a2ui-chart--heat-luts)
+      (puthash theme
+               (let ((hexes (make-vector 256 nil)) (pixels (make-vector 256 0)))
+                 (dotimes (i 256)
+                   (let ((hex (a2ui-chart--ramp-colour theme (/ i 255.0))))
+                     (aset hexes i hex)
+                     (aset pixels i (a2ui-raster-colour hex))))
+                 (cons hexes pixels))
+               a2ui-chart--heat-luts)))
+
+(defun a2ui-chart--heat-entry (v lo hi)
+  "Return the lookup table entry of value V on a ramp from LO to HI."
+  (round (* 255 (a2ui-chart--heat-fraction v lo hi))))
+
+(defun a2ui-chart--heat-labels (given k n)
+  "Return N labels of bands K source bands wide, from GIVEN or indices.
+Band I is labelled with source band I × K's label in GIVEN, a vector
+of strings or nil, or else its index."
+  (let ((labels (make-vector n nil)))
+    (dotimes (i n)
+      (let ((j (* i k)))
+        (aset labels i (if (and given (< j (length given))) (aref given j) (number-to-string j)))))
+    labels))
+
+(cl-defun a2ui-chart-heatmap-scene (values width height theme
+                                           &key title font-size font-family columns rows
+                                           min max canvas strip-min max-cells)
+  "Lay out VALUES, a Heatmap's matrix, in WIDTH by HEIGHT pixels in THEME.
+VALUES is an array of rows, each an array of numbers or nulls, row 0
+at the top; short rows are padded with nulls.  COLUMNS and ROWS,
+vectors of strings or nil, label the axes, by default with indices
+from 0.  MIN and MAX, numbers or nil, are the ends of the colour ramp,
+by default the least and greatest value.  TITLE, FONT-SIZE,
+FONT-FAMILY, CANVAS and STRIP-MIN are as for `a2ui-chart-scene'.
+Signal `a2ui-chart-error' when VALUES is not such a matrix, or has
+more than `a2ui-heatmap-max-cells' cells.
+
+Without CANVAS the matrix is block-averaged, in square blocks, down to
+at most MAX-CELLS (by default `a2ui-chart-max-marks') cells, with a
+caption saying so, and the scene's :nodes hold a rect per cell and
+its :hotspots one per cell, row by row.  With CANVAS it is drawn whole
+by `a2ui-chart-paint', and has no hotspots.  Either way the cells are
+indexed row by row, as for `a2ui-chart-heatmap-hit',
+`a2ui-chart-heatmap-cell' and `a2ui-chart-heatmap-cell-text', and
+`a2ui-chart-paint-focus' and `a2ui-chart-hover-map' know them.  The
+scene is otherwise one from `a2ui-chart-frame-scene', with a gradient
+legend from the low end to the high one, and has a :heatmap."
+  (let ((problems (a2ui-chart-heatmap-validate values)))
+    (when problems (a2ui-chart--signal (car problems))))
+  (let* ((source (a2ui-chart--heat-grid values))
+         (range (a2ui-chart--heat-range source min max))
+         (k (if canvas 1
+              (a2ui-chart--heat-block (a2ui-chart--heat-rows source) (a2ui-chart--heat-columns source)
+                                      (or max-cells a2ui-chart-max-marks))))
+         (heat (a2ui-chart--heat-average source k k))
+         (nr (a2ui-chart--heat-rows heat)) (nc (a2ui-chart--heat-columns heat))
+         (caption (a2ui-chart--heat-caption heat))
+         (lut (a2ui-chart-heatmap-lut theme))
+         (scene (a2ui-chart-frame-scene
+                 width height theme :title title :font-size font-size :font-family font-family
+                 :x (list :labels (a2ui-chart--heat-labels columns k nc))
+                 :y (list :labels (a2ui-chart--heat-labels rows k nr))
+                 :legend (list :lo (a2ui-chart--number (car range)) :hi (a2ui-chart--number (cdr range)))
+                 :captions (and caption (list caption))
+                 :canvas canvas :strip-min strip-min))
+         (plot (plist-get scene :plot))
+         (x0 (nth 0 plot)) (y0 (nth 1 plot))
+         (cw (/ (- (nth 2 plot) x0) (float (max 1 nc))))
+         (ch (/ (- (nth 3 plot) y0) (float (max 1 nr))))
+         (geometry (list :heat heat :x0 x0 :y0 y0 :cw cw :ch ch
+                         :lo (car range) :hi (cdr range) :lut lut
+                         :null (plist-get theme :grid) :columns columns :rows rows)))
+    (setq scene (append (list :heatmap geometry) scene))
+    (unless canvas
+      (let ((rects nil) (spots nil)
+            (cells (a2ui-chart--heat-cells heat)))
+        (dotimes (r nr)
+          (dotimes (c nc)
+            (let* ((i (+ c (* r nc)))
+                   (v (aref cells i))
+                   (x (+ x0 (* c cw))) (y (+ y0 (* r ch)))
+                   (text (a2ui-chart-heatmap-cell-text scene i)))
+              (push (a2ui-chart--node 'rect (list 'x x 'y y 'width cw 'height ch
+                                                  'fill (if v (aref (car lut) (a2ui-chart--heat-entry
+                                                                               v (car range) (cdr range)))
+                                                          (plist-get theme :grid))))
+                    rects)
+              (push (list :shape (a2ui-chart--rect-shape x y (+ x cw) (+ y ch))
+                          :tooltip text :echo text :cell i
+                          :x (round (+ x (/ cw 2))) :y (round (+ y (/ ch 2))))
+                    spots))))
+        (setq scene (plist-put scene :nodes
+                               (cons (apply #'a2ui-chart--node 'g '(shape-rendering "crispEdges")
+                                            (nreverse rects))
+                                     (plist-get scene :nodes))))
+        (setq scene (plist-put scene :hotspots (nreverse spots)))))
+    scene))
+
+(defun a2ui-chart-heatmap-size (scene)
+  "Return (ROWS . COLUMNS), the cells Heatmap SCENE shows."
+  (let ((heat (plist-get (plist-get scene :heatmap) :heat)))
+    (cons (a2ui-chart--heat-rows heat) (a2ui-chart--heat-columns heat))))
+
+(defun a2ui-chart--heat-span (heat index)
+  "Return (R0 R1 C0 C1), the source rows and columns of HEAT's cell INDEX.
+R1 and C1 are inclusive."
+  (let* ((nc (a2ui-chart--heat-columns heat))
+         (ky (a2ui-chart--heat-ky heat)) (kx (a2ui-chart--heat-kx heat))
+         (r0 (* ky (/ index nc))) (c0 (* kx (% index nc))))
+    (list r0 (min (1- (a2ui-chart--heat-from-rows heat)) (+ r0 ky -1))
+          c0 (min (1- (a2ui-chart--heat-from-columns heat)) (+ c0 kx -1)))))
+
+(defun a2ui-chart--heat-label (labels i)
+  "Return the label of band I from LABELS, a vector of strings or nil, or nil."
+  (and labels (< i (length labels)) (aref labels i)))
+
+(defun a2ui-chart--heat-name (labels start end what)
+  "Name source bands START to END of WHAT, \"row\" or \"column\", from LABELS."
+  (let ((a (a2ui-chart--heat-label labels start))
+        (b (a2ui-chart--heat-label labels end)))
+    (cond ((and (= start end) a) a)
+          ((= start end) (format "%s %d" what start))
+          ((and a b) (format "%s–%s" a b))
+          (t (format "%ss %d–%d" what start end)))))
+
+(defun a2ui-chart--heat-describe (geometry span value mean)
+  "Describe the cell of GEOMETRY over SPAN, (R0 R1 C0 C1), holding VALUE.
+MEAN non-nil says VALUE is the mean of the span."
+  (format "%s, %s: %s%s"
+          (a2ui-chart--heat-name (plist-get geometry :rows) (nth 0 span) (nth 1 span) "row")
+          (a2ui-chart--heat-name (plist-get geometry :columns) (nth 2 span) (nth 3 span) "column")
+          (if value (a2ui-chart--number value) "no value")
+          (if (and mean value) " (mean)" "")))
+
+(defun a2ui-chart-heatmap-cell-text (scene index)
+  "Return the text of Heatmap SCENE's cell INDEX: \"ROW, COLUMN: VALUE\".
+Rows and columns are named by their labels, or as \"row 3\"; an
+averaged cell names its block, as \"rows 4–7\", and its mean."
+  (let* ((geometry (plist-get scene :heatmap))
+         (heat (plist-get geometry :heat)))
+    (a2ui-chart--heat-describe geometry (a2ui-chart--heat-span heat index)
+                               (aref (a2ui-chart--heat-cells heat) index)
+                               (a2ui-chart--heat-averaged-p heat))))
+
+(defun a2ui-chart-heatmap-cell (scene index)
+  "Return Heatmap SCENE's cell INDEX as a JSON object, for context.cell.
+It has \"row\", \"column\" and \"value\" (null for a gap), and
+\"rowLabel\" and \"columnLabel\" when the heatmap labels them.  An
+averaged cell gives its block's first row and column, and its mean."
+  (let* ((geometry (plist-get scene :heatmap))
+         (heat (plist-get geometry :heat))
+         (span (a2ui-chart--heat-span heat index))
+         (row-label (a2ui-chart--heat-label (plist-get geometry :rows) (nth 0 span)))
+         (column-label (a2ui-chart--heat-label (plist-get geometry :columns) (nth 2 span))))
+    (apply #'a2ui-obj "row" (nth 0 span) "column" (nth 2 span)
+           "value" (aref (a2ui-chart--heat-cells heat) index)
+           (append (and row-label (list "rowLabel" row-label))
+                   (and column-label (list "columnLabel" column-label))))))
+
+(defun a2ui-chart-heatmap-hit (scene x y)
+  "Return the index of Heatmap SCENE's cell at X, Y, chart pixels, or nil."
+  (let* ((geometry (plist-get scene :heatmap))
+         (heat (plist-get geometry :heat))
+         (c (floor (- x (plist-get geometry :x0)) (plist-get geometry :cw)))
+         (r (floor (- y (plist-get geometry :y0)) (plist-get geometry :ch))))
+    (and (< -1 c (a2ui-chart--heat-columns heat)) (< -1 r (a2ui-chart--heat-rows heat))
+         (+ c (* r (a2ui-chart--heat-columns heat))))))
+
+(defun a2ui-chart--heat-spot (scene index)
+  "Return a hotspot for Heatmap SCENE's cell INDEX, with its :shape, or nil."
+  (let* ((geometry (plist-get scene :heatmap))
+         (heat (plist-get geometry :heat))
+         (nc (a2ui-chart--heat-columns heat)))
+    (when (< -1 index (* nc (a2ui-chart--heat-rows heat)))
+      (let ((x (+ (plist-get geometry :x0) (* (% index nc) (plist-get geometry :cw))))
+            (y (+ (plist-get geometry :y0) (* (/ index nc) (plist-get geometry :ch)))))
+        (list :shape (a2ui-chart--rect-shape x y (+ x (plist-get geometry :cw))
+                                             (+ y (plist-get geometry :ch))))))))
+
+(defun a2ui-chart-heatmap-paint (scene raster &optional scale)
+  "Paint Heatmap SCENE, made with :canvas, into RASTER, and return RASTER.
+RASTER and SCALE are as for `a2ui-chart-paint', which calls this for a
+Heatmap.  Each canvas pixel whose centre is in the plot takes the
+colour of the cell under that centre (nearest neighbour), so the work
+is one lookup per pixel however many cells there are.  The axis lines
+and ticks are painted over the cells."
+  (let* ((p (a2ui-chart--painter scene raster scale))
+         (s (a2ui-chart--painter-scale p))
+         (ox (a2ui-chart--painter-ox p)) (oy (a2ui-chart--painter-oy p))
+         (geometry (plist-get scene :heatmap))
+         (heat (plist-get geometry :heat))
+         (nr (a2ui-chart--heat-rows heat)) (nc (a2ui-chart--heat-columns heat))
+         (cells (a2ui-chart--heat-cells heat))
+         (lut (cdr (plist-get geometry :lut)))
+         (gap (a2ui-raster-colour (plist-get geometry :null)))
+         (lo (plist-get geometry :lo)) (hi (plist-get geometry :hi))
+         (x0 (plist-get geometry :x0)) (y0 (plist-get geometry :y0))
+         (cw (plist-get geometry :cw)) (ch (plist-get geometry :ch))
+         (w (a2ui-raster-width raster)) (h (a2ui-raster-height raster))
+         (pixels (a2ui-raster-pixels raster))
+         (px0 (max 0 (a2ui-chart--first-pixel (* (- x0 ox) s))))
+         (px1 (min w (a2ui-chart--first-pixel (* (- (+ x0 (* nc cw)) ox) s))))
+         (py0 (max 0 (a2ui-chart--first-pixel (* (- y0 oy) s))))
+         (py1 (min h (a2ui-chart--first-pixel (* (- (+ y0 (* nr ch)) oy) s))))
+         (colours (make-vector (length cells) gap))
+         (across (make-vector (max 0 (- px1 px0)) 0)))
+    (a2ui-raster-clear raster (a2ui-raster-colour (a2ui-chart--painter-bg p)))
+    (dotimes (i (length cells))
+      (let ((v (aref cells i)))
+        (when v (aset colours i (aref lut (a2ui-chart--heat-entry v lo hi))))))
+    (dotimes (i (length across))
+      (aset across i (min (1- nc) (max 0 (floor (- (+ ox (/ (+ px0 i 0.5) s)) x0) cw)))))
+    (cl-loop for py from py0 below py1
+             do (let ((base (* nc (min (1- nr) (max 0 (floor (- (+ oy (/ (+ py 0.5) s)) y0) ch)))))
+                      (out (+ px0 (* py w))))
+                  (dotimes (i (length across))
+                    (aset pixels (+ out i) (aref colours (+ base (aref across i)))))))
+    (dolist (node (plist-get scene :mark-nodes))
+      (a2ui-chart--paint-node p node))
+    raster))
+
+(defun a2ui-chart--heat-hover-map (scene cell limit)
+  "Return the hover map of Heatmap SCENE, made with :canvas.
+The cells are grouped in blocks at least CELL pixels wide and high,
+doubled until at most LIMIT blocks remain.  A block of one cell shows
+its text, and a bigger one its rows, columns and mean.  Areas are as
+for `a2ui-chart-hover-map'."
+  (let* ((canvas (plist-get scene :canvas))
+         (ox (nth 0 canvas)) (oy (nth 1 canvas))
+         (geometry (plist-get scene :heatmap))
+         (heat (plist-get geometry :heat))
+         (cells (a2ui-chart--heat-cells heat))
+         (nr (a2ui-chart--heat-rows heat)) (nc (a2ui-chart--heat-columns heat))
+         (x0 (plist-get geometry :x0)) (y0 (plist-get geometry :y0))
+         (cw (plist-get geometry :cw)) (ch (plist-get geometry :ch))
+         (cell (max 1 cell)) (kx 1) (ky 1))
+    (when (> limit 0)
+      (while (and (< (* kx cw) cell) (< kx nc)) (setq kx (* 2 kx)))
+      (while (and (< (* ky ch) cell) (< ky nr)) (setq ky (* 2 ky)))
+      (while (> (* (ceiling nr (float ky)) (ceiling nc (float kx))) limit)
+        (if (<= (* kx cw) (* ky ch)) (setq kx (* 2 kx)) (setq ky (* 2 ky))))
+      (cl-loop
+       for r0 from 0 below nr by ky
+       nconc
+       (cl-loop
+        for c0 from 0 below nc by kx
+        collect
+        (let* ((r1 (min nr (+ r0 ky))) (c1 (min nc (+ c0 kx)))
+               (ax0 (round (- (+ x0 (* c0 cw)) ox))) (ax1 (round (- (+ x0 (* c1 cw)) ox)))
+               (ay0 (round (- (+ y0 (* r0 ch)) oy))) (ay1 (round (- (+ y0 (* r1 ch)) oy)))
+               (text (if (and (= r1 (1+ r0)) (= c1 (1+ c0)))
+                         (a2ui-chart-heatmap-cell-text scene (+ c0 (* r0 nc)))
+                       (let ((sum 0) (n 0))
+                         (cl-loop for r from r0 below r1
+                                  do (cl-loop for c from c0 below c1
+                                              for v = (aref cells (+ c (* r nc)))
+                                              when v do (setq sum (+ sum v) n (1+ n))))
+                         (a2ui-chart--heat-describe
+                          geometry
+                          (list (car (a2ui-chart--heat-span heat (* r0 nc)))
+                                (nth 1 (a2ui-chart--heat-span heat (* (1- r1) nc)))
+                                (nth 2 (a2ui-chart--heat-span heat c0))
+                                (nth 3 (a2ui-chart--heat-span heat (1- c1))))
+                          (and (> n 0) (a2ui-chart--clean (/ (float sum) n)))
+                          t)))))
+          (list (cons 'rect (cons (cons ax0 ay0) (cons (max ax0 (1- ax1)) (max ay0 (1- ay1)))))
+                'a2ui-chart
+                (list 'help-echo text 'pointer 'hand))))))))
+
+(cl-defun a2ui-chart-heatmap-text (values &key min max)
+  "Return VALUES, a Heatmap's matrix, drawn as shade characters.
+VALUES, MIN and MAX are as for `a2ui-chart-heatmap-scene'.  The matrix
+is block-averaged to at most 20 rows by 60 columns, and each cell is
+one of \" ░▒▓█\" from the low end of the ramp to the high one, or
+\"·\" for a gap.  Return a plist: :lines, the rows as strings; :lo and
+:hi, the ends of the ramp as text; :caption, saying it was averaged,
+or nil.  Signal `a2ui-chart-error' as `a2ui-chart-heatmap-scene' does."
+  (let ((problems (a2ui-chart-heatmap-validate values)))
+    (when problems (a2ui-chart--signal (car problems))))
+  (let* ((source (a2ui-chart--heat-grid values))
+         (range (a2ui-chart--heat-range source min max))
+         (heat (a2ui-chart--heat-average
+                source
+                (max 1 (ceiling (a2ui-chart--heat-rows source) (float (car a2ui-chart--heat-text-size))))
+                (max 1 (ceiling (a2ui-chart--heat-columns source)
+                                (float (cdr a2ui-chart--heat-text-size))))))
+         (nc (a2ui-chart--heat-columns heat))
+         (cells (a2ui-chart--heat-cells heat))
+         (top (1- (length a2ui-chart--heat-shades))))
+    (list :lines (cl-loop for r below (a2ui-chart--heat-rows heat)
+                          collect (apply #'string
+                                         (cl-loop for c below nc
+                                                  for v = (aref cells (+ c (* r nc)))
+                                                  collect (if v
+                                                              (aref a2ui-chart--heat-shades
+                                                                    (min top (floor (* (1+ top)
+                                                                                       (a2ui-chart--heat-fraction
+                                                                                        v (car range) (cdr range))))))
+                                                            a2ui-chart--heat-gap))))
+          :lo (a2ui-chart--number (car range))
+          :hi (a2ui-chart--number (cdr range))
+          :caption (a2ui-chart--heat-caption heat))))
 
 (cl-defun a2ui-chart-render (spec rows width height &optional theme
                                   &key title font-size font-family focus)
