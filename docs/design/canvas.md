@@ -334,6 +334,7 @@ Run with `eldev test` (not plain `emacs --batch`; see the repository facts). The
 8. **Hover during streams** is off. Open: is that acceptable, or is the function-valued `help-echo` (C1) needed?
 9. **The canvas API may change** before Emacs 32 is released (it is on master). Everything goes through `a2ui-emacs-chart-canvas-p`, `a2ui-emacs--canvas-refresh` and one spec builder, so a change touches three functions.
 10. **No Emacs 32 here:** this machine has Emacs 31.1. C1, C7 and the manual checks need an Emacs 32 NS build (the user's).
+11. **Raster conventions (C2, done).** `a2ui-raster.el` reads a *point* (lines, polylines, discs, rings, hlines, vlines) as the pixel containing it, `(floor x)`, and an *area* (rectangles, polygons) as the pixels whose centres it contains, as SVG does, so a rect from 0 to 8 covers pixels 0–7. A line of width W stamps a W×W square moved up and left by ⌊W/2⌋, so a width-2 line on the boundary x = 3 covers pixels 2–3, as the SVG stroke does. Discs hold the offsets with dx² + dy² ≤ (r + ½)², so radius 1 is a 3×3 dot. The painter (C4) should pass SVG coordinates unchanged. Measured with `benchmarks/a2ui-raster-bench.el` (byte code, Emacs 31.1): 20,000 3×3 dots 7.8 ms, a 1,000-segment polyline 2.3 ms (7.8 ms at width 2), a 1,000-vertex area polygon 12.8 ms. Open: no line caps or joins beyond the square brush, so wide polylines have square corners.
 
 ## 12. Implementation plan
 
