@@ -188,6 +188,209 @@
              (a2ui-chart-test--golden ,name (a2ui-chart-test--svg (a2ui-chart-test--scene ,spec ,rows))))
           t)))
 
+;;;; Hybrid scenes: frame and marks
+
+(defun a2ui-chart-test--hybrid (spec &optional rows width height &rest keys)
+  "Lay out SPEC over ROWS for a canvas, as `a2ui-chart-test--scene' does.
+KEYS go to `a2ui-chart-scene'; :strip-min is 20 unless given."
+  (let ((a2ui-time-zone t))
+    (apply #'a2ui-chart-scene (a2ui-chart-test--json spec) (and rows (a2ui-chart-test--json rows))
+           (or width 400) (or height 240) (a2ui-chart-test--theme)
+           :font-size 11 :font-family "Sans" :canvas t
+           (append keys (list :strip-min 20)))))
+
+(defun a2ui-chart-test--frame-svg (scene)
+  "Return SCENE's frame SVG as text, one tag per line."
+  (replace-regexp-in-string "><" ">\n<" (a2ui-chart-svg-string (a2ui-chart-frame-svg scene)) t t))
+
+(dolist (golden a2ui-chart-test--goldens)
+  (let ((name (nth 0 golden)) (spec (nth 1 golden)) (rows (nth 2 golden)))
+    (eval `(ert-deftest ,(intern (format "a2ui-chart-golden-%s-frame" name)) ()
+             (a2ui-chart-test--golden ,(concat name "-frame")
+                                      (a2ui-chart-test--frame-svg (a2ui-chart-test--hybrid ,spec ,rows))))
+          t)))
+
+(defun a2ui-chart-test--bbox (node fs)
+  "Return (X0 Y0 X1 Y1), roughly the box SVG NODE draws, or nil.
+Text is FS pixels, or its own font-size, with characters 0.6 of that
+wide, 0.8 of it above the baseline and 0.2 below."
+  (let ((num (lambda (attribute) (string-to-number (or (dom-attr node attribute) "0")))))
+    (pcase (dom-tag node)
+      ('text
+       (let* ((fs (if (dom-attr node 'font-size) (funcall num 'font-size) fs))
+              (w (* 0.6 fs (length (dom-text node))))
+              (x (funcall num 'x)) (y (funcall num 'y))
+              (x0 (pcase (dom-attr node 'text-anchor)
+                    ("middle" (- x (/ w 2))) ("end" (- x w)) (_ x)))
+              (box (list x0 (- y (* 0.8 fs)) (+ x0 w) (+ y (* 0.2 fs))))
+              (transform (dom-attr node 'transform)))
+         (if (and transform (string-match "\\`rotate(-90 " transform))
+             ;; Turned a quarter anticlockwise about (X, Y).
+             (pcase-let ((`(,a ,b ,c ,d) box))
+               (list (+ x (- b y)) (- y (- c x)) (+ x (- d y)) (- y (- a x))))
+           box)))
+      ('rect (let ((x (funcall num 'x)) (y (funcall num 'y)))
+               (list x y (+ x (funcall num 'width)) (+ y (funcall num 'height)))))
+      ('circle (let ((x (funcall num 'cx)) (y (funcall num 'cy)) (r (1+ (funcall num 'r))))
+                 (list (- x r) (- y r) (+ x r) (+ y r))))
+      ((or 'linearGradient 'stop) nil)
+      (tag (error "No box for %s" tag)))))
+
+(defun a2ui-chart-test--overlap-p (a b)
+  "Return non-nil when boxes A and B, (X0 Y0 X1 Y1), overlap."
+  (and (< (nth 0 a) (nth 2 b)) (< (nth 0 b) (nth 2 a))
+       (< (nth 1 a) (nth 3 b)) (< (nth 1 b) (nth 3 a))))
+
+(ert-deftest a2ui-chart-hybrid-frame-outside-canvas ()
+  (dolist (golden a2ui-chart-test--goldens)
+    (ert-info ((car golden) :prefix "Golden: ")
+      (let* ((scene (a2ui-chart-test--hybrid (nth 1 golden) (nth 2 golden)))
+             (canvas (plist-get scene :canvas))
+             (plot (plist-get scene :plot)))
+        (should (cl-every #'integerp canvas))
+        ;; The plot rounded outward, 4 pixels more on the left and bottom.
+        (should (equal canvas (list (floor (- (nth 0 plot) 4)) (floor (nth 1 plot))
+                                    (ceiling (nth 2 plot)) (ceiling (+ (nth 3 plot) 4)))))
+        (dolist (node (plist-get scene :frame-nodes))
+          (let ((box (a2ui-chart-test--bbox node 11)))
+            (when box
+              (ert-info ((format "%S" node) :prefix "Node: ")
+                (should-not (a2ui-chart-test--overlap-p box canvas))))))
+        ;; Frame and marks are the scene's nodes, split.
+        (should (= (length (plist-get scene :nodes))
+                   (+ (length (plist-get scene :frame-nodes)) (length (plist-get scene :mark-nodes)))))
+        (dolist (node (append (plist-get scene :frame-nodes) (plist-get scene :mark-nodes)))
+          (should (memq node (plist-get scene :nodes))))
+        (dolist (node (plist-get scene :mark-nodes))
+          (should (memq (dom-tag node) '(line rect circle path clipPath g))))
+        (dolist (node (plist-get scene :frame-nodes))
+          (should-not (memq (dom-tag node) '(line path clipPath g))))))))
+
+(ert-deftest a2ui-chart-hybrid-mark-nodes-in-order ()
+  ;; Gridlines, then marks, then axis lines and ticks.
+  (let* ((golden (assoc "bar" a2ui-chart-test--goldens))
+         (scene (a2ui-chart-test--hybrid (nth 1 golden) (nth 2 golden)))
+         (tags (mapcar #'dom-tag (plist-get scene :mark-nodes))))
+    (should (equal (cl-loop for (tag next) on tags unless (eq tag next) collect tag)
+                   '(line rect line)))
+    (should (= 4 (seq-count (lambda (tag) (eq tag 'rect)) tags)))
+    (should (seq-every-p (lambda (n) (eq (dom-tag n) 'text)) (plist-get scene :frame-nodes)))))
+
+(ert-deftest a2ui-chart-hybrid-strip-min ()
+  (let* ((bar (assoc "bar" a2ui-chart-test--goldens))
+         (bare "{\"mark\": \"point\",
+                 \"encoding\": {\"x\": {\"field\": \"a\", \"type\": \"quantitative\", \"axis\": null},
+                                \"y\": {\"field\": \"b\", \"type\": \"quantitative\"}}}")
+         (rows "[{\"a\": 1, \"b\": 2}, {\"a\": 3, \"b\": 5}]"))
+    (dolist (case (list (list "title and x axis" (nth 1 bar) (nth 2 bar))
+                        (list "neither" bare rows)))
+      (ert-info ((car case) :prefix "Case: ")
+        (dolist (strip '(0 20 31.5 48))
+          (dolist (height '(240 301))
+            (let* ((scene (a2ui-chart-test--hybrid (nth 1 case) (nth 2 case) 400 height
+                                                   :strip-min strip))
+                   (canvas (plist-get scene :canvas)))
+              (should (>= (nth 1 canvas) strip))
+              (should (>= (- height (nth 3 canvas)) strip)))))))
+    ;; Without a title or x axis, the default strips are thinner than a
+    ;; line, so the strip minimum moves the plot.
+    (let ((loose (plist-get (a2ui-chart-test--hybrid bare rows nil nil :strip-min 0) :canvas))
+          (tight (plist-get (a2ui-chart-test--hybrid bare rows nil nil :strip-min 24) :canvas)))
+      (should (< (nth 1 loose) 24))
+      (should (< (- 240 (nth 3 loose)) 24))
+      (should (= (nth 1 tight) 24))
+      (should (= (- 240 (nth 3 tight)) 24)))))
+
+(ert-deftest a2ui-chart-hybrid-default-unchanged ()
+  ;; Without the hybrid keys the scene is the one it always was.
+  (dolist (golden a2ui-chart-test--goldens)
+    (let ((scene (a2ui-chart-test--scene (nth 1 golden) (nth 2 golden))))
+      (should-not (plist-member scene :canvas))
+      (should-not (plist-member scene :frame-nodes))
+      (should-not (plist-member scene :mark-nodes))
+      (dolist (spot (plist-get scene :hotspots))
+        (should-not (plist-member spot :source))))))
+
+;;;; Lazy tooltips
+
+(ert-deftest a2ui-chart-lazy-tooltips ()
+  (dolist (golden a2ui-chart-test--goldens)
+    (ert-info ((car golden) :prefix "Golden: ")
+      (let* ((a2ui-time-zone t)
+             (spec (a2ui-chart-test--json (nth 1 golden)))
+             (rows (and (nth 2 golden) (a2ui-chart-test--json (nth 2 golden))))
+             (eager (a2ui-chart-scene spec rows 400 240 (a2ui-chart-test--theme)
+                                      :font-size 11 :font-family "Sans"))
+             (lazy (a2ui-chart-scene spec rows 400 240 (a2ui-chart-test--theme)
+                                     :font-size 11 :font-family "Sans" :lazy-tooltips t)))
+        (should (= (length (plist-get eager :hotspots)) (length (plist-get lazy :hotspots))))
+        (cl-loop for e in (plist-get eager :hotspots)
+                 for l in (plist-get lazy :hotspots)
+                 do (dolist (key '(:tooltip :echo :cells))
+                      (should-not (plist-member l key)))
+                    (should (equal (plist-get e :shape) (plist-get l :shape)))
+                    (should (equal (a2ui-json-encode (plist-get e :datum))
+                                   (a2ui-json-encode (plist-get l :datum))))
+                    (should (stringp (a2ui-chart-hotspot-tooltip l)))
+                    (should (equal (plist-get e :tooltip) (a2ui-chart-hotspot-tooltip l)))
+                    (should (equal (plist-get e :echo) (a2ui-chart-hotspot-echo l)))
+                    (should (equal (plist-get e :cells) (a2ui-chart-hotspot-cells l)))
+                    ;; The accessors read eager hotspots too.
+                    (should (eq (plist-get e :tooltip) (a2ui-chart-hotspot-tooltip e)))
+                    (should (eq (plist-get e :echo) (a2ui-chart-hotspot-echo e)))
+                    (should (eq (plist-get e :cells) (a2ui-chart-hotspot-cells e))))
+        ;; Only the hotspots differ.
+        (should (equal (a2ui-chart-test--svg eager) (a2ui-chart-test--svg lazy)))
+        (should (equal (plist-get eager :sparkline) (plist-get lazy :sparkline)))))))
+
+(defun a2ui-chart-test--time (thunk)
+  "Return the least of three timings of THUNK, in seconds."
+  (cl-loop repeat 3
+           minimize (progn (garbage-collect) (car (benchmark-run 1 (funcall thunk))))))
+
+(ert-deftest a2ui-chart-lazy-tooltips-faster ()
+  ;; A 5,000-point line chart, downsampled.  Lazy tooltips save about
+  ;; a third of the scene (ticket C3 asks for at most 70%); assert
+  ;; loosely, since timings vary.
+  (let* ((spec (a2ui-chart-test--json
+                "{\"mark\": \"line\",
+                  \"encoding\": {\"x\": {\"field\": \"i\", \"type\": \"quantitative\"},
+                                 \"y\": {\"field\": \"v\", \"type\": \"quantitative\"},
+                                 \"color\": {\"field\": \"s\", \"type\": \"nominal\"}}}"))
+         (rows (vconcat (cl-loop for i below 5000
+                                 collect (a2ui-obj "i" (/ i 3) "v" (% (* i 37) 101)
+                                                   "s" (format "s%d" (% i 3))))))
+         (theme (a2ui-chart-test--theme))
+         (scene (lambda (lazy)
+                  (lambda () (a2ui-chart-scene spec rows 640 320 theme :lazy-tooltips lazy))))
+         (eager (a2ui-chart-test--time (funcall scene nil)))
+         (lazy (a2ui-chart-test--time (funcall scene t))))
+    (message "5,000-point line scene: eager %.1f ms, lazy %.1f ms (%.0f%%)"
+             (* 1000 eager) (* 1000 lazy) (* 100 (/ lazy eager)))
+    (should (< lazy (* 0.9 eager)))))
+
+(ert-deftest a2ui-chart-max-marks-key ()
+  (let ((spec "{\"mark\": \"point\", \"encoding\": {\"x\": {\"field\": \"i\", \"type\": \"quantitative\"},
+                                                   \"y\": {\"field\": \"v\", \"type\": \"quantitative\"}}}")
+        (rows (a2ui-json-encode
+               (vconcat (cl-loop for i below 20000
+                                 collect (a2ui-obj "i" i "v" (% (* i 37) 1009)))))))
+    (should-error (a2ui-chart-test--hybrid spec rows 640 320 :lazy-tooltips t)
+                  :type 'a2ui-chart-error)
+    (let ((scene (a2ui-chart-test--hybrid spec rows 640 320 :lazy-tooltips t :max-marks 50000)))
+      (should (= 20000 (length (plist-get scene :hotspots))))
+      (should (= 20000 (seq-count (lambda (n) (eq (dom-tag n) 'circle))
+                                  (plist-get scene :mark-nodes)))))
+    ;; The key also lowers the limit, and caps the hotspots.
+    (should-error (a2ui-chart-test--scene spec rows) :type 'a2ui-chart-error)
+    (let ((a2ui-time-zone t))
+      (should (equal (cdr (should-error
+                           (a2ui-chart-scene (a2ui-chart-test--json spec)
+                                             (vector (a2ui-obj "i" 1 "v" 1) (a2ui-obj "i" 2 "v" 2))
+                                             400 240 (a2ui-chart-test--theme) :max-marks 1)
+                           :type 'a2ui-chart-error))
+                     '("Chart would draw 2 marks; at most 1; aggregate (aggregate, bin or timeUnit) or filter first"))))))
+
 (ert-deftest a2ui-chart-deterministic ()
   (dolist (golden a2ui-chart-test--goldens)
     (should (equal (a2ui-chart-test--svg (a2ui-chart-test--scene (nth 1 golden) (nth 2 golden)))
