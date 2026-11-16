@@ -1160,7 +1160,8 @@ EXPR is (lit VALUE), (path PATH) or (call NAME ((ARG . EXPR) ...))."
   (a2ui-bool (string-match-p (a2ui-js-regex-to-emacs pattern) (a2ui-stringify value))))
 
 (a2ui-define-function basic length (value min max)
-  (let ((len (length (a2ui-stringify value))))
+  ;; An array's length is its number of items, as in JavaScript.
+  (let ((len (if (vectorp value) (length value) (length (a2ui-stringify value)))))
     (a2ui-bool (and (or (null min) (>= len min)) (or (null max) (<= len max))))))
 
 (a2ui-define-function basic numeric (value min max)

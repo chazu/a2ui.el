@@ -447,14 +447,14 @@ Completing the design (after host integrations):
   - A Table column's `display` draws a number as a bar (`min`..`max`, 0..1 by default) or an array as a sparkline. The agent sends numbers, not glyphs.
   - Any component takes `visible`, usually bound. A hidden component renders as nil, and containers drop nil children, so it takes no room. A2UI v0.9 has no such property: `visible` and `tone` are in the Emacs catalog's schema only, and a basic-catalog renderer would ignore them.
 - **Diff hunks and Ediff.** With a `selection` binding, each hunk gets a toggle and the chosen indices are written there, unset meaning all; hunks left out are dimmed. When `file` exists, `[Ediff]` compares it with the selected hunks applied, using a small applier that finds moved lines nearby as `patch` does. Neither buffer is the file, which is never changed. When Ediff quits, an edit to the proposed copy is written to the `edited` binding as a unified diff from `diff -u`, and the Diff shows it. The agent reads both bindings through its Accept action's context, like any other value.
-- **Knowing when an agent waits.** A host's waiters change only through `a2ui-tools--set-waiters`, which keeps a list of waiting hosts and runs `a2ui-waiting-change-hook`; a new wait also runs `a2ui-waiting-functions`. `a2ui.el` uses them for a mode line construct in `global-mode-string` and a message, or a desktop notification, when the surface isn't visible. A wait whose client has gone (MCP) isn't counted. AG-UI interrupts don't go through `a2ui_await_action`, so they don't show as waiting.
+- **Knowing when an agent waits.** A host's waiters change only through `a2ui-tools--set-waiters`, which keeps a list of waiting hosts and runs `a2ui-waiting-change-hook`; a new wait also runs `a2ui-waiting-functions`. `a2ui.el` uses them for a mode line construct in `global-mode-string` and a message, or a desktop notification, when the surface isn't visible. A wait whose client has gone (MCP) isn't counted. AG-UI interrupts don't go through `a2ui_await_action`; since the schema-interrupts story they are counted through `a2ui-waiting-add` (see [Schema interrupts](#3-schema-interrupts)).
 - **Recall with data.** `recall_a2ui` takes `data`, whose top-level keys replace the saved ones, so recalling and filling in a saved UI is one call. The saved file is not changed.
 - **Still open:** MELPA submission, once the repository is public.
 
 
 ## Charts, diagrams, schema interrupts, shared state and AG-UI tools
 
-Nov 15, 2026 · spec for the next stories. None of this is built yet.
+Nov 15, 2026 · spec for the next stories. Schema interrupts (part 3) and the external waits of the groundwork are built; see [Built](#schema-interrupts-built). The rest is not built yet.
 
 This section specifies five additions. Later stories implement exactly what it says. Each part gives the JSON shapes, what is supported and what is refused, the error the agent receives, and the limits and fallbacks. Where it disagrees with an earlier section, this section wins.
 
@@ -988,6 +988,22 @@ The check on an optional field is wrapped so that an empty field passes: `{"call
   - it is cancelled by sending a new message;
   - the run is aborted;
   - a run starts on that agent without resuming it, or the run that resumes it ends.
+
+#### Schema interrupts: built
+
+Nov 15, 2026. Built as specified above, in `a2ui-agui.el` (section "Interrupts") and `a2ui-tools.el` (`a2ui-waiting-add`, `a2ui-waiting-remove`). Where the spec left a choice open, or the code differs:
+
+- **Field tree.** `a2ui-agui--form` turns the schema into a tree of plists (`:kind`, `:path`, `:id`, `:name`, `:label`, `:required`, `:nullable`, `:type`, `:schema`, `:children`). The agent keeps it per interrupt (`forms` slot) to build the payload on Submit. Kinds: `boolean`, `choice`, `multi`, `date`, `text`, `slider`, `number`, `json`, `object`, `const`, `readonly`.
+- **Ids.** A field's component id is `f` followed by its pointer below `/form` (`f/limits/cpu`). Its caption is `ID#about`. A Section's Column is `ID#col`, and with the basic catalog the Card's title is `ID#title`. A root that is not an object is the field `f` at `/form`, labelled `Answer`; so is the whole-payload JSON field of a form over 100 fields.
+- **Depth.** The root object is depth 0, and objects at depths 1 to 4 are sections. An object at depth 5 is a JSON field.
+- **Empty values.** An empty optional field is left out, including an optional multiple choice with nothing chosen (its `minItems` check passes while empty). An optional object is left out when every field in it is empty, a false CheckBox or nothing chosen. Constants and read-only fields don't count, and a Slider always counts as set. A required nullable field gets no `required` check, and is sent as `null` when empty.
+- **Optional objects.** Required checks of the fields inside an optional object are not put on Submit, so an untouched optional object doesn't block it. If the object is partly filled in, Submit's own validation reports them.
+- **Submit validation** reports, in field order: `L is required`, the length, pattern and email messages of the check table, `L must be at least A` / `at most B` / `A to B`, `L must be more than A` / `less than B` (exclusive bounds), `L must be a multiple of M`, `L must be one of ...`, `L must be a number`, `L must be a whole number`, `Choose N to M` and `L is not valid JSON`.
+- **Answering.** `a2ui-agui--answer` records the entry, removes the wait, deletes the surface and resumes once nothing is unanswered. Deleting the surface runs the agent session's `on-change-fn`, which finds the interrupt already answered. `a2ui-agui--drop-interrupts` clears the pending list before it deletes surfaces, so a drop is never taken for a cancel.
+- **Abort.** `a2ui-agui-abort` (now taking an optional AGENT) drops pending interrupts even when no run is in progress, since an interrupt ends its run. The agent's status returns to `idle`.
+- **Basic `length`.** It counts an array's items, so `minItems`/`maxItems` checks work on a multiple ChoicePicker.
+- **Waits.** `a2ui-waiting` sorts `a2ui_await_action` waits and external waits together by start time, newest first. An await's waiter list entry gained START as its fourth element.
+- **Tests** (`test/a2ui-agui-test.el`): the form for a schema using every row of the table, in the Emacs and basic catalogs; payload shapes; submit validation; a bare root; degrading to JSON, deep nesting and the 100-field limit; cancel and close; approve and reject; several interrupts; waiting with the mode line and `a2ui-goto-waiting`; held-back actions and cancel-and-send; expiry; and the recorded fixture `test/fixtures/agui/schema-interrupt.sse`.
 
 ### 4. Shared state
 

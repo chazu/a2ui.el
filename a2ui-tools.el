@@ -74,7 +74,7 @@ A renderer adds itself here, e.g. `a2ui-vui-attach'.")
   "One conversation's A2UI session and how its actions reach the model."
   name session deliver
   (queue nil)                           ; undelivered action texts, oldest first
-  (waiters nil)                         ; (SURFACE-ID CALLBACK LIVE-P) of awaits
+  (waiters nil)                         ; (SURFACE-ID CALLBACK LIVE-P START) of awaits
   (failed nil))                         ; (SURFACE-ID . ERRORS) of rejected renders
 
 ;;;; Waiting for the user
@@ -99,15 +99,47 @@ its a2ui_await_action waits on, or nil when it waits on any surface.")
     (unless (equal before waiters)
       (run-hooks 'a2ui-waiting-change-hook))))
 
+(defvar a2ui-tools--external-waits nil
+  "Waits that are not a2ui_await_action, as (KEY SESSION SURFACE-ID START).
+See `a2ui-waiting-add'.")
+
+(defun a2ui-waiting-add (key session surface-id)
+  "Note that SESSION's agent waits for the user on SURFACE-ID, as KEY.
+This is for waits that do not go through a2ui_await_action, such as
+an AG-UI interrupt.  KEY is any value compared with `equal'; adding
+it again replaces the earlier wait.  `a2ui-waiting-functions' runs
+with SESSION and SURFACE-ID, then `a2ui-waiting-change-hook'."
+  (setq a2ui-tools--external-waits
+        (cons (list key session surface-id (float-time))
+              (cl-remove key a2ui-tools--external-waits :key #'car :test #'equal)))
+  (run-hook-with-args 'a2ui-waiting-functions session surface-id)
+  (run-hooks 'a2ui-waiting-change-hook))
+
+(defun a2ui-waiting-remove (key)
+  "End the wait KEY added by `a2ui-waiting-add', if there is one.
+`a2ui-waiting-change-hook' runs when a wait ends."
+  (when (assoc key a2ui-tools--external-waits)
+    (setq a2ui-tools--external-waits
+          (cl-remove key a2ui-tools--external-waits :key #'car :test #'equal))
+    (run-hooks 'a2ui-waiting-change-hook)))
+
 (defun a2ui-waiting ()
   "Return (SESSION . SURFACE-ID) for each agent waiting on the user.
-The newest wait comes first.  SURFACE-ID is nil for a wait on any
-surface."
-  (cl-loop for host in a2ui-tools--waiting
-           append (cl-loop for (surface-id _ live-p) in (a2ui-tools-host-waiters host)
-                           ;; A client that gave up is no longer waiting.
-                           when (or (null live-p) (funcall live-p))
-                           collect (cons (a2ui-tools-host-session host) surface-id))))
+These are a2ui_await_action calls and the waits of `a2ui-waiting-add',
+the newest first.  SURFACE-ID is nil for a wait on any surface."
+  (mapcar
+   #'cdr
+   (sort (append
+          (cl-loop for host in a2ui-tools--waiting
+                   append (cl-loop for (surface-id _ live-p start) in (a2ui-tools-host-waiters host)
+                                   ;; A client that gave up is no longer waiting.
+                                   when (or (null live-p) (funcall live-p))
+                                   collect (cons (or start 0)
+                                                 (cons (a2ui-tools-host-session host) surface-id))))
+          (cl-loop for (_ session surface-id start) in a2ui-tools--external-waits
+                   collect (cons start (cons session surface-id))))
+         ;; Stable, so waits started together keep their order.
+         (lambda (a b) (> (car a) (car b))))))
 
 (defvar a2ui-tools-caller-live-p nil
   "Function telling whether the caller of the tool now running still waits.
@@ -173,7 +205,7 @@ A waiting a2ui_await_action for that surface (or any surface) gets it
 first, then the host's DELIVER function; otherwise it is queued.
 Waiters whose caller has gone are dropped."
   (a2ui-tools--set-waiters
-   host (seq-filter (pcase-lambda (`(,_ ,_ ,live-p)) (or (null live-p) (funcall live-p)))
+   host (seq-filter (pcase-lambda (`(,_ ,_ ,live-p . ,_)) (or (null live-p) (funcall live-p)))
                     (a2ui-tools-host-waiters host)))
   (if-let* ((waiter (seq-find (lambda (w) (or (null (car w)) (equal (car w) surface-id)))
                               (a2ui-tools-host-waiters host))))
@@ -418,7 +450,8 @@ at once instead of waiting for a press that cannot come."
              (waiter (list surface-id
                            (lambda (text)
                              (unless done (setq done t) (funcall callback text)))
-                           a2ui-tools-caller-live-p))
+                           a2ui-tools-caller-live-p
+                           (float-time)))
              (timeout (min 600 (or (a2ui-number (gethash "timeoutSeconds" args))
                                    a2ui-tools-await-timeout))))
         (a2ui-tools--set-waiters host (cons waiter (a2ui-tools-host-waiters host)))
