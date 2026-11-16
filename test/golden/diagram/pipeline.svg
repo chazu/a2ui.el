@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+ "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<!-- Pages: 1 -->
+<svg width="152pt" height="188pt"
+ viewBox="0.00 0.00 152.00 188.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 184)">
+<!-- build -->
+<g id="node1" class="node">
+<title>build</title>
+<g id="a_node1"><a xlink:href="build" xlink:title="build">
+<ellipse fill="none" stroke="#202020" cx="76" cy="-162" rx="29.86" ry="18"/>
+<text xml:space="preserve" text-anchor="middle" x="76" y="-156.95" font-family="Times,serif" font-size="14.00" fill="#202020">build</text>
+</a>
+</g>
+</g>
+<!-- test -->
+<g id="node2" class="node">
+<title>test</title>
+<g id="a_node2"><a xlink:href="test" xlink:title="test">
+<ellipse fill="none" stroke="#202020" cx="76" cy="-90" rx="27" ry="18"/>
+<text xml:space="preserve" text-anchor="middle" x="76" y="-84.95" font-family="Times,serif" font-size="14.00" fill="#202020">test</text>
+</a>
+</g>
+</g>
+<!-- build&#45;&gt;test -->
+<g id="edge1" class="edge">
+<title>build&#45;&gt;test</title>
+<path fill="none" stroke="#636363" d="M76,-143.7C76,-136.41 76,-127.73 76,-119.54"/>
+<polygon fill="#636363" stroke="#636363" points="79.5,-119.62 76,-109.62 72.5,-119.62 79.5,-119.62"/>
+</g>
+<!-- deploy -->
+<g id="node3" class="node">
+<title>deploy</title>
+<g id="a_node3"><a xlink:href="deploy" xlink:title="deploy">
+<ellipse fill="none" stroke="#202020" cx="36" cy="-18" rx="36" ry="18"/>
+<text xml:space="preserve" text-anchor="middle" x="36" y="-12.95" font-family="Times,serif" font-size="14.00" fill="#202020">deploy</text>
+</a>
+</g>
+</g>
+<!-- test&#45;&gt;deploy -->
+<g id="edge2" class="edge">
+<title>test&#45;&gt;deploy</title>
+<path fill="none" stroke="#636363" d="M66.72,-72.76C62.09,-64.67 56.38,-54.66 51.13,-45.49"/>
+<polygon fill="#636363" stroke="#636363" points="54.25,-43.89 46.25,-36.95 48.18,-47.37 54.25,-43.89"/>
+</g>
+<!-- lint -->
+<g id="node4" class="node">
+<title>lint</title>
+<g id="a_node4"><a xlink:href="lint" xlink:title="lint">
+<ellipse fill="none" stroke="#202020" cx="117" cy="-18" rx="27" ry="18"/>
+<text xml:space="preserve" text-anchor="middle" x="117" y="-12.95" font-family="Times,serif" font-size="14.00" fill="#202020">lint</text>
+</a>
+</g>
+</g>
+<!-- test&#45;&gt;lint -->
+<g id="edge3" class="edge">
+<title>test&#45;&gt;lint</title>
+<path fill="none" stroke="#636363" d="M85.51,-72.76C90.37,-64.46 96.41,-54.15 101.89,-44.79"/>
+<polygon fill="#636363" stroke="#636363" points="104.74,-46.85 106.77,-36.45 98.7,-43.31 104.74,-46.85"/>
+</g>
+</g>
+</svg>
+<!-- areas
+((:id "build" :title "build" :shape
+      (poly
+       . [110 22 108 16 104 11 98 7 89 5 80 4 71 5 62 7 56 11 52 16 50
+	      22 52 28 56 33 62 37 71 39 80 40 89 39 98 37 104 33 108
+	      28]))
+ (:id "test" :title "test" :shape
+      (poly
+       . [107 94 106 88 102 83 96 79 88 77 80 76 72 77 64 79 58 83 54
+	      88 53 94 54 100 58 105 64 109 72 111 80 112 88 111 96
+	      109 102 105 106 100]))
+ (:id "deploy" :title "deploy" :shape
+      (poly
+       . [76 166 74 160 69 155 61 151 51 149 40 148 29 149 19 151 11
+	     155 6 160 4 166 6 172 11 177 19 181 29 183 40 184 51 183
+	     61 181 69 177 74 172]))
+ (:id "lint" :title "lint" :shape
+      (poly
+       . [148 166 147 160 143 155 137 151 129 149 121 148 113 149 105
+	      151 99 155 95 160 94 166 95 172 99 177 105 181 113 183
+	      121 184 129 183 137 181 143 177 147 172])))
+-->

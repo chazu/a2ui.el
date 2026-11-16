@@ -454,7 +454,7 @@ Completing the design (after host integrations):
 
 ## Charts, diagrams, schema interrupts, shared state and AG-UI tools
 
-Nov 15, 2026 · spec for the next stories. Schema interrupts (part 3) and the external waits of the groundwork are built; see [Built](#schema-interrupts-built). So are the AG-UI frontend tools (part 5); see [Built](#ag-ui-frontend-tools-built). So is the Chart (part 1), with the validators, `EXTRA` and JSON helpers of the groundwork; see [Built](#chart-built). So is the shared state (part 4), with the reserved paths of the groundwork; see [Built](#shared-state-built). The rest is not built yet.
+Nov 15, 2026 · spec for the next stories. Schema interrupts (part 3) and the external waits of the groundwork are built; see [Built](#schema-interrupts-built). So are the AG-UI frontend tools (part 5); see [Built](#ag-ui-frontend-tools-built). So is the Chart (part 1), with the validators, `EXTRA` and JSON helpers of the groundwork; see [Built](#chart-built). So is the Diagram (part 2), with the late errors of the groundwork; see [Built](#diagram-built). So is the shared state (part 4), with the reserved paths of the groundwork; see [Built](#shared-state-built). All five parts are built.
 
 This section specifies five additions. Later stories implement exactly what it says. Each part gives the JSON shapes, what is supported and what is refused, the error the agent receives, and the limits and fallbacks. Where it disagrees with an earlier section, this section wins.
 
@@ -904,6 +904,48 @@ Warnings on a zero exit are ignored.
 
 - **Tool hosts** (`a2ui-tools.el`): an error envelope that arrives while no tool call is collecting errors is added to the host's `failed` entry for its surface. Then `a2ui_await_action` on that surface returns `{"status": "invalid", ...}` at once, and a pending one is answered with it. `save_a2ui` also refuses that surface. These errors are not passed to DELIVER, so the user's chat isn't interrupted.
 - **AG-UI** (`a2ui-agui.el`): such an error is attributed to the latest `render_a2ui` (or `update_a2ui`) call that touched its surface. If that call is unanswered, the error goes into its `{"status": "failed", ...}` answer. If the run has already finished and retries remain (`a2ui-agui-render-retries`), the follow-up run starts at once, as after a failed render.
+
+#### Diagram: built
+
+Nov 15, 2026. Built as specified above, with the late errors of the groundwork. The engine is `a2ui-diagram.el`: validation, the `dot` runner with its queue and cache, map parsing and SVG sizing. The component is in `a2ui-emacs.el` (section "Diagram"), as Chart's is. Where the spec left a choice open, or the code differs:
+
+- **Validation.**
+  - Each message starts with its line: `line 3: Graphviz attribute "image" is not allowed: ...`. The name is quoted as the source writes it.
+  - `href`, `url` or `target` followed by `=` inside an HTML string is refused as a link too, with the link message. An HTML table cell's `HREF` would otherwise give the map an area whose `href` is not a node.
+  - `a2ui-diagram-get` runs the same check before it starts `dot`. A caller that skips the component's check still cannot run a refused source.
+  - The validator reports `language` at `/components/N/language` and source problems at `/components/N/source`. A bound source that fails the check shows the messages in `a2ui-error` above the source, and `dot` does not run.
+- **The process.**
+  - `dot` writes its outputs to files, so its process buffer holds only stderr. There is no separate `:stderr` pipe, whose output can arrive after the process's sentinel has run.
+  - `GV_FILE_PATH` is unset by a bare `"GV_FILE_PATH"` entry in `process-environment`, Emacs's notation for an unset variable. Any `SERVER_NAME` already there is replaced.
+  - A `make-process` failure is cached as `dot could not run: ...`. Too much SVG is `dot's SVG is N bytes; at most M; simplify the graph`.
+  - `a2ui-diagram-max-processes` (2) and `a2ui-diagram-cache-size` (50) are options. A job keeps one callback per waiter; the component's waiter is its surface, so two Diagrams of the same graph refresh it once.
+  - A missing `dot` is not cached with the drawings. Only the `executable-find` result is kept, for 60 s, keyed by `a2ui-diagram-dot-program`.
+  - PT is `:height` / 10 only when the `default` face's height is an integer of at least 50. Batch Emacs has none, so `dot` keeps its own size there.
+- **The map.** Areas are kept when they have an `href`. Only nodes have one, since agents cannot set links and `-NURL=\N` sets one per node. Areas are not filtered by their `id`, which a node's own `id` attribute changes. A focused `rect` is outlined as a four-point polygon and a `circle` as a 24-point one. The 2 px stroke is converted to viewBox units.
+- **Showing it.** The default width is the natural width, at most `a2ui-emacs--chart-default-width`. Such a Diagram is redrawn when its window's width changes, as a Chart is. Images are kept by SVG, size and focus, so moving focus back does not make a new one. A theme change refreshes surfaces that have shown a Diagram. Their theme arguments change, so `dot` runs again.
+- **Fallback.** While `dot` runs, the source shows with `Drawing diagram…` below it. Nodes are listed by name (the area's `href`), with the tooltip as `help-echo`.
+- **Errors reported again.** `a2ui--report-error` reports each error once per surface, for good. A Diagram reports each of its errors once per component object. When the agent sends the same broken Diagram again, the error is cleared from the surface's list and reported again, so the new render fails as well.
+- **Late errors, tool hosts.** `a2ui-tools--late-error` adds the error to the surface's `failed` entry and answers awaits on that surface with `a2ui-tools--failed-result`, the result `a2ui_await_action` gives for a failed surface. The error is still echoed. An error about no surface, or about an unknown one, is only echoed. A new render or update of the surface clears its `failed` entry as before.
+- **Late errors, AG-UI.** The agent's `surface-calls` slot maps each surface to the latest `render_a2ui` call that touched it, or `update_a2ui` call naming it. A late error is added once to that call's `:errors` when the call is unanswered. When the run has finished, `a2ui-agui--late-retry` counts a retry and starts the follow-up run, or sets `continue` if the stream is still open. When the run is still going, `RUN_FINISHED` sends it as for any failed render. An answered call, such as an `update_a2ui` run in Emacs, gets the error in the status line only.
+- **Tests.**
+  - `test/a2ui-diagram-test.el` covers:
+    - every refused attribute, shape and `<IMG>`, the language and the size limit;
+    - tokenizer edge cases: comments, `#` lines, quoted and joined names, escaped quotes, HTML labels, and line numbers;
+    - the command line and environment, and the theme arguments;
+    - map parsing and scaling, and SVG sizing with the focus outline;
+    - fake `dot` scripts for the sandbox (the directory, `SERVER_NAME`, no `GV_FILE_PATH`, the directory deleted), failure, timeout, oversized output, the cache and its LRU, and the queue;
+    - a missing binary;
+    - live runs of the real `dot`: two nodes whose areas lie within the viewBox, and a golden SVG and map (`test/golden/diagram/pipeline.svg`), compared only against Graphviz 15.0.0.
+  - `test/a2ui-emacs-test.el` covers:
+    - refusal through `render_a2ui` and of a bound source, before `dot` runs;
+    - the image, its map and a node click;
+    - the keys;
+    - the fallback, with and without an action, and while `dot` runs;
+    - a missing `dot`;
+    - a `dot` failure reported late, once, and again for a resent component;
+    - the digest.
+  - `test/a2ui-hosts-test.el` and `test/a2ui-agui-test.el` cover late errors in each transport.
+  - Diagram has no `fixtures/catalog/` snapshot, since what it shows depends on an asynchronous `dot`.
 
 ### 3. Schema interrupts
 
