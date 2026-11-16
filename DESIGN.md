@@ -804,6 +804,42 @@ Nov 16, 2026. On Emacs 32, where canvas images exist, a dense Chart is drawn as 
 - **Tests.** `test/a2ui-emacs-test.el` stubs `a2ui-emacs-chart-canvas-p` and `a2ui-emacs--canvas-refresh` (`a2ui-emacs-test--with-canvas`). It checks a 3,000-point hybrid's label and spec, the `auto` rule at 500 points and with `canvas` and `svg`, 12,000 points with and without canvas, no refresh when re-rendered with the same input, a click on the canvas and on the frame, keys with the ring painted and put back, a theme switch, and the width clamp. One test calls the real `canvas-refresh` and is skipped where it does not exist. C6 tests run on a fake clock (`a2ui-emacs-test--with-clock`: `a2ui-chart--now` bound, `a2ui-emacs--chart-schedule` and `a2ui-emacs--image-flush` recorded, and `a2ui-emacs-test--advance` firing due timers in order): 50 appends at 10 ms make at most 16 builds and draw the last row, a 3-row chart in `auto` turns hybrid on the second timer build and stays one, the 80% hysteresis, a live marks-only update keeps the label and refreshes once, a tick change makes a new label and flushes the old frame, no map while rows stream and one 0.5 s after, an unrelated data write builds nothing, and the SVG path flushes the image it replaces.
 - **Pixel sparklines (C10).** `a2ui-emacs-sparkline-style` is `text` by default, and then nothing changes. With `pixels` and `a2ui-emacs-canvas-p` (display images, the `canvas` image type and `canvas-refresh`; no SVG needed), a Sparkline and a Table `sparkline` cell are a canvas one character tall (`default-font-height`) and a character wide per value, at least 8 (`default-font-width`). The line is 1 px in the tone's theme colour, or `:fg`, over `:bg`; each value sits in the middle of its share of the width, nulls are gaps, and a lone value is a dot (`a2ui-emacs-sparkline-paint`). State is per surface and key in `a2ui-emacs--sparklines` (a Table cell's key is `TABLE/spark/ROW/COLUMN`): the raster, the spec and the label are kept while the size is the same, so new values or colours repaint and refresh the canvas under the same label. The label is the spec's serial padded with dots to the column count, so it lines up as text would and a new spec is new text. Its `help-echo` is a function that reads the values last drawn: first, last, min and max. A selected Table row keeps the image. Theme changes refresh these surfaces too. Tests stub `a2ui-emacs-canvas-p`, `a2ui-emacs--canvas-refresh`, `a2ui-emacs--sparkline-cell` and `a2ui-emacs--sparkline-colours` (`a2ui-emacs-test--with-sparklines`): the pixels of a 5-value case, one spec kept across updates, a new one for a wider series, the tone, the text fallbacks, and a 50-row table whose text does not change over three updates.
 
+**Live benchmark (C7).** `examples/live-canvas-chart.el` (`M-x a2ui-example-live-canvas-chart`) feeds three Charts through `a2ui-set` from a 30 Hz timer: a 1,000-point line that slides 4 samples a tick, a 5,000-point scatter that moves 250 of its points a tick, and a 120-sample area that slides 1. Each is 640 pixels wide (320 high, the area 100) with a fixed y domain. The header line shows, for the last second, each chart's fps and whether it was drawn as a hybrid or SVG, and the milliseconds per render of the surface of five stages: the data write (`a2ui-set`), the vui render, the scene (`a2ui-chart-scene`), the paint (`a2ui-chart-paint`) and the refresh (`a2ui-emacs--canvas-refresh`). Advice times each stage without the stages inside it, so the render is what is left after the scenes, paints and refreshes it runs, and the five add up. After `a2ui-live-canvas-chart-seconds` (30) the feed stops and `*a2ui live canvas report*` gives the same costs per chart since the start, with the Emacs version, window system, `frame-scale-factor` and whether the code is native. On Emacs 29–31 the charts stay SVG, at most 4 times a second.
+
+`benchmarks/a2ui-raster-bench.el` gains `a2ui-raster-bench-live`, which `a2ui-raster-bench-main` also runs. It times the stages batch Emacs can time, for each of the example's charts drawn alone, and then runs the example for 20 ticks with canvas stubbed in, every tick drawn, and prints its report. `test/a2ui-examples-test.el` runs the example with canvas stubbed in (three hybrids, the data at full size, every stage of every chart timed, the header and the report) and stubbed out (three SVG charts, no refresh).
+
+Stage costs in ms per build of one chart: byte code, Emacs 31.1 in batch, Apple Silicon, 640 × 320 (a canvas of about 573 × 249), Nov 16, 2026. The 5,000-point line draws 1,751 marks after downsampling. The NS columns are the example's report on an Emacs 32 GUI build.
+
+| Stage | 1k line | 5k line | 1k scatter | 5k scatter | NS GUI, 1k line | NS GUI, 5k scatter |
+| --- | --- | --- | --- | --- | --- | --- |
+| write (`a2ui-set`) | 0.00 | 0.00 | 0.00 | 0.00 | pending the user's run | pending the user's run |
+| input check (`a2ui-json-equal` of equal rows, the worst case) | 0.28 | 1.42 | 0.29 | 1.42 | (in render) | (in render) |
+| input copy (`a2ui-json-copy`) | 0.26 | 1.24 | 0.23 | 1.17 | (in render) | (in render) |
+| scene, lazy tooltips | 5.8 | 20.3 | 7.6 | 45.2 | pending the user's run | pending the user's run |
+| frame SVG string | 0.05 | 0.06 | 0.05 | 0.06 | (in render) | (in render) |
+| paint | 3.6 | 7.8 | 1.8 | 7.0 | pending the user's run | pending the user's run |
+| hover map (only once idle) | 1.2 | 2.3 | 1.2 | 2.2 | not timed | not timed |
+| `canvas-refresh` | not in batch | not in batch | not in batch | not in batch | pending the user's run | pending the user's run |
+
+The example as a whole, per render of its surface of three charts, fed at 30 Hz:
+
+| | Batch, canvas stubbed in, every tick drawn | NS GUI |
+| --- | --- | --- |
+| render, less the scenes, paints and refreshes | 10.9 ms | pending the user's run |
+| scene + paint: line, scatter, area | 6.9 + 3.7, 43 + 7.1, 1.0 + 0.6 ms | pending the user's run |
+| refresh, all three | a stub | pending the user's run |
+| frames a second | 13.7, bound by the CPU (about 73 ms a render) | pending the user's run |
+
+This agrees with the stages timed alone. Batch cannot show the real `canvas-refresh`, the redisplay that follows it, or the frame rate on screen; those, and the NS columns, wait for a run of the example on the user's Emacs 32 NS build. No GUI number has been measured here.
+
+**Deciding C11 and a scene fast path.** With the budget at 33 ms a frame (30 fps), read the report of an NS run for each chart that shows under 27 fps:
+- Its pixel cost is paint + refresh: the work a native module (C11) would do in C, writing straight into the canvas and refreshing with RELOAD-DATA nil, which also skips the copy of the vector that refresh does now. Its scene cost is scene + input copy, which a scene fast path would cut (keep the records between frames, map only the scales again, and replace the deep copy with a data-model version counter; canvas.md §8).
+- **C11 is warranted** only when the pixel cost is the larger of the two and the frame without it fits: the frame's total less the pixel cost is under 33 ms.
+- **A scene fast path is warranted** when the scene cost is the larger, or when the frame's total less the pixel cost is still over 33 ms, since then C11 alone cannot reach 30 fps.
+- When both are needed, the scene fast path comes first, as it is the larger.
+
+What the batch numbers already say: the pixel stage is never what misses 30 fps. Paint is at most 7.8 ms at 5,000 points, while the scene is 20 ms for the 5,000-point line and 45 ms for the 5,000-point scatter. The scatter misses 30 fps even with free pixels, so C11 would not rescue it. At 1,000 points a chart's scene, paint and copy take about 10 ms and fit. So on batch evidence C11 stays deferred, and a scene fast path is the follow-up for live charts above about 2,000 points, as canvas.md §8 predicted. Two things in the NS run could change that: a `canvas-refresh` that costs more than the scene at 640 × 320, which would make the pixel cost the larger and argue for C11, or redisplay costs large enough that neither fix reaches 30 fps, which would call for a lower `a2ui-chart-canvas-max-fps` instead.
+
 #### Heatmap: built
 
 Nov 16, 2026. Ticket C9 of [docs/design/canvas.md](docs/design/canvas.md), built as §3.2 there specifies. The library is in `a2ui-chart.el` ("Frames" and "Heatmaps"), and the component in `a2ui-emacs.el` (section "Heatmap"), after Chart's. Where the spec left a choice open, or the code differs:

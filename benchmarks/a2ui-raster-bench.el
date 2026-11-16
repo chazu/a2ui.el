@@ -160,10 +160,195 @@ One more run first warms up."
     (a2ui-raster-bench--time "to-ppm" 5
       (a2ui-raster-to-ppm r))))
 
+;;;; Live charts (canvas C7)
+
+;; The stages of a live hybrid Chart that batch Emacs can time, for
+;; the charts of examples/live-canvas-chart.el: a line and a scatter
+;; at 1,000 and 5,000 points and the 120-sample area, 640x320 (the
+;; area 640x100), each chart drawn on its own:
+;;
+;;   write    `a2ui-set' of the rows, with nothing watching
+;;   equal    `a2ui-json-equal' of the rows with an equal copy, the
+;;            worst case of the input check of every render
+;;   copy     `a2ui-json-copy' of the rows, which a build keeps
+;;   scene    `a2ui-chart-scene' with :canvas and lazy tooltips
+;;   frame    the frame SVG as a string
+;;   paint    `a2ui-chart-paint' into the canvas raster
+;;   hover    `a2ui-chart-hover-map', made only once a chart is idle
+;;
+;; Then the example itself runs for 20 ticks with canvas stubbed in,
+;; its renders forced after each tick, and prints its own stage costs
+;; (`a2ui-live-canvas-chart-report-text').  Its render is the vui
+;; render without the scenes, paints and refreshes; its refresh is a
+;; stub.  What batch cannot time is the real `canvas-refresh' and
+;; redisplay: they need the Emacs 32 GUI run of the example.
+;;
+;;   eldev -p exec -l benchmarks/a2ui-raster-bench.el '(a2ui-raster-bench-live)'
+;;
+;; Reference machine, as above, ms per build of one chart:
+;;
+;;                    1k line  5k line  1k scatter  5k scatter  120 area
+;;   write              0.00     0.00     0.00        0.00       0.00
+;;   equal              0.28     1.42     0.29        1.42       0.04
+;;   copy               0.26     1.24     0.23        1.17       0.03
+;;   scene              5.8     20.3      7.6        45.2        0.9
+;;   frame              0.05     0.06     0.05        0.06       0.01
+;;   paint              3.6      7.8      1.8         7.0        0.65
+;;   hover              1.2      2.3      1.2         2.2        0.23
+;;
+;; and the example: 10.9 ms of render a tick besides the charts' own
+;; stages, 13.7 renders a second.  DESIGN.md (Chart: canvas) has the
+;; table and what it decides.
+
+(defun a2ui-raster-bench--examples ()
+  "Return the examples directory, from this file or the project root."
+  (expand-file-name "examples/"
+                    (if-let* ((file (or load-file-name buffer-file-name)))
+                        (expand-file-name ".." (file-name-directory file))
+                      (or (locate-dominating-file default-directory "Eldev") default-directory))))
+
+(declare-function a2ui-live-canvas-chart--components "live-canvas-chart")
+(declare-function a2ui-live-canvas-chart--run "live-canvas-chart")
+(declare-function a2ui-live-canvas-chart--line-row "live-canvas-chart" (run i))
+(declare-function a2ui-live-canvas-chart--area-row "live-canvas-chart" (run i))
+(declare-function a2ui-live-canvas-chart--scatter-row "live-canvas-chart" (run k))
+(declare-function a2ui-live-canvas-chart-start "live-canvas-chart" (&optional session))
+(declare-function a2ui-live-canvas-chart-tick "live-canvas-chart" (run))
+(declare-function a2ui-live-canvas-chart--stop "live-canvas-chart" (run))
+(declare-function a2ui-live-canvas-chart-report-text "live-canvas-chart" (run))
+(declare-function a2ui-live-canvas-chart-restart-totals "live-canvas-chart" (run))
+(declare-function a2ui-live-canvas-chart-run-buffer "live-canvas-chart" (run))
+(declare-function vui-flush-sync "vui")
+(defvar a2ui-live-canvas-chart-hz)
+(defvar a2ui-live-canvas-chart-seconds)
+(defvar a2ui-chart-renderer)
+(defvar a2ui-chart-canvas-max-fps)
+(defvar vui-render-delay)
+
+(defun a2ui-raster-bench--load-live ()
+  "Load the charts and the live canvas example, all byte-compiled."
+  (require 'a2ui)
+  (load (expand-file-name "live-canvas-chart.el" (a2ui-raster-bench--examples)) nil t)
+  (let ((byte-compile-warnings nil))
+    (mapatoms
+     (lambda (sym)
+       (when (and (fboundp sym)
+                  (string-prefix-p "a2ui-" (symbol-name sym))
+                  (not (macrop sym))
+                  (not (autoloadp (symbol-function sym)))
+                  (not (advice--p (symbol-function sym)))
+                  (not (compiled-function-p (indirect-function sym))))
+         (byte-compile sym))))))
+
+(defun a2ui-raster-bench--live-spec (id)
+  "Return the spec of the example's Chart ID."
+  (gethash "spec" (seq-find (lambda (c) (equal (gethash "id" c) id))
+                            (a2ui-live-canvas-chart--components))))
+
+(defun a2ui-raster-bench--live-rows (kind n)
+  "Return N rows of the example's KIND of chart: `line', `scatter' or `area'."
+  (let ((run (a2ui-live-canvas-chart--run)))
+    (vconcat (cl-loop for i below n
+                      collect (pcase kind
+                                ('line (a2ui-live-canvas-chart--line-row run i))
+                                ('area (a2ui-live-canvas-chart--area-row run i))
+                                (_ (a2ui-live-canvas-chart--scatter-row run i)))))))
+
+(defun a2ui-raster-bench--live-case (label kind n height)
+  "Time the stages of the example's KIND of chart over N rows, HEIGHT high.
+LABEL names the case."
+  (let* ((spec (a2ui-raster-bench--live-spec (symbol-name kind)))
+         (rows (a2ui-raster-bench--live-rows kind n))
+         (same (a2ui-json-copy rows))
+         (theme (a2ui-chart-theme))
+         (session (a2ui-session-create :name "bench"))
+         (surface (progn
+                    (a2ui-apply-message
+                     session (a2ui-obj "version" "v0.9" "createSurface"
+                                       (a2ui-obj "surfaceId" "s" "catalogId" a2ui-emacs-catalog-id)))
+                    (a2ui-session-surface session "s")))
+         (make (lambda ()
+                 (a2ui-chart-scene spec rows 640 height theme
+                                   :title label :font-size 11 :canvas t :strip-min 18
+                                   :max-marks a2ui-chart-max-raster-marks :lazy-tooltips t)))
+         (scene (funcall make))
+         (canvas (plist-get scene :canvas))
+         (raster (a2ui-raster-create (- (nth 2 canvas) (nth 0 canvas))
+                                     (- (nth 3 canvas) (nth 1 canvas)))))
+    (princ (format "%s (%d hotspots, canvas %dx%d)\n" label (length (plist-get scene :hotspots))
+                   (a2ui-raster-width raster) (a2ui-raster-height raster)))
+    (a2ui-raster-bench--time "write (a2ui-set)" 50
+      (a2ui-set surface "/rows" rows))
+    (a2ui-raster-bench--time "equal (a2ui-json-equal, worst case)" 10
+      (a2ui-json-equal rows same))
+    (a2ui-raster-bench--time "copy (a2ui-json-copy)" 10
+      (a2ui-json-copy rows))
+    (a2ui-raster-bench--time "scene (lazy tooltips)" 10
+      (funcall make))
+    (a2ui-raster-bench--time "frame SVG string" 10
+      (a2ui-chart-svg-string (a2ui-chart-frame-svg scene)))
+    (a2ui-raster-bench--time "paint" 10
+      (a2ui-chart-paint scene raster))
+    (a2ui-raster-bench--time "hover map (idle only)" 5
+      (a2ui-chart-hover-map scene a2ui-chart-canvas-hover-cell a2ui-chart-max-marks))))
+
+(defun a2ui-raster-bench--live-example (ticks)
+  "Run the live canvas example for TICKS ticks with canvas stubbed in.
+Every tick is drawn: each chart is a hybrid, 640 wide, the throttle
+is off and the render is forced after the tick.  Print the example's report."
+  (let ((a2ui-live-canvas-chart-hz nil)
+        (a2ui-live-canvas-chart-seconds nil)
+        (a2ui-chart-renderer 'canvas)
+        (a2ui-chart-canvas-max-fps 1e9)
+        (session (a2ui-session-create :name "bench"))
+        (run nil))
+    (cl-letf (((symbol-function 'a2ui-emacs-chart-graphical-p) #'always)
+              ((symbol-function 'a2ui-emacs-chart-canvas-p) #'always)
+              ((symbol-function 'a2ui-emacs--canvas-refresh) #'ignore)
+              ((symbol-function 'a2ui-emacs--image-flush) #'ignore)
+              ;; No window to fit: batch windows are a few pixels wide,
+              ;; which would clamp the charts; they are 640 wide.
+              ((symbol-function 'a2ui-emacs--chart-room) #'ignore))
+      (a2ui-vui-attach session)
+      (unwind-protect
+          (progn
+            (setq run (a2ui-live-canvas-chart-start session))
+            (let ((tick (lambda ()
+                          (a2ui-live-canvas-chart-tick run)
+                          (with-current-buffer (a2ui-live-canvas-chart-run-buffer run)
+                            (vui-flush-sync)))))
+              ;; Warm up: the first renders make the rasters and frames.
+              (dotimes (_ 3) (funcall tick))
+              (garbage-collect)
+              (a2ui-live-canvas-chart-restart-totals run)
+              (dotimes (_ ticks) (funcall tick)))
+            (a2ui-live-canvas-chart--stop run)
+            (princ (a2ui-live-canvas-chart-report-text run)))
+        (when run
+          (a2ui-live-canvas-chart--stop run)
+          (kill-buffer (a2ui-live-canvas-chart-run-buffer run)))))))
+
+(defun a2ui-raster-bench-live ()
+  "Time the batch-measurable stages of live hybrid charts, and print them."
+  (a2ui-raster-bench--load-live)
+  (let ((gc-cons-threshold (* 64 1024 1024)))
+    (princ (format "\nLive chart stages, 640 wide, %s\n"
+                   (if (compiled-function-p (symbol-function 'a2ui-chart-scene))
+                       "byte code" "INTERPRETED")))
+    (a2ui-raster-bench--live-case "1,000-point line" 'line 1000 320)
+    (a2ui-raster-bench--live-case "5,000-point line" 'line 5000 320)
+    (a2ui-raster-bench--live-case "1,000-point scatter" 'scatter 1000 320)
+    (a2ui-raster-bench--live-case "5,000-point scatter" 'scatter 5000 320)
+    (a2ui-raster-bench--live-case "120-sample area" 'area 120 100)
+    (princ "\nThe example, 20 ticks, canvas stubbed in, refresh a stub\n\n")
+    (a2ui-raster-bench--live-example 20)))
+
 (defun a2ui-raster-bench-main ()
-  "Compile the raster functions and run the benchmarks."
+  "Compile the raster functions and run the benchmarks.
+The live chart stages follow the raster ones; see `a2ui-raster-bench-live'."
   (a2ui-raster-bench--compile)
-  (a2ui-raster-bench-run))
+  (a2ui-raster-bench-run)
+  (a2ui-raster-bench-live))
 
 (provide 'a2ui-raster-bench)
 ;;; a2ui-raster-bench.el ends here
