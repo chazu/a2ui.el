@@ -778,6 +778,7 @@ Nov 15, 2026. Built as specified above. The renderer is `a2ui-chart.el`; the com
 - **Themes.** `enable-theme-functions` and `disable-theme-functions` clear the palette cache and refresh every surface that has drawn a chart.
 - **Example.** `examples/live-chart.el` is a scripted load test. It appends one row per pod per sample to two Charts, and answers `inspect` with what it knows about the datum.
 - **Tests.** `test/a2ui-emacs-test.el` covers: spec and literal-data errors returned by `render_a2ui`; bound-data errors reported once; the throttle with a fake clock and timer, through a burst of 50 `updateDataModel` appends; a write elsewhere not rebuilding; the image, its map and a click sending `context.datum`; keyboard focus and RET; focus cleared by shorter data; hit-testing; the fallback with `display-images-p` or `image-type-available-p` stubbed, and the row limit; resizing; and the catalog and digest. `test/a2ui-core-test.el` covers validators, `EXTRA` and the JSON helpers. `test/fixtures/catalog/Chart.jsonl` is a golden snapshot of the fallback, and `test/a2ui-examples-test.el` drives the example. The digest grew by about 125 tokens, to about 1,300.
+- **Further design.** Canvas images for charts on Emacs 32: [docs/design/canvas.md](docs/design/canvas.md).
 
 ### 2. Diagram
 
