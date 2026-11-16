@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-11-15)
 
 - An AG-UI agent's shared state is mirrored read-only at `/agui/state` in each of its surfaces, so a Table, Chart, Sparkline or list bound there follows `STATE_SNAPSHOT` and `STATE_DELTA` live. The agent can't write `/agui` (its updates there are refused with a `VALIDATION_FAILED` saying why), inputs can't bind there, and you can't edit it. It is left out of the data model sent with actions and of saved UIs. Views showing nothing of the state aren't rendered again when it changes.
 - `M-x a2ui-agui-show-state` shows an agent's state as a read-only surface: a foldable section per object, a table per array of objects, a sparkline per array of numbers, text for the rest. It rebuilds at most every `a2ui-agui-state-refresh-seconds` (0.5), always ending on the latest state, and shows at most 1000 components and 500 rows per table. `a2ui-agui-auto-show-state` opens it on an agent's first state event.
