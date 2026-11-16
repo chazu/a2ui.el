@@ -347,13 +347,15 @@ wide, 0.8 of it above the baseline and 0.2 below."
   '((?. . "#000000") (?# . "#000001") (?o . "#000002"))
   "Picture characters and the colours they stand for in painter tests.")
 
-(defun a2ui-chart-test--paint (nodes)
+(defun a2ui-chart-test--paint (nodes &optional scale)
   "Paint mark NODES on an 8 by 8 canvas at (10, 20); return its picture.
-The background is \".\"; \"#\" and \"o\" are inks, as in
-`a2ui-chart-test--paint-inks'.  The picture is one string per row."
-  (let* ((scene (list :canvas '(10 20 18 28) :bg "#000000" :fg "#000001"
+At SCALE 2 the canvas is 4 by 4 chart pixels, painted at 2 canvas
+pixels each.  The background is \".\"; \"#\" and \"o\" are inks, as
+in `a2ui-chart-test--paint-inks'.  The picture is one string per row."
+  (let* ((size (/ 8 (or scale 1)))
+         (scene (list :canvas (list 10 20 (+ 10 size) (+ 20 size)) :bg "#000000" :fg "#000001"
                       :mark-nodes nodes :hotspots nil))
-         (r (a2ui-chart-test--painted scene)))
+         (r (a2ui-chart-paint scene (a2ui-raster-create 8 8) scale)))
     (cl-loop for y below 8
              collect (cl-loop for x below 8
                               for v = (logand #xFFFFFF (aref (a2ui-raster-pixels r) (+ x (* y 8))))
@@ -438,6 +440,85 @@ The background is \".\"; \"#\" and \"o\" are inks, as in
     (should (equal (a2ui-raster-pixels r)
                    (vector (a2ui-raster-colour "#ffffff" 0.5 "#204060")
                            (a2ui-raster-colour "#204060"))))))
+
+(ert-deftest a2ui-chart-paint-scale ()
+  ;; At scale 2 (a HiDPI canvas) every coordinate, width and radius
+  ;; is doubled: areas cover twice the pixels each way, a 1 pixel line
+  ;; is 2 wide, and a circle of radius 1.2 is a disc of radius 2.
+  (should (equal (a2ui-chart-test--paint
+                  (list (a2ui-chart--node 'rect (list 'x 10.5 'y 20 'width 1 'height 1.5
+                                                      'fill (a2ui-chart-test--ink ?#)))
+                        (a2ui-chart--line 10 23 14 23 (a2ui-chart-test--ink ?o)))
+                  2)
+                 '(".##....."
+                   ".##....."
+                   ".##....."
+                   "........"
+                   "........"
+                   "oooooooo"
+                   "oooooooo"
+                   "........")))
+  (should (equal (a2ui-chart-test--paint
+                  (list (a2ui-chart--node 'circle (list 'cx 12 'cy 22 'r 1.2))
+                        (a2ui-chart--node 'path (list 'd "M10,20 L10,21" 'fill "none"
+                                                      'stroke (a2ui-chart-test--ink ?o))))
+                  2)
+                 ;; The 2 pixel line is centred on x = 0, as in SVG.
+                 '("o......."
+                   "o......."
+                   "o..###.."
+                   "..#####."
+                   "..#####."
+                   "..#####."
+                   "...###.."
+                   "........")))
+  ;; Clips scale too.
+  (should (equal (a2ui-chart-test--paint
+                  (list (a2ui-chart--node 'clipPath '(id "c")
+                                          (a2ui-chart--node 'rect '(x 11 y 21 width 2 height 1)))
+                        (a2ui-chart--node 'g '(clip-path "url(#c)")
+                                          (a2ui-chart--node 'rect (list 'x 0 'y 0 'width 100 'height 100
+                                                                        'fill (a2ui-chart-test--ink ?#)))))
+                  2)
+                 '("........"
+                   "........"
+                   "..####.."
+                   "..####.."
+                   "........"
+                   "........"
+                   "........"
+                   "........")))
+  ;; Scale 1 is the default, and a scale must be a positive integer.
+  (let ((nodes (list (a2ui-chart--node 'circle (list 'cx 13.5 'cy 23.5 'r 2)))))
+    (should (equal (a2ui-chart-test--paint nodes 1) (a2ui-chart-test--paint nodes))))
+  (dolist (bad '(0 1.5 -2))
+    (should-error (a2ui-chart-paint (list :canvas '(0 0 2 2) :bg "#000000" :fg "#000001")
+                                    (a2ui-raster-create 4 4) bad)
+                  :type 'a2ui-chart-error)))
+
+(ert-deftest a2ui-chart-paint-focus-scale ()
+  ;; At scale 2 the ring is drawn, saved and restored in canvas pixels.
+  (let* ((golden (assoc "bar" a2ui-chart-test--goldens))
+         (scene (a2ui-chart-test--hybrid (nth 1 golden) (nth 2 golden)))
+         (canvas (plist-get scene :canvas))
+         (raster (a2ui-chart-paint scene (a2ui-raster-create (* 2 (- (nth 2 canvas) (nth 0 canvas)))
+                                                             (* 2 (- (nth 3 canvas) (nth 1 canvas))))
+                                   2))
+         (w (a2ui-raster-width raster))
+         (before (copy-sequence (a2ui-raster-pixels raster)))
+         (focus (a2ui-raster-colour (plist-get scene :focus-colour)))
+         (shape (plist-get (nth 1 (plist-get scene :hotspots)) :shape))
+         (x0 (* 2 (- (car (cadr shape)) (nth 0 canvas))))
+         (y0 (* 2 (- (cdr (cadr shape)) (nth 1 canvas))))
+         (pixel (lambda (x y) (aref (a2ui-raster-pixels raster) (+ x (* y w)))))
+         (saved (a2ui-chart-paint-focus scene raster 1 nil 2)))
+    ;; Four pixels above the bar's top edge, and none inside it.
+    (dolist (dy '(-4 -3 -2 -1))
+      (should (= focus (funcall pixel (+ x0 10) (+ y0 dy)))))
+    (should-not (= focus (funcall pixel (+ x0 10) y0)))
+    (should-not (= focus (funcall pixel (+ x0 10) (- y0 5))))
+    (should-not (a2ui-chart-paint-focus scene raster nil saved 2))
+    (should (equal (a2ui-raster-pixels raster) before))))
 
 (ert-deftest a2ui-chart-paint-rejects-unknown-nodes ()
   ;; Anything outside the vocabulary signals rather than vanishing.

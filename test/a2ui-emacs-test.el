@@ -736,6 +736,184 @@ SPEC is (SESSION BUFFER SURFACE), as for `a2ui-emacs-test--with-chart'.
         (should-not fit1)
         (should fit2)))))
 
+;;;;; HiDPI supersampling
+
+(defvar a2ui-emacs-test--probes 0
+  "How many times the canvas :scale probe ran, while stubbed.")
+
+(defvar native-comp-enable-subr-trampolines)
+
+(defmacro a2ui-emacs-test--with-hidpi (factor keeps &rest body)
+  "Run BODY with `frame-scale-factor' FACTOR and the :scale probe saying KEEPS.
+The probe cache starts empty and `a2ui-emacs-test--probes' counts
+the probes.  Primitives are stubbed without native trampolines,
+which byte code does not need and which fail to build on some hosts."
+  (declare (indent 2))
+  `(let ((a2ui-emacs--canvas-scale-probes nil)
+         (a2ui-emacs-test--probes 0)
+         (native-comp-enable-subr-trampolines nil))
+     (cl-letf (((symbol-function 'frame-scale-factor) (lambda (&optional _) ,factor))
+               ((symbol-function 'a2ui-emacs--canvas-scale-probe)
+                (lambda () (cl-incf a2ui-emacs-test--probes) ,keeps)))
+       ,@body)))
+
+(defun a2ui-emacs-test--canvas-output (surface buffer)
+  "Return what SURFACE's hybrid Chart in BUFFER shows, comparable across runs.
+That is the canvas spec without its :id and :data, the raster's size
+and pixels, the frame SVG, and the label with the spec's id taken out."
+  (a2ui-vui-test--settle buffer)
+  (let* ((state (a2ui-emacs-test--chart-state surface))
+         (spec (a2ui-emacs--chart-canvas-spec state))
+         (raster (a2ui-emacs--chart-raster state)))
+    (list (cl-loop for (k v) on (cdr spec) by #'cddr
+                   unless (memq k '(:id :data)) append (list k v))
+          (a2ui-raster-width raster) (a2ui-raster-height raster)
+          (copy-sequence (a2ui-raster-pixels raster))
+          (a2ui-emacs--chart-frame-svg state)
+          (replace-regexp-in-string (regexp-quote (symbol-name (plist-get (cdr spec) :id))) "ID"
+                                    (substring-no-properties (a2ui-emacs--chart-label state))))))
+
+(ert-deftest a2ui-emacs-chart-canvas-hidpi ()
+  ;; Where a logical pixel is 2 device pixels and canvases keep
+  ;; :scale, the canvas is twice the size, shown at :scale 0.5; the
+  ;; hover map and clicks stay in logical pixels.
+  (a2ui-emacs-test--with-canvas (session buffer surface)
+    (a2ui-emacs-test--with-hidpi 2.0 t
+      (setq a2ui-chart-renderer 'canvas)
+      (a2ui-vui-refresh surface)
+      (a2ui-vui-test--settle buffer)
+      (let* ((state (a2ui-emacs-test--chart-state surface))
+             (result (a2ui-emacs--chart-result state))
+             (scene (plist-get result :scene))
+             (canvas (plist-get scene :canvas))
+             (cw (- (nth 2 canvas) (nth 0 canvas)))
+             (ch (- (nth 3 canvas) (nth 1 canvas)))
+             (spec (a2ui-emacs--chart-canvas-spec state))
+             (raster (a2ui-emacs--chart-raster state))
+             (spot (nth 2 (plist-get scene :hotspots)))
+             (x (- (plist-get spot :x) (nth 0 canvas)))
+             (y (- (plist-get spot :y) (nth 1 canvas)))
+             (bg (a2ui-raster-colour (plist-get scene :bg))))
+        (should (eq (a2ui-emacs--chart-mode state) 'canvas))
+        (should (= a2ui-emacs-test--probes 1))
+        (should (eql (plist-get result :scale) 2))
+        ;; Double the data, shown at half.
+        (should (= (plist-get (cdr spec) :data-width) (* 2 cw)))
+        (should (= (plist-get (cdr spec) :data-height) (* 2 ch)))
+        (should (equal (plist-get (cdr spec) :scale) 0.5))
+        (should (= (a2ui-raster-width raster) (* 2 cw)))
+        (should (eq (plist-get (cdr spec) :data) (a2ui-raster-pixels raster)))
+        (should (equal a2ui-emacs-test--refreshed (list spec)))
+        ;; The hover map is in logical pixels: the scene's own, inside
+        ;; the canvas as shown.
+        (let ((map (plist-get (cdr spec) :map)))
+          (should map)
+          (should (equal map (a2ui-chart-hover-map scene (plist-get result :hover-cell)
+                                                   a2ui-chart-max-marks)))
+          (dolist (area map)
+            (should (< (car (cddr (car area))) cw))
+            (should (< (cdr (cddr (car area))) ch))))
+        ;; The datum at logical (x, y) is painted around canvas (2x, 2y):
+        ;; an outlined point, whose ring is more than 12 pixels across
+        ;; there (about 7 at :scale 1), inside twice its hit radius.
+        (let* ((r (* 2 (cddr (plist-get spot :shape))))
+               (inked (cl-loop for dx from (- r) to r
+                               unless (= bg (aref (a2ui-raster-pixels raster)
+                                                  (+ (* 2 x) dx (* 2 y 2 cw))))
+                               collect dx)))
+          (should-not (memql 0 inked))
+          (should (< (car inked) 0 (car (last inked))))
+          (should (>= (- (car (last inked)) (car inked)) 12)))
+        ;; ...and a click at logical (x, y) on the canvas sends it.
+        (should (vui-goto-key "root@"))
+        (funcall (lookup-key (get-text-property (point) 'keymap) [a2ui-chart mouse-1])
+                 `(mouse-1 (,(selected-window) ,(point) (0 . 0) 0 nil ,(point) (0 . 0)
+                            ,spec (,x . ,y) (10 . 10))))
+        (let ((actions (a2ui-vui-test--actions)))
+          (should (= (length actions) 1))
+          (should (equal (a2ui-json-encode (gethash "datum" (gethash "context" (car actions))))
+                         "{\"a\":3,\"b\":15,\"pod\":\"y\"}")))
+        ;; The focus ring is painted at 2x and the canvas refreshed.
+        (a2ui-vui-test--settle buffer)
+        (should (eql (a2ui-emacs--chart-canvas-focus state) 2))
+        (should (seq-contains-p (a2ui-raster-pixels raster)
+                                (a2ui-raster-colour (plist-get scene :focus-colour))))
+        ;; The probe ran once for this type of frame.
+        (a2ui-set surface "/rows" (a2ui-emacs-test--points 40))
+        (a2ui-vui-test--settle buffer)
+        (should-not (eq (a2ui-emacs--chart-canvas-spec state) spec))
+        (should (equal (plist-get (cdr (a2ui-emacs--chart-canvas-spec state)) :scale) 0.5))
+        (should (= a2ui-emacs-test--probes 1))))))
+
+(ert-deftest a2ui-emacs-chart-canvas-hidpi-off ()
+  ;; When the probe fails, or a logical pixel is one device pixel, the
+  ;; canvas is C5's: 1 canvas pixel per logical pixel, at :scale 1.
+  (let ((plain nil))
+    (a2ui-emacs-test--with-canvas (session buffer surface)
+      (a2ui-emacs-test--with-hidpi 1.0 t
+        (setq a2ui-chart-renderer 'canvas)
+        (a2ui-vui-refresh surface)
+        (setq plain (a2ui-emacs-test--canvas-output surface buffer))
+        ;; At a factor of 1 there is nothing to probe.
+        (should (= a2ui-emacs-test--probes 0))))
+    (should (equal (plist-get (car plain) :scale) 1))
+    (a2ui-emacs-test--with-canvas (session buffer surface)
+      (a2ui-emacs-test--with-hidpi 2.0 nil
+        (setq a2ui-chart-renderer 'canvas)
+        (a2ui-vui-refresh surface)
+        (should (equal (a2ui-emacs-test--canvas-output surface buffer) plain))
+        (should (= a2ui-emacs-test--probes 1))
+        (a2ui-vui-refresh surface)
+        (a2ui-vui-test--settle buffer)
+        (should (= a2ui-emacs-test--probes 1))))))
+
+(ert-deftest a2ui-emacs-chart-canvas-scale-probe ()
+  ;; On NS the probe says no without trying, until a fixed version.
+  (let ((tried nil)
+        (native-comp-enable-subr-trampolines nil))
+    (cl-letf (((symbol-function 'framep) (lambda (_) 'ns))
+              ((symbol-function 'image-size) (lambda (&rest _) (setq tried t) '(2 . 2)))
+              ((symbol-function 'image-flush) #'ignore)
+              ((symbol-function 'a2ui-emacs--canvas-refresh) #'ignore))
+      (let ((a2ui-emacs--canvas-ns-scale-fixed-in nil))
+        (should-not (a2ui-emacs--canvas-scale-probe))
+        (should-not tried))
+      (let ((a2ui-emacs--canvas-ns-scale-fixed-in "999.1"))
+        (should-not (a2ui-emacs--canvas-scale-probe)))
+      (let ((a2ui-emacs--canvas-ns-scale-fixed-in "29.1"))
+        (should (a2ui-emacs--canvas-scale-probe))
+        (should tried))))
+  ;; Elsewhere it measures a 4 by 4 canvas at :scale 0.5, before and
+  ;; after a refresh.
+  (let ((native-comp-enable-subr-trampolines nil))
+    (cl-letf (((symbol-function 'framep) (lambda (_) 'pgtk))
+              ((symbol-function 'image-flush) #'ignore))
+      (let ((sizes nil))
+        (cl-letf (((symbol-function 'image-size) (lambda (&rest _) (pop sizes)))
+                  ((symbol-function 'a2ui-emacs--canvas-refresh)
+                   (lambda (spec)
+                     (should (equal (plist-get (cdr spec) :scale) 0.5))
+                     (should (= (plist-get (cdr spec) :data-width) 4)))))
+          (setq sizes (list '(2 . 2) '(2 . 2)))
+          (should (a2ui-emacs--canvas-scale-probe))
+          (setq sizes (list '(2 . 2) '(4 . 4)))
+          (should-not (a2ui-emacs--canvas-scale-probe))))
+      (cl-letf (((symbol-function 'image-size) (lambda (&rest _) (error "No window system"))))
+        (should-not (a2ui-emacs--canvas-scale-probe)))))
+  ;; The answer is kept per type of frame.
+  (let ((a2ui-emacs--canvas-scale-probes nil) (calls 0) (type 'x)
+        (native-comp-enable-subr-trampolines nil))
+    (cl-letf (((symbol-function 'framep) (lambda (_) type))
+              ((symbol-function 'a2ui-emacs--canvas-scale-probe)
+               (lambda () (cl-incf calls) (eq type 'pgtk))))
+      (should-not (a2ui-emacs--canvas-keeps-scale-p))
+      (should-not (a2ui-emacs--canvas-keeps-scale-p))
+      (should (= calls 1))
+      (setq type 'pgtk)
+      (should (a2ui-emacs--canvas-keeps-scale-p))
+      (should (a2ui-emacs--canvas-keeps-scale-p))
+      (should (= calls 2)))))
+
 (ert-deftest a2ui-emacs-chart-canvas-refresh-for-real ()
   ;; Only where Emacs has canvas images: a2ui's own spec refreshes.
   (skip-unless (fboundp 'canvas-refresh))
