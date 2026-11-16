@@ -40,6 +40,9 @@
 ;; - Chart: a Vega-Lite subset drawn as SVG (`a2ui-chart'), live
 ;;   from the data model, with clickable marks; text where SVG
 ;;   cannot show
+;; - Diagram: Graphviz DOT source drawn by a sandboxed `dot'
+;;   (`a2ui-diagram'), with clickable nodes; the source where SVG
+;;   cannot show
 ;;
 ;; Diff can also let the user pick hunks and edit the change in Ediff,
 ;; and Table cells can carry a tone or draw numbers as bars and
@@ -58,6 +61,7 @@
 (require 'a2ui-core)
 (require 'a2ui-vui)
 (require 'a2ui-chart)
+(require 'a2ui-diagram)
 
 (defconst a2ui-emacs-catalog-id "https://github.com/chazu/a2ui.el/catalogs/emacs/v0.1"
   "Catalog id of the a2ui.el Emacs catalog.")
@@ -70,7 +74,8 @@
     ("go" . go-ts-mode) ("rust" . rust-ts-mode) ("ruby" . ruby-mode) ("java" . java-mode)
     ("css" . css-mode) ("html" . mhtml-mode) ("xml" . nxml-mode) ("sql" . sql-mode)
     ("yaml" . yaml-ts-mode) ("toml" . conf-toml-mode) ("diff" . diff-mode)
-    ("org" . org-mode) ("markdown" . markdown-mode) ("make" . makefile-mode))
+    ("org" . org-mode) ("markdown" . markdown-mode) ("make" . makefile-mode)
+    ("dot" . graphviz-dot-mode) ("graphviz" . graphviz-dot-mode))
   "Major modes that fontify Code components, by language name.
 A language not listed tries LANGUAGE-mode, but only a major mode
 derived from `prog-mode', `text-mode' or `conf-mode' is ever used, so
@@ -583,9 +588,12 @@ edits to the copy are written there as a diff when Ediff quits."
                            (when (buffer-live-p buffer) (kill-buffer buffer))))
                        nil t))))))
 
+(defun a2ui-emacs--code-block (text language)
+  "Return a vnode showing TEXT fontified as LANGUAGE, like a Code component."
+  (a2ui-vui--lines (a2ui-emacs-fontify (string-trim-right text "\n+") (a2ui-emacs--mode-for language))))
+
 (a2ui-define-component emacs "Code" (c surface scope)
-  (let ((text (string-trim-right (a2ui-vui--string c "text" surface scope) "\n+")))
-    (a2ui-vui--lines (a2ui-emacs-fontify text (a2ui-emacs--mode-for (gethash "language" c))))))
+  (a2ui-emacs--code-block (a2ui-vui--string c "text" surface scope) (gethash "language" c)))
 
 (a2ui-define-component emacs "Progress" (c surface scope)
   (let* ((value (or (a2ui-emacs--number-prop c "value" surface scope) 0))
@@ -785,10 +793,15 @@ columns less the indent."
       (setq a2ui-emacs--chart-window-width (window-body-width window t))))
   (add-hook 'window-size-change-functions #'a2ui-emacs--chart-resized nil t))
 
+(defvar a2ui-emacs--diagram-surfaces)
+
 (defun a2ui-emacs--chart-theme-changed (&rest _)
-  "Forget the chart palette and redraw every chart in its new colours."
+  "Forget the chart palette and redraw every chart and diagram in its new colours."
   (a2ui-chart-clear-theme-cache)
-  (maphash (lambda (surface _) (a2ui-vui-refresh surface)) a2ui-emacs--charts))
+  (let ((surfaces nil))
+    (maphash (lambda (surface _) (push surface surfaces)) a2ui-emacs--charts)
+    (maphash (lambda (surface _) (push surface surfaces)) a2ui-emacs--diagram-surfaces)
+    (mapc #'a2ui-vui-refresh (delete-dups surfaces))))
 
 (add-hook 'enable-theme-functions #'a2ui-emacs--chart-theme-changed)
 (add-hook 'disable-theme-functions #'a2ui-emacs--chart-theme-changed)
@@ -1013,6 +1026,197 @@ non-nil when the chart fits its window."
          (t (a2ui-emacs--chart-text c surface scope scene
                                     (or title (a2ui-chart--spec-title spec))))))))))
 
+;;;;; Diagram
+
+;; `dot' runs in `a2ui-diagram', asynchronously: a Diagram shows
+;; "Drawing diagram…" until its drawing is cached, then the surface is
+;; refreshed.  Errors found then reach the agent as late errors (see
+;; `a2ui-tools' and `a2ui-agui').
+
+(defvar a2ui-emacs--diagram-reported (make-hash-table :test 'eq :weakness 'key)
+  "Diagram component object -> (PATH . MESSAGE) pairs it has reported.")
+
+(defvar a2ui-emacs--diagram-surfaces (make-hash-table :test 'eq :weakness 'key)
+  "Surfaces that have shown a Diagram, to redraw when the theme changes.")
+
+(defvar a2ui-emacs--diagram-images (make-hash-table :test 'equal)
+  "(SVG WIDTH HEIGHT FOCUS) -> (IMAGE . HASH) of the images made lately.")
+
+(defun a2ui-emacs--diagram-report (surface c path message)
+  "Report MESSAGE at PATH of Diagram C on SURFACE to the agent.
+Each component the agent sends reports each of its errors once, so a
+Diagram sent again with the same broken source is reported again."
+  (let ((key (cons path message)))
+    (unless (member key (gethash c a2ui-emacs--diagram-reported))
+      (push key (gethash c a2ui-emacs--diagram-reported))
+      (setf (a2ui-surface-errors surface)
+            (delete (list "VALIDATION_FAILED" path message) (a2ui-surface-errors surface)))
+      (a2ui-report-validation-error surface path message))))
+
+(defun a2ui-emacs--diagram-args ()
+  "Return dot's theme arguments for the current faces."
+  (let ((family (face-attribute 'default :family nil t))
+        (height (face-attribute 'default :height nil t)))
+    (a2ui-diagram-theme-args (a2ui-chart-theme)
+                             (and (stringp family) family)
+                             (and (integerp height) (>= height 50) (/ height 10.0)))))
+
+(defun a2ui-emacs--diagram-focus (surface fkey count)
+  "Return the focused node of SURFACE's diagram FKEY, below COUNT, or nil."
+  (let ((focus (a2ui-vui-local surface fkey nil)))
+    (and (integerp focus) (< focus count) focus)))
+
+(defun a2ui-emacs--diagram-act (surface c scope area)
+  "Send Diagram C's action on SURFACE in SCOPE for the node of AREA."
+  (when (gethash "action" c)
+    (a2ui-dispatch-action surface c scope (a2ui-obj "nodeId" (plist-get area :id)))))
+
+(defun a2ui-emacs--diagram-commands (surface c scope fkey spots)
+  "Return (KEYMAP . RET-COMMAND) for Diagram C on SURFACE in SCOPE.
+FKEY is where its focus is kept and SPOTS, a vector, its nodes as
+plists with :shape, in image pixels, and :area."
+  (let* ((n (length spots))
+         (focus (lambda () (a2ui-emacs--diagram-focus surface fkey n)))
+         (show (lambda (i) (message "%s" (plist-get (plist-get (aref spots i) :area) :title))))
+         (go (lambda (i)
+               (when (> n 0)
+                 (let ((i (a2ui-emacs--clamp 0 (1- n) i)))
+                   (a2ui-vui-set-local surface fkey i)
+                   (funcall show i)))))
+         (step (lambda (delta)
+                 (let ((f (funcall focus)))
+                   (funcall go (cond (f (+ f delta)) ((> delta 0) 0) (t (1- n)))))))
+         (click (lambda (event)
+                  (interactive "e")
+                  (let* ((xy (posn-object-x-y (event-start event)))
+                         (i (and xy (a2ui-chart-hit spots (car xy) (cdr xy)))))
+                    (when i
+                      (funcall go i)
+                      (a2ui-emacs--diagram-act surface c scope (plist-get (aref spots i) :area))))))
+         (ret (lambda ()
+                (if-let* ((f (funcall focus)))
+                    (progn (funcall show f)
+                           (a2ui-emacs--diagram-act surface c scope (plist-get (aref spots f) :area)))
+                  (funcall go 0))))
+         (map (define-keymap
+                "n" (lambda () (interactive) (funcall step 1))
+                "<right>" (lambda () (interactive) (funcall step 1))
+                "p" (lambda () (interactive) (funcall step -1))
+                "<left>" (lambda () (interactive) (funcall step -1))
+                ;; A click hit-tests the image, so clicks between nodes do nothing.
+                "<down-mouse-1>" #'ignore
+                "<mouse-1>" click)))
+    (define-key map [a2ui-diagram down-mouse-1] #'ignore)
+    (define-key map [a2ui-diagram mouse-1] click)
+    (cons map ret)))
+
+(defun a2ui-emacs--diagram-size (c surface scope entry)
+  "Return (WIDTH HEIGHT FIT) in logical pixels for Diagram C showing ENTRY.
+The `width' prop on SURFACE in SCOPE wins; otherwise the natural size
+is shrunk to fit the window, and FIT is non-nil."
+  (let* ((natural (* (plist-get entry :width) (/ 4.0 3)))
+         (prop (a2ui-emacs--number-prop c "width" surface scope))
+         (w (if prop
+                (a2ui-emacs--clamp 50 2000 prop)
+              (min natural (max 50 (a2ui-emacs--chart-default-width))))))
+    (list w (* w (/ (float (plist-get entry :height)) (plist-get entry :width))) (null prop))))
+
+(defun a2ui-emacs--diagram-graphic (c surface scope entry)
+  "Return the vnode showing ENTRY of Diagram C on SURFACE in SCOPE as an image."
+  (pcase-let* ((key (a2ui-vui-key c scope))
+               (fkey (concat key "/focus"))
+               (`(,w ,h ,fit) (a2ui-emacs--diagram-size c surface scope entry))
+               (scale (image-compute-scaling-factor image-scaling-factor))
+               (dw (max 1 (round (* w scale))))
+               (dh (max 1 (round (* h scale))))
+               (k (/ (float dw) (plist-get entry :width)))
+               (areas (plist-get entry :areas))
+               (spots (vconcat (mapcar (lambda (area)
+                                         (list :shape (a2ui-diagram-scale-shape (plist-get area :shape) k)
+                                               :area area))
+                                       areas)))
+               (focus (a2ui-emacs--diagram-focus surface fkey (length spots)))
+               (image-key (list (plist-get entry :svg) dw dh focus))
+               (image (or (gethash image-key a2ui-emacs--diagram-images)
+                          (let ((_ (when (> (hash-table-count a2ui-emacs--diagram-images) 100)
+                                     (clrhash a2ui-emacs--diagram-images)))
+                                (svg (a2ui-diagram-svg entry dw dh (and focus (nth focus areas))
+                                                       (plist-get (a2ui-chart-theme) :focus)))
+                                (map (a2ui-diagram-image-map areas k)))
+                            (puthash image-key
+                                     ;; As for a Chart: :scale 1 and no size, so
+                                     ;; the map is in the image's pixels.
+                                     (cons (create-image svg 'svg t :scale 1 :ascent 'center
+                                                         :map map :original-map (copy-tree map))
+                                           (sxhash-equal svg))
+                                     a2ui-emacs--diagram-images))))
+               (commands (a2ui-emacs--diagram-commands surface c scope fkey spots)))
+    (when fit (a2ui-emacs--chart-watch-width surface))
+    (vui-button (propertize (format "[diagram %s]" (cdr image)) 'display (car image))
+      :key key
+      :no-decoration t
+      :face 'default
+      :help-echo nil
+      :keymap (car commands)
+      :on-click (cdr commands))))
+
+(defun a2ui-emacs--diagram-text (c surface scope source entry)
+  "Return the vnode showing Diagram C on SURFACE in SCOPE as text.
+That is SOURCE in a Code block, then, once ENTRY is drawn, its nodes:
+buttons sending the action, or names without one."
+  (let* ((key (a2ui-vui-key c scope))
+         (areas (plist-get entry :areas))
+         (action (gethash "action" c)))
+    (apply #'vui-vstack
+           (a2ui-emacs--code-block source "dot")
+           (cond
+            ((null entry) (list (vui-text "Drawing diagram…" :face 'shadow)))
+            (areas
+             (cons (vui-text "Nodes:")
+                   (cl-loop for area in areas for i from 0
+                            collect (let ((area area))
+                                      (if action
+                                          (vui-button (plist-get area :id)
+                                            :key (format "%s/node/%d" key i)
+                                            :no-decoration t
+                                            :face 'a2ui-link
+                                            :help-echo (plist-get area :title)
+                                            :on-click (lambda () (a2ui-emacs--diagram-act surface c scope area)))
+                                        (vui-text (plist-get area :id)))))))))))
+
+(defun a2ui-emacs--diagram-error (surface c path message shown source)
+  "Report MESSAGE at PATH of Diagram C on SURFACE; show SHOWN and SOURCE."
+  (a2ui-emacs--diagram-report surface c path message)
+  (vui-vstack (a2ui-vui--lines shown 'a2ui-error)
+              (a2ui-emacs--code-block source "dot")))
+
+(a2ui-define-component emacs "Diagram" (c surface scope)
+  (let* ((id (gethash "id" c))
+         (value (a2ui-resolve-prop c "source" surface scope))
+         (source (and value (a2ui-stringify value)))
+         (problems (a2ui-diagram-validate source (gethash "language" c))))
+    (puthash surface t a2ui-emacs--diagram-surfaces)
+    (cond
+     ((or (null source) (string-empty-p source))
+      (vui-text "Waiting for the diagram source…" :face 'shadow))
+     (problems
+      (dolist (problem (cdr problems))
+        (a2ui-emacs--diagram-report surface c (format "/components/%s%s" id (car problem)) (cdr problem)))
+      (a2ui-emacs--diagram-error surface c (format "/components/%s%s" id (car (car problems)))
+                                 (cdr (car problems))
+                                 (mapconcat #'cdr problems "\n")
+                                 source))
+     (t
+      (let ((entry (a2ui-diagram-get source (a2ui-emacs--diagram-args) surface
+                                     (lambda () (a2ui-vui-refresh surface)))))
+        (cond
+         ((plist-get entry :error)
+          (a2ui-emacs--diagram-error surface c (format "/components/%s/source" id)
+                                     (plist-get entry :error) (plist-get entry :shown) source))
+         ((not (a2ui-emacs-chart-graphical-p)) (a2ui-emacs--diagram-text c surface scope source entry))
+         ((null entry) (vui-text "Drawing diagram…" :face 'shadow))
+         (t (a2ui-emacs--diagram-graphic c surface scope entry))))))))
+
 ;;;; Registration
 
 (a2ui-register-catalog 'emacs
@@ -1033,6 +1237,13 @@ non-nil when the chart fits its window."
       (when (and (vectorp data) (hash-table-p spec))
         (mapcar (lambda (message) (cons (concat path "/data") message))
                 (a2ui-chart-validate-data spec data))))))
+
+(a2ui-define-validator emacs "Diagram" (component path)
+  ;; A literal source is checked in full when it arrives; a bound one
+  ;; when it is drawn.
+  (let ((source (gethash "source" component)))
+    (mapcar (pcase-lambda (`(,p . ,message)) (cons (concat path p) message))
+            (a2ui-diagram-validate (and (stringp source) source) (gethash "language" component)))))
 
 (add-to-list 'a2ui-default-catalogs 'emacs t)
 

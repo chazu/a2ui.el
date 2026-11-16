@@ -304,6 +304,33 @@ fixture files FIXTURES, fed in small chunks."
             (should (a2ui-surface-component (a2ui-session-surface (a2ui-agui-agent-session agent) "s") "root"))))
       (delete-directory dir t))))
 
+(ert-deftest a2ui-agui-late-errors ()
+  ;; An error that comes after the render was applied (a Diagram is
+  ;; drawn later) goes into that render's answer.  The run has
+  ;; finished, so a follow-up run takes it at once.
+  (let ((good "[{\"id\":\"root\",\"component\":\"Text\",\"text\":\"ok\"}]")
+        (dir (make-temp-file "a2ui-agui-test" t)))
+    (unwind-protect
+        (let ((a2ui-agui-test--dir dir))
+          (with-temp-file (expand-file-name "good.sse" dir) (insert (a2ui-agui-test--render-stream "c1" good)))
+          (a2ui-agui-test--with-agent (agent '("good.sse"))
+            (a2ui-agui-send-message agent "draw")
+            (should (= 1 (length a2ui-agui-test--inputs)))
+            (let ((surface (a2ui-session-surface (a2ui-agui-agent-session agent) "s")))
+              (a2ui-report-validation-error surface "/components/root/source" "dot failed: syntax error")
+              (should (= 2 (length a2ui-agui-test--inputs)))
+              (let* ((tool (car (last (append (gethash "messages" (a2ui-agui-test--last-input)) nil))))
+                     (content (a2ui-json-parse (gethash "content" tool))))
+                (should (equal (gethash "toolCallId" tool) "c1"))
+                (should (equal (gethash "status" content) "failed"))
+                (should (equal (gethash "errors" content)
+                               ["[VALIDATION_FAILED] /components/root/source: dot failed: syntax error"])))
+              (should (= 1 (a2ui-agui-agent-retries agent)))
+              ;; Once answered, a later error has nowhere to go.
+              (a2ui-report-validation-error surface "/components/root/source" "dot failed: again")
+              (should (= 2 (length a2ui-agui-test--inputs))))))
+      (delete-directory dir t))))
+
 ;;;; Frontend tools run in Emacs
 
 (defun a2ui-agui-test--tool-stream (&rest calls)
