@@ -279,7 +279,8 @@ SPEC is (SESSION BUFFER SURFACE); see `a2ui-vui-test--with-surface'."
   (declare (indent 1))
   `(cl-letf (((symbol-function 'a2ui-emacs-chart-graphical-p) #'always)
              ;; Redraw on every change; the throttle has its own test.
-             (a2ui-chart-max-redraws-per-second 1e9))
+             (a2ui-chart-max-redraws-per-second 1e9)
+             (a2ui-chart-canvas-max-fps 1e9))
      (a2ui-vui-test--with-surface (,(nth 0 spec) ,(nth 1 spec)
                                    (a2ui-vui-test--surface-messages
                                     a2ui-emacs-test--chart a2ui-emacs-test--chart-data a2ui-emacs-catalog-id))
@@ -741,6 +742,257 @@ SPEC is (SESSION BUFFER SURFACE), as for `a2ui-emacs-test--with-chart'.
   (skip-unless (fboundp 'canvas-refresh))
   (let ((raster (a2ui-raster-create 4 3 #xFF102030)))
     (a2ui-emacs--canvas-refresh (a2ui-emacs--canvas-spec raster nil))))
+
+;;;; Live charts on a canvas
+
+(defvar a2ui-emacs-test--clock 100.0
+  "The time `a2ui-chart--now' gives under `a2ui-emacs-test--with-clock'.")
+
+(defvar a2ui-emacs-test--timers nil
+  "Timers scheduled under `a2ui-emacs-test--with-clock', as (DUE SECONDS FUNCTION).")
+
+(defvar a2ui-emacs-test--flushed nil
+  "The images flushed, newest first, under `a2ui-emacs-test--with-clock'.")
+
+(defmacro a2ui-emacs-test--with-clock (&rest body)
+  "Run BODY on a fake clock, with chart timers and image flushes recorded.
+The clock starts at 100; `a2ui-emacs-test--advance' moves it and runs
+the timers that fall due."
+  (declare (indent 0))
+  `(let ((a2ui-emacs-test--clock 100.0)
+         (a2ui-emacs-test--timers nil)
+         (a2ui-emacs-test--flushed nil)
+         (a2ui-chart--now (lambda () a2ui-emacs-test--clock)))
+     (cl-letf (((symbol-function 'a2ui-emacs--chart-schedule)
+                (lambda (seconds fn)
+                  (let ((timer (list (+ a2ui-emacs-test--clock seconds) seconds fn)))
+                    (push timer a2ui-emacs-test--timers)
+                    timer)))
+               ((symbol-function 'a2ui-emacs--image-flush)
+                (lambda (image) (push image a2ui-emacs-test--flushed))))
+       ,@body)))
+
+(defun a2ui-emacs-test--advance (to buffer)
+  "Move the clock to TO, running each timer due by then, in order.
+Each runs with the clock at its due time, and BUFFER is settled after it."
+  (let ((runs 0) next)
+    (while (setq next (car (sort (seq-filter (lambda (timer) (<= (car timer) to))
+                                             a2ui-emacs-test--timers)
+                                 #'car-less-than-car)))
+      (should (< (cl-incf runs) 1000))
+      (setq a2ui-emacs-test--timers (delq next a2ui-emacs-test--timers)
+            a2ui-emacs-test--clock (max a2ui-emacs-test--clock (car next)))
+      (funcall (nth 2 next))
+      (a2ui-vui-test--settle buffer)))
+  (setq a2ui-emacs-test--clock to))
+
+(defun a2ui-emacs-test--append (session i)
+  "Append row I, past the test Chart's three, through SESSION's data model."
+  (a2ui-apply-message
+   session (format "{\"version\":\"v0.9\",\"updateDataModel\":{\"surfaceId\":\"s\",\"path\":\"/rows/%d\",\"value\":{\"a\":%d,\"b\":%d,\"pod\":\"z\"}}}"
+                   (+ 3 i) (+ 4 i) (% i 20))))
+
+(defun a2ui-emacs-test--map (state)
+  "Return the hover map of STATE's canvas spec."
+  (plist-get (cdr (a2ui-emacs--chart-canvas-spec state)) :map))
+
+(defun a2ui-emacs-test--shown-canvas ()
+  "Return the canvas spec the Chart \"root\" shows in this buffer."
+  (seq-find (lambda (d) (eq (plist-get (cdr-safe d) :type) 'canvas)) (a2ui-emacs-test--displays)))
+
+(defun a2ui-emacs-test--make-live (session buffer state from)
+  "Stream rows to SESSION's chart, STATE, from time FROM until it is live.
+Rows come every 10 ms, so each hybrid build waits for its timer.
+Return the time of the last row, once the last timer has drawn it."
+  (let ((i 0) (now from))
+    (while (not (a2ui-emacs--chart-live state))
+      (cl-incf i)
+      (setq now (+ from (* 0.01 i)))
+      (a2ui-emacs-test--advance now buffer)
+      (a2ui-emacs-test--append session (1- i))
+      (a2ui-vui-test--settle buffer)
+      (should (< i 50)))
+    ;; Draw the last row, but stay short of the hover delay.
+    (a2ui-emacs-test--advance (+ now 0.1) buffer)
+    (+ now 0.1)))
+
+(ert-deftest a2ui-emacs-chart-canvas-live-burst ()
+  ;; A hybrid is redrawn at most `a2ui-chart-canvas-max-fps' times a
+  ;; second, the last data is drawn, and while rows stream in the canvas
+  ;; has no hover map: it gets one 0.5 s after the last build.
+  (let ((a2ui-emacs--chart-builds 0))
+    (a2ui-emacs-test--with-clock
+      (a2ui-emacs-test--with-canvas (session buffer surface)
+        (let ((a2ui-chart-max-redraws-per-second 4)
+              (a2ui-chart-canvas-max-fps 30)
+              (state (a2ui-emacs-test--chart-state surface))
+              (maps nil))
+          (setq a2ui-chart-renderer 'canvas)
+          (a2ui-emacs-test--advance 101.0 buffer)
+          (a2ui-vui-refresh surface)
+          (a2ui-vui-test--settle buffer)
+          (should (eq (a2ui-emacs--chart-mode state) 'canvas))
+          ;; Drawn once, at rest: a map at once.
+          (should (a2ui-emacs-test--map state))
+          (let ((builds a2ui-emacs--chart-builds))
+            (dotimes (i 50)
+              (a2ui-emacs-test--advance (+ 101.0 (* 0.01 (1+ i))) buffer)
+              (a2ui-emacs-test--append session i)
+              (a2ui-vui-test--settle buffer)
+              (push (a2ui-emacs-test--map state) maps))
+            ;; The first build the timer makes drops the map.
+            (should-not (seq-some #'identity (seq-take maps 45)))
+            (a2ui-emacs-test--advance 101.6 buffer)
+            (should (<= (- a2ui-emacs--chart-builds builds) (+ 1 (* 50 0.01 30))))
+            (should (> (- a2ui-emacs--chart-builds builds) 10))
+            (should (a2ui-emacs--chart-live state))
+            ;; The last row is drawn.
+            (should (= (length (plist-get (a2ui-emacs-test--chart-scene surface) :hotspots)) 53))
+            (should (string-search "[{\"a\":53,\"b\":9,\"pod\":\"z\"}]"
+                                   (a2ui-json-encode (vector (plist-get (car (last (plist-get (a2ui-emacs-test--chart-scene surface) :hotspots))) :datum)))))
+            (should-not (a2ui-emacs-test--map state))
+            ;; 0.5 s after the last build, a new spec with a map, shown.
+            (let ((built (a2ui-emacs--chart-built state))
+                  (spec (a2ui-emacs--chart-canvas-spec state))
+                  (label (a2ui-emacs--chart-label state)))
+              (a2ui-emacs-test--advance (+ built 0.45) buffer)
+              (should (eq (a2ui-emacs--chart-canvas-spec state) spec))
+              (setq a2ui-emacs-test--refreshed nil)
+              (a2ui-emacs-test--advance (+ built 0.55) buffer)
+              (let ((new (a2ui-emacs--chart-canvas-spec state)))
+                (should-not (eq new spec))
+                (should (a2ui-emacs-test--map state))
+                (should (eq (plist-get (cdr new) :data) (plist-get (cdr spec) :data)))
+                (should-not (equal (a2ui-emacs--chart-label state) label))
+                (should (equal a2ui-emacs-test--refreshed (list new)))
+                (should (eq (a2ui-emacs-test--shown-canvas) new)))
+              (should (= (- a2ui-emacs--chart-builds builds)
+                         (progn (a2ui-emacs-test--advance 105.0 buffer)
+                                (- a2ui-emacs--chart-builds builds)))))))))))
+
+(ert-deftest a2ui-emacs-chart-canvas-goes-live ()
+  ;; In `auto', a chart under `a2ui-chart-canvas-min-marks' is SVG until
+  ;; two builds in a row wait for the throttle timer; then it is a
+  ;; hybrid, and stays one.
+  (a2ui-emacs-test--with-clock
+    (a2ui-emacs-test--with-canvas (session buffer surface)
+      (let ((a2ui-chart-max-redraws-per-second 4)
+            (a2ui-chart-canvas-max-fps 30)
+            (state (a2ui-emacs-test--chart-state surface))
+            (seen nil))
+        (cl-flet ((update (time i)
+                    (a2ui-emacs-test--advance time buffer)
+                    (let ((builds a2ui-emacs--chart-builds))
+                      (a2ui-emacs-test--append session i)
+                      (a2ui-vui-test--settle buffer)
+                      (unless (= builds a2ui-emacs--chart-builds)
+                        (push (a2ui-emacs--chart-mode state) seen)))))
+          (should (eq (a2ui-emacs--chart-mode state) 'svg))
+          ;; A row a second is drawn at once, and is not live.
+          (dotimes (i 3) (update (+ 101.0 i) i))
+          (should (equal seen '(svg svg svg)))
+          (should (= (a2ui-emacs--chart-timer-builds state) 0))
+          ;; Rows every 0.1 s outrun the 0.25 s SVG throttle.
+          (setq seen nil)
+          (let ((builds a2ui-emacs--chart-builds) (modes nil))
+            (dotimes (i 12)
+              (a2ui-emacs-test--advance (+ 104.0 (* 0.1 (1+ i))) buffer)
+              (unless (= builds a2ui-emacs--chart-builds)
+                (push (cons (a2ui-emacs--chart-timer-builds state) (a2ui-emacs--chart-mode state)) modes)
+                (setq builds a2ui-emacs--chart-builds))
+              (a2ui-emacs-test--append session (+ 3 i))
+              (a2ui-vui-test--settle buffer))
+            ;; The first row is drawn at once; the next two builds wait.
+            (setq modes (nreverse modes))
+            (should (equal (seq-take modes 3) '((0 . svg) (1 . svg) (2 . canvas)))))
+          (should (a2ui-emacs--chart-live state))
+          (should (memq (a2ui-emacs--chart-canvas-spec state) (a2ui-emacs-test--displays)))
+          ;; When rows stop, it stays a hybrid, and gets its hover map.
+          (a2ui-emacs-test--advance 110.0 buffer)
+          (a2ui-vui-refresh surface)
+          (a2ui-vui-test--settle buffer)
+          (should (eq (a2ui-emacs--chart-mode state) 'canvas))
+          (should (a2ui-emacs-test--map state))
+          ;; A later row, drawn at once, keeps it a hybrid.
+          (update 120.0 15)
+          (should (eq (a2ui-emacs--chart-mode state) 'canvas))
+          (should (< (length (plist-get (a2ui-emacs-test--chart-scene surface) :hotspots))
+                     a2ui-chart-canvas-min-marks)))))))
+
+(ert-deftest a2ui-emacs-chart-canvas-dense-hysteresis ()
+  ;; A dense hybrid becomes SVG again only below 80% of the threshold.
+  (a2ui-emacs-test--with-canvas (session buffer surface)
+    (let ((state (a2ui-emacs-test--chart-state surface)))
+      (dolist (step '((3000 . canvas) (1800 . canvas) (1500 . svg) (1800 . svg) (2100 . canvas)))
+        (a2ui-set surface "/rows" (a2ui-emacs-test--points (car step)))
+        (a2ui-vui-test--settle buffer)
+        (should (equal (cons (car step) (a2ui-emacs--chart-mode state)) step))))))
+
+(ert-deftest a2ui-emacs-chart-canvas-live-label ()
+  ;; While live, an update that only moves marks repaints and refreshes
+  ;; the same canvas under the same label; one that changes the frame
+  ;; (here the y ticks) makes a new frame image, flushes the old one,
+  ;; and changes the label.
+  (a2ui-emacs-test--with-clock
+    (a2ui-emacs-test--with-canvas (session buffer surface)
+      (let* ((a2ui-chart-canvas-max-fps 30)
+             (state (a2ui-emacs-test--chart-state surface))
+             (now (progn (setq a2ui-chart-renderer 'canvas)
+                         (a2ui-emacs-test--advance 101.0 buffer)
+                         (a2ui-vui-refresh surface)
+                         (a2ui-vui-test--settle buffer)
+                         (a2ui-emacs-test--make-live session buffer state 101.0)))
+             (spec (a2ui-emacs--chart-canvas-spec state))
+             (label (a2ui-emacs--chart-label state))
+             (frame (a2ui-emacs--chart-frame-image state))
+             (pixels (copy-sequence (a2ui-raster-pixels (a2ui-emacs--chart-raster state))))
+             (builds a2ui-emacs--chart-builds))
+        (should-not (a2ui-emacs-test--map state))
+        (should (eq (a2ui-emacs-test--shown-canvas) spec))
+        ;; Marks only: row 0 moves within the domain.
+        (setq a2ui-emacs-test--refreshed nil a2ui-emacs-test--flushed nil)
+        (a2ui-emacs-test--advance (+ now 0.1) buffer)
+        (a2ui-set surface "/rows/0/b" 12)
+        (a2ui-vui-test--settle buffer)
+        (should (= a2ui-emacs--chart-builds (1+ builds)))
+        (should-not (equal (a2ui-raster-pixels (a2ui-emacs--chart-raster state)) pixels))
+        (should (equal (a2ui-emacs--chart-label state) label))
+        (should (eq (a2ui-emacs--chart-canvas-spec state) spec))
+        (should (eq (a2ui-emacs--chart-frame-image state) frame))
+        (should (equal a2ui-emacs-test--refreshed (list spec)))
+        (should-not a2ui-emacs-test--flushed)
+        (should (eq (a2ui-emacs-test--shown-canvas) spec))
+        ;; A y domain that moves the ticks changes the frame.
+        (setq a2ui-emacs-test--refreshed nil)
+        (a2ui-emacs-test--advance (+ now 0.2) buffer)
+        (a2ui-set surface "/rows/0/b" 100000)
+        (a2ui-vui-test--settle buffer)
+        (should-not (eq (a2ui-emacs--chart-frame-image state) frame))
+        (should (equal a2ui-emacs-test--flushed (list frame)))
+        (should-not (equal (a2ui-emacs--chart-label state) label))
+        (should (= (length a2ui-emacs-test--refreshed) 1))
+        (should (eq (a2ui-emacs-test--shown-canvas) (a2ui-emacs--chart-canvas-spec state)))
+        ;; A write elsewhere in the data model draws nothing.
+        (setq a2ui-emacs-test--refreshed nil builds a2ui-emacs--chart-builds)
+        (a2ui-emacs-test--advance (+ now 0.3) buffer)
+        (a2ui-set surface "/service" "billing")
+        (a2ui-vui-test--settle buffer)
+        (should (= a2ui-emacs--chart-builds builds))
+        (should-not a2ui-emacs-test--refreshed)))))
+
+(ert-deftest a2ui-emacs-chart-svg-flushes-old-images ()
+  ;; An SVG chart flushes the image each redraw replaces, so a live
+  ;; chart does not fill the image cache.
+  (a2ui-emacs-test--with-clock
+    (a2ui-emacs-test--with-chart (session buffer surface)
+      (let* ((state (a2ui-emacs-test--chart-state surface))
+             (image (a2ui-emacs--chart-image state)))
+        (should image)
+        (a2ui-emacs-test--advance 101.0 buffer)
+        (a2ui-set surface "/rows/0/b" 12)
+        (a2ui-vui-test--settle buffer)
+        (should-not (eq (a2ui-emacs--chart-image state) image))
+        (should (equal a2ui-emacs-test--flushed (list image)))))))
 
 ;;;; Diagram
 
