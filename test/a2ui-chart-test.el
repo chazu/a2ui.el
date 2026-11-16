@@ -1089,5 +1089,205 @@ in `a2ui-chart-test--paint-inks'.  The picture is one string per row."
     ;; Column 12 has four points, each one of its extremes.
     (should (equal (mapcar #'cl-caddr kept) '(0 3 4 5 7 8 9 10 11)))))
 
+;;;; Heatmaps
+
+(defun a2ui-chart-test--matrix (rows columns fn)
+  "Return a ROWS by COLUMNS matrix, a vector of vectors, of FN of row and column."
+  (vconcat (cl-loop for r below rows
+                    collect (vconcat (cl-loop for c below columns collect (funcall fn r c))))))
+
+(ert-deftest a2ui-chart-heatmap-validate ()
+  (should-not (a2ui-chart-heatmap-validate (a2ui-chart-test--json "[[1, null, 2.5], [3]]")))
+  (should (equal (a2ui-chart-heatmap-validate "nope")
+                 '("Heatmap values must be an array of rows, each an array of numbers or null; they are a string")))
+  (should (equal (a2ui-chart-heatmap-validate (a2ui-chart-test--json "[[1], 2]"))
+                 '("Heatmap rows must be arrays of numbers or null; row 1 is a number")))
+  (should (equal (a2ui-chart-heatmap-validate (a2ui-chart-test--json "[[1, 2], [3, 4], [5, 6], [7, 8, 9, 10, 11, 12, 13, \"x\"]]"))
+                 '("Heatmap values must be numbers or null; row 3, column 7 is a string")))
+  ;; Short rows count as padded to the longest.
+  (let ((a2ui-heatmap-max-cells 8))
+    (should (equal (a2ui-chart-heatmap-validate (a2ui-chart-test--json "[[1, 2, 3], [4], [5]]"))
+                   '("Heatmap has 9 cells; at most 8; downsample on your side"))))
+  (should-error (a2ui-chart-heatmap-scene "nope" 400 240 (a2ui-chart-test--theme)) :type 'a2ui-chart-error)
+  (should-error (a2ui-chart-heatmap-text [[t]]) :type 'a2ui-chart-error))
+
+(ert-deftest a2ui-chart-heatmap-average ()
+  (let* ((source (a2ui-chart--heat-grid (a2ui-chart-test--json
+                                         "[[1, 3, 5, null, null], [3, 5, 7, null], [10, 20, 30, 40, 50]]")))
+         (heat (a2ui-chart--heat-average source 2 2)))
+    (should (= (a2ui-chart--heat-rows heat) 2))
+    (should (= (a2ui-chart--heat-columns heat) 3))
+    ;; Means of the numbers in each block; nil where there are none.
+    (should (equal (a2ui-chart--heat-cells heat) [3 6 nil 15 35 50]))
+    (should (equal (a2ui-chart--heat-caption heat) "averaged from 3×5 to 2×3 cells"))
+    (should-not (a2ui-chart--heat-caption source))
+    (should (= (a2ui-chart--heat-block 300 200 5000) 4))
+    (should (= (a2ui-chart--heat-block 3 5 100) 1))))
+
+(ert-deftest a2ui-chart-heatmap-lut ()
+  (let* ((theme (a2ui-chart-test--theme))
+         (lut (a2ui-chart-heatmap-lut theme))
+         (ramp (plist-get theme :ramp)))
+    (should (= (length (car lut)) 256))
+    (should (= (length (cdr lut)) 256))
+    (should (eq (a2ui-chart-heatmap-lut theme) lut))
+    (should (equal (aref (car lut) 0) (car ramp)))
+    (should (equal (aref (car lut) 255) (car (last ramp))))
+    (should (= (aref (cdr lut) 255) (a2ui-raster-colour (car (last ramp)))))
+    (should (cl-every (lambda (p) (= (logand p #xFF000000) #xFF000000)) (cdr lut)))
+    (should (= (a2ui-chart--heat-entry 5 0 10) 128))
+    (should (= (a2ui-chart--heat-entry -3 0 10) 0))
+    (should (= (a2ui-chart--heat-entry 3 3 3) 128))))
+
+(ert-deftest a2ui-chart-heatmap-svg-averaged ()
+  ;; 300 rows by 200 columns is averaged down to at most
+  ;; `a2ui-chart-max-marks' cells, a rect and a hotspot each.
+  (let* ((values (a2ui-chart-test--matrix 300 200 (lambda (r c) (if (= r c) nil (+ r c)))))
+         (scene (a2ui-chart-heatmap-scene values 600 400 (a2ui-chart-test--theme) :title "Big"))
+         (spots (plist-get scene :hotspots))
+         (cells (dom-children (car (plist-get scene :nodes)))))
+    (should (equal (plist-get scene :captions) '("averaged from 300×200 to 75×50 cells")))
+    (should (= (length spots) (* 75 50)))
+    (should (<= (length spots) a2ui-chart-max-marks))
+    (should (= (length cells) (length spots)))
+    (should (cl-every (lambda (n) (eq (dom-tag n) 'rect)) cells))
+    (should (equal (a2ui-chart-heatmap-size scene) '(75 . 50)))
+    (should (string-search "averaged from 300×200 to 75×50 cells" (a2ui-chart-svg-string (a2ui-chart-svg scene))))
+    ;; Cells are row by row; the hit test finds each hotspot's own.
+    (dolist (i '(0 1 50 3749))
+      (let ((spot (nth i spots)))
+        (should (eql (plist-get spot :cell) i))
+        (should (eql (a2ui-chart-heatmap-hit scene (plist-get spot :x) (plist-get spot :y)) i))))
+    (should-not (a2ui-chart-heatmap-hit scene 0 0))
+    ;; An averaged cell names its block and its mean.
+    (should (equal (plist-get (nth 1 spots) :tooltip) "rows 0–3, columns 4–7: 7 (mean)"))
+    (should (equal (a2ui-json-encode (a2ui-chart-heatmap-cell scene 1))
+                   "{\"row\":0,\"column\":4,\"value\":7}"))))
+
+(ert-deftest a2ui-chart-heatmap-cells-and-labels ()
+  (let* ((values (a2ui-chart-test--json "[[1, 2, null], [4, 5, 6]]"))
+         (scene (a2ui-chart-heatmap-scene values 400 240 (a2ui-chart-test--theme)
+                                          :rows ["Mon" "Tue"] :columns ["a" "b"]))
+         (spots (plist-get scene :hotspots))
+         (fills (mapcar (lambda (n) (dom-attr n 'fill)) (dom-children (car (plist-get scene :nodes)))))
+         (lut (car (a2ui-chart-heatmap-lut (a2ui-chart-test--theme)))))
+    (should (= (length spots) 6))
+    (should-not (plist-get scene :captions))
+    ;; The ramp runs from the least value to the greatest; a gap is :grid.
+    (should (equal fills (list (aref lut 0) (aref lut 51) (plist-get (a2ui-chart-test--theme) :grid)
+                               (aref lut 153) (aref lut 204) (aref lut 255))))
+    (should (equal (mapcar (lambda (s) (plist-get s :tooltip)) spots)
+                   '("Mon, a: 1" "Mon, b: 2" "Mon, column 2: no value" "Tue, a: 4" "Tue, b: 5" "Tue, column 2: 6")))
+    (should (equal (a2ui-json-encode (a2ui-chart-heatmap-cell scene 1))
+                   "{\"row\":0,\"column\":1,\"value\":2,\"rowLabel\":\"Mon\",\"columnLabel\":\"b\"}"))
+    (should (equal (a2ui-json-encode (a2ui-chart-heatmap-cell scene 2))
+                   "{\"row\":0,\"column\":2,\"value\":null,\"rowLabel\":\"Mon\"}"))
+    ;; min and max fix the ramp's ends.
+    (let ((fixed (a2ui-chart-heatmap-scene values 400 240 (a2ui-chart-test--theme) :min 0 :max 12)))
+      (should (equal (dom-attr (car (dom-children (car (plist-get fixed :nodes)))) 'fill)
+                     (aref lut (a2ui-chart--heat-entry 1 0 12)))))
+    ;; The legend is a gradient between the ends.
+    (let ((svg (a2ui-chart-svg-string (a2ui-chart-svg scene 4))))
+      (should (string-search "linearGradient" svg))
+      (should (string-search ">1</text>" svg))
+      (should (string-search ">6</text>" svg)))))
+
+(ert-deftest a2ui-chart-heatmap-frame-thins-ticks ()
+  ;; A band per pixel gets a tick only where it is labelled.
+  (let* ((scene (a2ui-chart-frame-scene 400 240 (a2ui-chart-test--theme) :font-size 11
+                                        :x (list :labels (vconcat (mapcar #'number-to-string
+                                                                          (number-sequence 0 299)))
+                                                 :title "Hz")
+                                        :y (list :labels ["a" "b"])
+                                        :canvas t :strip-min 16))
+         (frame (plist-get scene :frame-nodes))
+         (marks (plist-get scene :mark-nodes))
+         (labels (seq-filter (lambda (n) (and (eq (dom-tag n) 'text)
+                                              (equal (dom-attr n 'text-anchor) "middle")))
+                             frame)))
+    (should (cl-every (lambda (n) (eq (dom-tag n) 'line)) marks))
+    (should (< (length marks) 40))
+    ;; Each label but the axis title has its tick.
+    (should (= (length marks) (+ 2 (1- (length labels)) 2)))
+    (should (seq-find (lambda (n) (equal (dom-text n) "Hz")) frame))
+    (should-not (plist-get scene :hotspots))
+    (should (plist-get scene :canvas))))
+
+(ert-deftest a2ui-chart-heatmap-paint ()
+  ;; Each pixel takes the colour of the cell under its centre.
+  (dolist (scale '(1 2))
+    (let* ((theme (a2ui-chart-test--theme))
+           (scene (a2ui-chart-heatmap-scene (a2ui-chart-test--json "[[0, 10, null], [5, 2, 8]]")
+                                            300 160 theme :canvas t :strip-min 16))
+           (canvas (plist-get scene :canvas))
+           (raster (a2ui-raster-create (* scale (- (nth 2 canvas) (nth 0 canvas)))
+                                       (* scale (- (nth 3 canvas) (nth 1 canvas)))))
+           (lut (cdr (a2ui-chart-heatmap-lut theme)))
+           (painted 0))
+      (should-not (plist-get scene :hotspots))
+      (should (eq (a2ui-chart-paint scene raster scale) raster))
+      (let ((plot (plist-get scene :plot)))
+        (dotimes (py (a2ui-raster-height raster))
+          (dotimes (px (a2ui-raster-width raster))
+            (let* ((x (+ (nth 0 canvas) (/ (+ px 0.5) scale)))
+                   (y (+ (nth 1 canvas) (/ (+ py 0.5) scale)))
+                   (i (a2ui-chart-heatmap-hit scene x y)))
+              ;; Leave out the axis line and ticks, painted over the cells.
+              (when (and i (< (+ (nth 0 plot) 1) x) (< y (- (nth 3 plot) 1)))
+                (cl-incf painted)
+                (should (= (aref (a2ui-raster-pixels raster) (+ px (* py (a2ui-raster-width raster))))
+                           (pcase i
+                             (2 (a2ui-raster-colour (plist-get theme :grid)))
+                             (_ (aref lut (a2ui-chart--heat-entry (aref [0 10 nil 5 2 8] i) 0 10)))))))))))
+      (should (> painted (* scale scale 1000)))
+      ;; The focus ring outlines a cell and is put back.
+      (let* ((before (copy-sequence (a2ui-raster-pixels raster)))
+             (saved (a2ui-chart-paint-focus scene raster 4 nil scale)))
+        (should saved)
+        (should-not (equal (a2ui-raster-pixels raster) before))
+        (should-not (a2ui-chart-paint-focus scene raster nil saved scale))
+        (should (equal (a2ui-raster-pixels raster) before))))))
+
+(ert-deftest a2ui-chart-heatmap-hover-map ()
+  (let* ((scene (a2ui-chart-heatmap-scene (a2ui-chart-test--json "[[1, 2, 3], [4, null, 6]]")
+                                          300 160 (a2ui-chart-test--theme) :canvas t :strip-min 16
+                                          :rows ["a" "b"]))
+         (canvas (plist-get scene :canvas)))
+    ;; Big cells: one area each.
+    (let ((map (a2ui-chart-hover-map scene 8 100)))
+      (should (= (length map) 6))
+      (should (equal (mapcar (lambda (a) (plist-get (nth 2 a) 'help-echo)) map)
+                     '("a, column 0: 1" "a, column 1: 2" "a, column 2: 3"
+                       "b, column 0: 4" "b, column 1: no value" "b, column 2: 6")))
+      (should (cl-every (lambda (a) (eq (nth 1 a) 'a2ui-chart)) map))
+      ;; Areas are canvas pixels and tile the plot.
+      (let ((first (car (car map))) (plot (plist-get scene :plot)))
+        (should (equal (cadr first) (cons (round (- (nth 0 plot) (nth 0 canvas)))
+                                          (round (- (nth 1 plot) (nth 1 canvas))))))))
+    ;; A limit groups cells into blocks with their mean.
+    (let ((map (a2ui-chart-hover-map scene 8 1)))
+      (should (= (length map) 1))
+      (should (equal (plist-get (nth 2 (car map)) 'help-echo) "a–b, columns 0–2: 3.2 (mean)")))
+    ;; Small cells are grouped until a block is CELL pixels.
+    (let* ((wide (a2ui-chart-heatmap-scene (a2ui-chart-test--matrix 2 400 (lambda (r c) (+ r c)))
+                                           300 160 (a2ui-chart-test--theme) :canvas t :strip-min 16))
+           (map (a2ui-chart-hover-map wide 8 5000)))
+      (should (< (length map) 100))
+      (should (cl-every (lambda (a) (let ((shape (car a))) (>= (- (car (cddr shape)) (car (cadr shape))) 6)))
+                         (butlast map))))))
+
+(ert-deftest a2ui-chart-heatmap-text ()
+  (let ((text (a2ui-chart-heatmap-text (a2ui-chart-test--json "[[0, 5, 10, null], [2, 4, 6, 8]]"))))
+    (should (equal (plist-get text :lines) '(" ▒█·" "░▒▓█")))
+    (should (equal (plist-get text :lo) "0"))
+    (should (equal (plist-get text :hi) "10"))
+    (should-not (plist-get text :caption)))
+  (should (equal (plist-get (a2ui-chart-heatmap-text [[1 2]] :min 0 :max 4) :lines) '("░▒")))
+  ;; At most 20 rows by 60 columns, block-averaged.
+  (let ((text (a2ui-chart-heatmap-text (a2ui-chart-test--matrix 300 200 #'+))))
+    (should (= (length (plist-get text :lines)) 20))
+    (should (cl-every (lambda (l) (= (length l) 50)) (plist-get text :lines)))
+    (should (equal (plist-get text :caption) "averaged from 300×200 to 20×50 cells"))))
+
 (provide 'a2ui-chart-test)
 ;;; a2ui-chart-test.el ends here
