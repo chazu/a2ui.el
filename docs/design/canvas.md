@@ -334,6 +334,7 @@ Run with `eldev test` (not plain `emacs --batch`; see the repository facts). The
 8. **Hover during streams** is off. Open: is that acceptable, or is the function-valued `help-echo` (C1) needed?
 9. **The canvas API may change** before Emacs 32 is released (it is on master). Everything goes through `a2ui-emacs-chart-canvas-p`, `a2ui-emacs--canvas-refresh` and one spec builder, so a change touches three functions.
 10. **No Emacs 32 here:** this machine has Emacs 31.1. C1, C7 and the manual checks need an Emacs 32 NS build (the user's).
+11. **The C1 probe exists; its results are pending.** `examples/canvas-probe.el` adds `M-x a2ui-canvas-probe`. It puts one case per C1 question in a buffer, asks y/n about what needs eyes (`:scale 0.5` on first draw and after refreshes, `:map` hover, the seams with `line-spacing` 0.2 and with text scaled +1, alpha), and measures the rest: function `help-echo` calls per motion, `posn-image` `eq` and `posn-object-x-y` from a click, and `canvas-refresh` rate from a 33 ms timer at 640×320 and 1280×640. It writes `*a2ui canvas probe report*` with one PASS, FAIL or SKIP line per question. It has not been run on an Emacs 32 build, so none of the expectations in §1, §5 and §6 (NS dropping `:scale`, seamless slices, the function `help-echo`) is confirmed yet. Results are pending a run on the user's NS build. Paste the report here when it is done. Without canvas, the probe says so and exits (`test/a2ui-examples-test.el` checks this in batch).
 
 ## 12. Implementation plan
 

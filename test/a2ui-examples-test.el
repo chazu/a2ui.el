@@ -6,8 +6,9 @@
 ;; replayed and their gated buttons pressed, the saved release
 ;; checklist is recalled, and the Kubernetes rollout is played to the
 ;; end along each of its decisions, and the live chart is fed and
-;; clicked.  None of them may draw a
-;; validation error.
+;; clicked.  None of them may draw a validation error.  The canvas
+;; probe needs an Emacs 32 GUI frame, so here it only has to bow out
+;; cleanly.
 
 ;;; Code:
 
@@ -19,7 +20,8 @@
     (expand-file-name ".." (file-name-directory (macroexp-file-name)))
     "The repository root.")
   (load (expand-file-name "examples/k8s-rollout.el" a2ui-examples-test--root) nil t)
-  (load (expand-file-name "examples/live-chart.el" a2ui-examples-test--root) nil t))
+  (load (expand-file-name "examples/live-chart.el" a2ui-examples-test--root) nil t)
+  (load (expand-file-name "examples/canvas-probe.el" a2ui-examples-test--root) nil t))
 
 (defun a2ui-examples-test--settle (buffer)
   "Wait until BUFFER has no render pending."
@@ -209,6 +211,30 @@ DECIDE is called with the run and its surface buffer.  Return the run."
         (should (a2ui-live-chart-run-stopped run))
         (ignore sent)))
     (should-not errors)))
+
+(ert-deftest a2ui-examples-canvas-probe-without-canvas ()
+  ;; Batch Emacs never has a frame that shows images, even on an
+  ;; Emacs 32 GUI build, so the probe says why and does nothing.
+  (should (a2ui-canvas-probe--unavailable-reason))
+  (when-let* ((old (get-buffer a2ui-canvas-probe--buffer))) (kill-buffer old))
+  (should-not (call-interactively #'a2ui-canvas-probe))
+  (should-not (get-buffer a2ui-canvas-probe--buffer))
+  (should-not (get-buffer a2ui-canvas-probe--report-buffer)))
+
+(ert-deftest a2ui-examples-canvas-probe-report ()
+  ;; One line per question, in order; unanswered ones are SKIP.
+  (let ((text (a2ui-canvas-probe--report
+               '((fps-640x320 pass "31.0 fps")
+                 (scale-first-draw fail "you answered n" "image-size (160 . 80)"))
+               '(("Emacs" . "32.0.50")))))
+    (should (string-prefix-p "a2ui canvas probe report" text))
+    (should (string-search "Emacs: 32.0.50\n" text))
+    (should (string-search "FAIL  :scale 0.5 survives the first draw\n      you answered n\n      image-size (160 . 80)\n" text))
+    (should (string-search "PASS  canvas-refresh from a 33 ms timer reaches 27 fps at 640x320\n      31.0 fps\n" text))
+    (should (string-search "SKIP  alpha shows on a canvas\n" text))
+    (should (= (cl-count-if (lambda (line) (string-match-p "\\`\\(PASS\\|FAIL\\|SKIP\\)  " line))
+                            (split-string text "\n"))
+               (length a2ui-canvas-probe--questions)))))
 
 (provide 'a2ui-examples-test)
 ;;; a2ui-examples-test.el ends here
