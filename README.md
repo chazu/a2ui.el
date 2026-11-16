@@ -26,10 +26,10 @@ Let AI agents draw native, interactive UI in Emacs: forms, tables, diffs and pic
 - **Status colours and conditional parts**: Text, Progress, Sparkline and Table cells take a `tone` (`success`, `warning`, `error` or `muted`) drawn with your theme's faces. Any component takes `visible`, bound to data, so an agent can show or hide parts of a surface without resending it.
 - **Live binding**: inputs write to the data model as you type, and checks run as you go. A field's errors show once you've touched it, or after a blocked submit.
 - **Works with the agents you already use**: gptel (native tools), agent-shell (Claude Code, Codex and other ACP agents), Claude Code or Codex in a terminal (through an MCP server inside Emacs), and any [AG-UI](https://docs.ag-ui.com) agent. See [Connecting an agent](#connecting-an-agent).
-- **Feedback for the model**: invalid surfaces come back to it as compact errors so it can fix them. AG-UI interrupts become Approve/Reject surfaces.
+- **Feedback for the model**: invalid surfaces come back to it as compact errors so it can fix them. AG-UI interrupts become forms generated from their `responseSchema`, or Approve/Reject surfaces without one.
 - **Token-efficient prompting**: models get a compact catalog digest of about 1,200 tokens, only when they ask for it, instead of a 5,000-token JSON Schema. `update_a2ui` changes part of a surface without resending it.
 - **Saved UIs**: agents can save named surfaces in a repository folder, list them, and recall them in a later conversation with their field values intact, or with new values filled in.
-- **Knowing when an agent waits**: while an agent waits for your button press, the mode line says so, and you're told if its surface is off screen. `M-x a2ui-goto-waiting` takes you there.
+- **Knowing when an agent waits**: while an agent waits for your button press or an AG-UI interrupt waits for your answer, the mode line says so, and you're told if its surface is off screen. `M-x a2ui-goto-waiting` takes you there.
 - **No agent required**: `a2ui-replay-file` renders a file of A2UI messages.
 
 ## Requirements
@@ -245,6 +245,13 @@ M-x a2ui-agui-send RET deploy the billing service RET
 
 The client declares `render_a2ui` to the agent, sends the catalog digest as context, and handles the AG-UI A2UI middleware's activity events. Behind that middleware, set `a2ui-agui-action-encoding` to `forwarded-props`.
 
+When a run ends in interrupts, each one opens its own surface:
+- An interrupt with a `responseSchema` gets a form built from the schema. Booleans become checkboxes, enums become pickers, strings become text fields (dates become date pickers), numbers with a `minimum` and a `maximum` become sliders, and nested objects become sections. Anything the form can't express, such as `oneOf` or `$ref`, becomes a field where you type JSON. Labels come from `title`, help text from `description`, starting values from `default`, and required fields are marked `*`.
+- Submit stays disabled until the form passes its checks (required fields, lengths, patterns, number ranges). The answer goes back with numbers as numbers and lists as lists. Cancel, or closing the surface with `C-c C-k`, tells the agent you declined.
+- An interrupt without a schema shows Approve and Reject; Reject answers `{"approved": false}`.
+
+The agent resumes once every interrupt has an answer. Until then they count as waiting: the mode line shows them and `M-x a2ui-goto-waiting` takes you to them. While they wait, buttons on the agent's other surfaces aren't sent, and `a2ui-agui-send` asks before cancelling them to send your message. An interrupt with an `expiresAt` is dropped when that time passes, and `a2ui-agui-abort` drops pending ones.
+
 `examples/agents/` has test agents, each run with `uv run`:
 - `deploy_agent.py` is scripted and needs no API key.
 - `llm_agent.py` is backed by OpenAI.
@@ -303,9 +310,9 @@ An inline surface is as live as one in its own buffer: fields, buttons and data 
 | `a2ui-mcp-start` / `a2ui-mcp-stop` | Run the MCP endpoint for Claude Code or Codex in a terminal |
 | `a2ui-agui-connect` | Start a thread with an agent from `a2ui-agui-agents`, or with a URL |
 | `a2ui-agui-send` | Send a message to the current agent; surfaces appear as it answers |
-| `a2ui-agui-abort` | Stop the running request |
+| `a2ui-agui-abort` | Stop the running request, and drop interrupts waiting for an answer |
 | `a2ui-list-surfaces` | Every live surface; `RET` shows one, `d` deletes it |
-| `a2ui-goto-waiting` | Go to the surface an agent is waiting on; clicking the mode line's "a2ui: waiting" does the same |
+| `a2ui-goto-waiting` | Go to the surface an agent is waiting on, including an AG-UI interrupt; clicking the mode line's "a2ui: waiting" does the same |
 | `a2ui-replay-file` | Feed a `.jsonl` file of A2UI messages into a local session |
 | `a2ui-show-log` | Every A2UI message in and out, as pretty JSON |
 | `a2ui-agui-show-log` | Raw AG-UI traffic, one event per line |
@@ -320,7 +327,7 @@ In a surface buffer:
 | `-` / `+` | Step a Slider (point on its value) |
 | `g` | Re-render |
 | `q` | Bury the buffer |
-| `C-c C-k` | Delete the surface; a model waiting in `a2ui_await_action` is told it was closed |
+| `C-c C-k` | Delete the surface; a model waiting in `a2ui_await_action` is told it was closed, and an AG-UI interrupt is cancelled |
 
 In a long-text edit buffer, `C-c C-c` saves and `C-c C-k` cancels. A Modal's popup closes with `C-c C-k` (or `C-c C-c`); edits in it go to the surface's data like any other.
 
@@ -381,7 +388,7 @@ New components and functions are registered per catalog:
 (a2ui-define-function emacs "projectRoot" () (project-root (project-current)))
 ```
 
-To act when an agent starts waiting for the user (an `alert`, a sound, a tab-bar badge), add a function to `a2ui-waiting-functions`; it is called with the agent's session and the surface id it waits on. `a2ui-waiting-change-hook` runs whenever a wait starts or ends, and `(a2ui-waiting)` lists the current waits.
+To act when an agent starts waiting for the user (an `alert`, a sound, a tab-bar badge), add a function to `a2ui-waiting-functions`; it is called with the agent's session and the surface id it waits on. `a2ui-waiting-change-hook` runs whenever a wait starts or ends, and `(a2ui-waiting)` lists the current waits. A transport whose waits aren't `a2ui_await_action` calls, as AG-UI interrupts aren't, reports them with `(a2ui-waiting-add KEY SESSION SURFACE-ID)` and `(a2ui-waiting-remove KEY)`.
 
 The files:
 

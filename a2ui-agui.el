@@ -41,7 +41,9 @@
 ;; the history as a `log_a2ui_event' tool call and result, as the
 ;; middleware would; set `a2ui-agui-action-encoding' to
 ;; `forwarded-props' for agents behind that middleware.  Interrupts
-;; are shown as small surfaces with Approve and Reject buttons.
+;; are shown as surfaces: a form generated from the interrupt's
+;; responseSchema, or Approve and Reject buttons without one.  While
+;; they wait for answers they count as waiting (`a2ui-waiting').
 ;;
 ;; This file depends only on `a2ui-core'; a renderer subscribes through
 ;; `a2ui-agui-session-functions'.
@@ -52,6 +54,7 @@
 (require 'subr-x)
 (require 'auth-source)
 (require 'url-parse)
+(require 'iso8601)
 (require 'a2ui-core)
 (require 'a2ui-tools)
 
@@ -142,6 +145,8 @@ It returns the process, or nil, and feeds the response to
   (applied (make-hash-table :test 'equal)) ; messageId -> operations applied
   interrupts                            ; pending interrupt objects
   resolutions                           ; interrupt id -> resume entry
+  forms                                 ; interrupt id -> form field tree
+  timers                                ; expiresAt timers of interrupts
   process run-id status
   (pending "")                          ; unparsed SSE text
   open-text open-tool                   ; ids of open *_CHUNK streams
@@ -169,7 +174,10 @@ Its session is announced through `a2ui-agui-session-functions'."
           (a2ui-session-create
            :name name
            :send-action-fn (lambda (message metadata)
-                             (a2ui-agui--outbound agent message metadata))))
+                             (a2ui-agui--outbound agent message metadata))
+           ;; Closing an unanswered interrupt's surface cancels it.
+           :on-change-fn (lambda (surface-id)
+                           (a2ui-agui--interrupt-closed agent surface-id))))
     (run-hook-with-args 'a2ui-agui-session-functions (a2ui-agui-agent-session agent))
     agent))
 
@@ -317,6 +325,8 @@ RESUME and FORWARDED-PROPS go into the RunAgentInput."
     (user-error "Agent %s is still running; wait or `a2ui-agui-abort'"
                 (a2ui-agui-agent-name agent)))
   (a2ui-agui--answer-pending agent)
+  ;; A run that does not resume the pending interrupts ends them.
+  (unless resume (a2ui-agui--drop-interrupts agent))
   (let ((input (a2ui-agui-run-input agent resume forwarded-props)))
     (setf (a2ui-agui-agent-run-id agent) (gethash "runId" input)
           (a2ui-agui-agent-pending agent) ""
@@ -329,18 +339,30 @@ RESUME and FORWARDED-PROPS go into the RunAgentInput."
           (funcall a2ui-agui-post-function agent (a2ui-json-encode input)))
     input))
 
-(defun a2ui-agui-send-message (agent text)
-  "Send the user message TEXT to AGENT and start a run."
+(defun a2ui-agui-send-message (agent text &optional cancel-pending)
+  "Send the user message TEXT to AGENT and start a run.
+While AGENT has pending interrupts, AG-UI requires the run to resume
+them: with CANCEL-PENDING, the unanswered ones are cancelled and the
+answered ones keep their answers; without, this signals `user-error'."
   (when (a2ui-agui-running-p agent)
     (user-error "Agent %s is still running; wait or `a2ui-agui-abort'"
                 (a2ui-agui-agent-name agent)))
-  ;; Pending calls are answered first: a tool result must follow the
-  ;; assistant message that made the call.
-  (a2ui-agui--answer-pending agent)
-  (a2ui-agui--add-message agent (a2ui-obj "id" (a2ui-agui--uuid) "role" "user" "content" text))
-  (a2ui-agui--text agent "user" text)
-  (setf (a2ui-agui-agent-retries agent) 0)
-  (a2ui-agui-run agent))
+  (let ((n (length (a2ui-agui--unanswered agent)))
+        resume)
+    (when (a2ui-agui-agent-interrupts agent)
+      (unless cancel-pending
+        (user-error "Agent %s has %d pending request(s); answer them first (M-x a2ui-goto-waiting)"
+                    (a2ui-agui-agent-name agent) n))
+      (setq resume (a2ui-agui--resume-entries agent))
+      (a2ui-agui--drop-interrupts agent)
+      (a2ui-agui--text agent "status" (format "[cancelled %d pending request(s)]" n)))
+    ;; Pending calls are answered first: a tool result must follow the
+    ;; assistant message that made the call.
+    (a2ui-agui--answer-pending agent)
+    (a2ui-agui--add-message agent (a2ui-obj "id" (a2ui-agui--uuid) "role" "user" "content" text))
+    (a2ui-agui--text agent "user" text)
+    (setf (a2ui-agui-agent-retries agent) 0)
+    (a2ui-agui-run agent :resume resume)))
 
 ;;;; Outbound actions
 
@@ -360,9 +382,16 @@ surface asked for it."
         (a2ui-agui--send-action agent action metadata))))))
 
 (defun a2ui-agui--send-action (agent action metadata)
-  "Send ACTION, with METADATA, to AGENT as the start of a run."
-  (if (a2ui-agui-running-p agent)
-      (message "a2ui: %s is busy; try again when it finishes" (a2ui-agui-agent-name agent))
+  "Send ACTION, with METADATA, to AGENT as the start of a run.
+Not while AGENT's interrupts wait for answers: that run would have to
+resume them."
+  (cond
+   ((a2ui-agui-agent-interrupts agent)
+    (message "a2ui: answer %s's pending request first (M-x a2ui-goto-waiting)"
+             (a2ui-agui-agent-name agent)))
+   ((a2ui-agui-running-p agent)
+    (message "a2ui: %s is busy; try again when it finishes" (a2ui-agui-agent-name agent)))
+   (t
     (let ((props (a2ui-obj)))
       (when-let* ((model (and metadata (gethash "a2uiClientDataModel" metadata))))
         (puthash "a2uiClientDataModel" model props))
@@ -383,7 +412,7 @@ surface asked for it."
       (a2ui-agui--text agent "status" (format "[%s on %s]" (gethash "name" action)
                                               (gethash "surfaceId" action)))
       (setf (a2ui-agui-agent-retries agent) 0)
-      (a2ui-agui-run agent :forwarded-props props))))
+      (a2ui-agui-run agent :forwarded-props props)))))
 
 (defvar a2ui-agui--current-call nil
   "The id of the `render_a2ui' call whose operations are being applied.")
@@ -466,60 +495,642 @@ edits, and a long stream is not validated again and again."
 
 ;;;; Interrupts
 
+;; Each interrupt from a RUN_FINISHED gets a surface.  Without a
+;; responseSchema it has Approve and Reject; with one, a form generated
+;; from the schema (see `a2ui-agui--form-field').  Answers are kept
+;; until every interrupt has one, then a single run resumes them all.
+
+(defconst a2ui-agui--form-unsupported
+  '("oneOf" "anyOf" "allOf" "not" "if" "then" "else" "$ref" "$defs"
+    "prefixItems" "patternProperties")
+  "Schema keywords whose subschema is answered as JSON text.")
+
+(defconst a2ui-agui--form-max-depth 4
+  "How deep sections nest in an interrupt form before JSON fields.")
+
+(defconst a2ui-agui--form-max-fields 100
+  "Fields in an interrupt form above which it is one JSON field.")
+
+(defun a2ui-agui--has (object key)
+  "Return non-nil when the JSON OBJECT has KEY, even with a null value."
+  (not (eq (gethash key object 'absent) 'absent)))
+
+(defun a2ui-agui--pointer-escape (segment)
+  "Escape SEGMENT for a JSON Pointer (RFC 6901)."
+  (string-replace "/" "~1" (string-replace "~" "~0" segment)))
+
+(defun a2ui-agui--schema-type (schema)
+  "Return (TYPE . NULLABLE) for SCHEMA's `type', or `bad'.
+TYPE is nil when there is none; [T, \"null\"] is T, nullable."
+  (let ((type (gethash "type" schema)))
+    (cond ((null type) (cons nil nil))
+          ((stringp type) (cons type nil))
+          ((and (vectorp type) (= (length type) 1) (stringp (aref type 0)))
+           (cons (aref type 0) nil))
+          ((and (vectorp type) (= (length type) 2) (seq-contains-p type "null")
+                (seq-every-p #'stringp type))
+           (cons (seq-find (lambda (x) (not (equal x "null"))) type) t))
+          (t 'bad))))
+
+(defun a2ui-agui--scalar-p (value)
+  "Return non-nil when the JSON VALUE is a string, number, boolean or null."
+  (not (or (hash-table-p value) (vectorp value))))
+
+(defun a2ui-agui--form-kind (schema type depth)
+  "Return the kind of field for SCHEMA, of TYPE, at section DEPTH."
+  (let ((enum (gethash "enum" schema))
+        (items (gethash "items" schema)))
+    (cond
+     ((a2ui-agui--has schema "const") 'const)
+     ((eq (gethash "readOnly" schema) t) 'readonly)
+     ((seq-some (lambda (k) (a2ui-agui--has schema k)) a2ui-agui--form-unsupported) 'json)
+     ((and (a2ui-agui--has schema "additionalProperties")
+           (not (a2ui-agui--has schema "properties")))
+      'json)
+     ((eq type 'bad) 'json)
+     ((and (vectorp enum) (> (length enum) 0) (seq-every-p #'a2ui-agui--scalar-p enum)
+           (member (car type) '(nil "string" "number" "integer" "boolean")))
+      'choice)
+     (t
+      (pcase (car type)
+        ("boolean" 'boolean)
+        ("string" (if (member (gethash "format" schema) '("date" "date-time" "time")) 'date 'text))
+        ((or "number" "integer")
+         (if (and (numberp (gethash "minimum" schema)) (numberp (gethash "maximum" schema)))
+             'slider
+           'number))
+        ("array" (if (and (hash-table-p items) (vectorp (gethash "enum" items))
+                          (seq-every-p #'a2ui-agui--scalar-p (gethash "enum" items)))
+                     'multi
+                   'json))
+        ("object" (if (and (hash-table-p (gethash "properties" schema))
+                           (<= depth a2ui-agui--form-max-depth))
+                      'object
+                    'json))
+        (_ 'json))))))
+
+(defun a2ui-agui--form-field (schema key segments required depth)
+  "Return the field for SCHEMA, property KEY at SEGMENTS under /form.
+REQUIRED says whether the parent requires it; DEPTH is how many
+sections enclose it.  A field is a plist: :kind, :path, :id,
+:name, :label, :required, :nullable, :schema, :type and, for an
+object, :children."
+  (let* ((s (if (hash-table-p schema) schema (a2ui-obj)))
+         (type (a2ui-agui--schema-type s))
+         (kind (if (hash-table-p schema) (a2ui-agui--form-kind s type depth) 'json))
+         (pointer (concat "/form" (mapconcat (lambda (seg) (concat "/" (a2ui-agui--pointer-escape seg)))
+                                             segments "")))
+         (name (or (and (stringp (gethash "title" s)) (not (string-empty-p (gethash "title" s)))
+                        (gethash "title" s))
+                   key "Answer"))
+         (field (list :kind kind :path pointer :id (concat "f" (substring pointer 5))
+                      :name name
+                      :label (concat name (if (eq kind 'json) " (JSON)" "") (if required " *" ""))
+                      :required required
+                      :nullable (and (consp type) (cdr type))
+                      :type (and (consp type) (car type))
+                      :schema s)))
+    (when (eq kind 'object)
+      (let ((req (append (gethash "required" s) nil)) children)
+        (maphash (lambda (k v)
+                   (push (a2ui-agui--form-field v k (append segments (list k))
+                                                (and (member k req) t) (1+ depth))
+                         children))
+                 (gethash "properties" s))
+        (setq field (plist-put field :children (nreverse children)))))
+    field))
+
+(defun a2ui-agui--form-count (field)
+  "Return the number of input fields in FIELD."
+  (if (eq (plist-get field :kind) 'object)
+      (apply #'+ (mapcar #'a2ui-agui--form-count (plist-get field :children)))
+    1))
+
+(defun a2ui-agui--form (schema)
+  "Return the root field of an interrupt form for the JSON SCHEMA.
+A form with more than `a2ui-agui--form-max-fields' fields becomes a
+single JSON field for the whole payload."
+  (let ((root (a2ui-agui--form-field schema nil nil t 0)))
+    (if (> (a2ui-agui--form-count root) a2ui-agui--form-max-fields)
+        (a2ui-agui--form-field nil nil nil t 0)
+      root)))
+
+(defun a2ui-agui--form-initial (field)
+  "Return the initial data model value of FIELD."
+  (let* ((s (plist-get field :schema))
+         (default (gethash "default" s 'absent))
+         (given (not (eq default 'absent))))
+    (pcase (plist-get field :kind)
+      ('boolean (if (memq default '(t :false)) default :false))
+      ('choice (if (and given default) (vector (a2ui-stringify default)) []))
+      ('multi (if (vectorp default) (vconcat (mapcar #'a2ui-stringify default)) []))
+      ((or 'text 'date) (if (stringp default) default ""))
+      ('slider (if (numberp default) default (gethash "minimum" s)))
+      ('number (if (numberp default) (a2ui-stringify default) ""))
+      ('json (if given (a2ui-json-encode default) ""))
+      ('object (let ((obj (a2ui-obj)))
+                 (dolist (child (plist-get field :children) obj)
+                   (unless (memq (plist-get child :kind) '(const readonly))
+                     (puthash (car (last (a2ui-pointer-segments (plist-get child :path))))
+                              (a2ui-agui--form-initial child) obj))))))))
+
+(defun a2ui-agui--form-check (field condition message &optional optional)
+  "Return a check of FIELD with CONDITION and MESSAGE.
+OPTIONAL wraps CONDITION so that an empty field passes."
+  (a2ui-obj "condition"
+            (if optional
+                (a2ui-obj "call" "or"
+                          "args" (a2ui-obj "values"
+                                           (vector (a2ui-obj "call" "not"
+                                                             "args" (a2ui-obj "value" (a2ui-agui--form-required field)))
+                                                   condition)))
+              condition)
+            "message" message))
+
+(defun a2ui-agui--form-required (field)
+  "Return the `required' call on FIELD's value."
+  (a2ui-obj "call" "required" "args" (a2ui-obj "value" (a2ui-obj "path" (plist-get field :path)))))
+
+(defun a2ui-agui--range-text (min max unit)
+  "Describe the range MIN to MAX, either of which may be nil, with UNIT."
+  (cond ((and min max) (format "%s to %s%s" (a2ui-stringify min) (a2ui-stringify max) unit))
+        (min (format "at least %s%s" (a2ui-stringify min) unit))
+        (t (format "at most %s%s" (a2ui-stringify max) unit))))
+
+(defun a2ui-agui--form-checks (field &optional relaxed)
+  "Return the Submit button's checks for FIELD and the fields in it.
+RELAXED, inside an optional object, leaves out required checks, which
+only apply when the object is filled in; Submit catches those."
+  (let* ((s (plist-get field :schema))
+         (kind (plist-get field :kind))
+         (name (plist-get field :name))
+         (value (a2ui-obj "path" (plist-get field :path)))
+         (must (and (plist-get field :required) (not (plist-get field :nullable)) (not relaxed)))
+         (opt (not must))
+         checks)
+    (cl-flet ((add (condition message) (push (a2ui-agui--form-check field condition message opt) checks)))
+      (pcase kind
+        ('object
+         (dolist (child (plist-get field :children))
+           (setq checks (append (reverse (a2ui-agui--form-checks
+                                          child (or relaxed (not (plist-get field :required)))))
+                                checks))))
+        ((or 'text 'number 'date 'choice 'multi 'json)
+         (when must
+           (push (a2ui-obj "condition" (a2ui-agui--form-required field)
+                           "message" (format "%s is required" name))
+                 checks))
+         (when (eq kind 'text)
+           (let ((min (gethash "minLength" s)) (max (gethash "maxLength" s)))
+             (when (or (numberp min) (numberp max))
+               (add (a2ui-obj "call" "length" "args" (a2ui-obj "value" value "min" min "max" max))
+                    (format "%s must be %s" name (a2ui-agui--range-text min max " characters")))))
+           (when (stringp (gethash "pattern" s))
+             (add (a2ui-obj "call" "regex" "args" (a2ui-obj "value" value "pattern" (gethash "pattern" s)))
+                  (format "%s must match %s" name (gethash "pattern" s))))
+           (when (equal (gethash "format" s) "email")
+             (add (a2ui-obj "call" "email" "args" (a2ui-obj "value" value))
+                  (format "%s must be an email address" name))))
+         (when (eq kind 'number)
+           (let ((min (gethash "minimum" s)) (max (gethash "maximum" s))
+                 (args (a2ui-obj "value" value)))
+             (when (numberp min) (puthash "min" min args))
+             (when (numberp max) (puthash "max" max args))
+             (add (a2ui-obj "call" "numeric" "args" args)
+                  (concat name " must be a number"
+                          (if (or (numberp min) (numberp max))
+                              (concat " " (a2ui-agui--range-text (and (numberp min) min)
+                                                                 (and (numberp max) max) ""))
+                            "")))
+             (when (equal (plist-get field :type) "integer")
+               (add (a2ui-obj "call" "regex" "args" (a2ui-obj "value" value "pattern" "^-?[0-9]+$"))
+                    (format "%s must be a whole number" name)))))
+         (when (eq kind 'multi)
+           (let ((min (gethash "minItems" s)) (max (gethash "maxItems" s)))
+             (when (or (numberp min) (numberp max))
+               (add (a2ui-obj "call" "length" "args" (a2ui-obj "value" value "min" min "max" max))
+                    (concat "Choose " (a2ui-agui--range-text min max "")))))))))
+    (nreverse checks)))
+
+(defun a2ui-agui--options (values)
+  "Return ChoicePicker options for the enum VALUES, stringified."
+  (vconcat (mapcar (lambda (v) (let ((text (a2ui-stringify v)))
+                                 (a2ui-obj "label" text "value" text)))
+                   values)))
+
+(defun a2ui-agui--form-components (field sections)
+  "Return (IDS . COMPONENTS) showing FIELD.
+IDS go in the parent Column.  SECTIONS non-nil means the catalog has
+Section; otherwise an object is a titled Card."
+  (let* ((id (plist-get field :id))
+         (s (plist-get field :schema))
+         (label (plist-get field :label))
+         (value (a2ui-obj "path" (plist-get field :path)))
+         (about (and (stringp (gethash "description" s))
+                     (a2ui-obj "id" (concat id "#about") "component" "Text" "variant" "caption"
+                               "text" (gethash "description" s))))
+         (main
+          (pcase (plist-get field :kind)
+            ('boolean (list (a2ui-obj "id" id "component" "CheckBox" "label" label "value" value)))
+            ('choice (list (a2ui-obj "id" id "component" "ChoicePicker" "label" label
+                                     "variant" "mutuallyExclusive"
+                                     "options" (a2ui-agui--options (gethash "enum" s))
+                                     "value" value)))
+            ('multi (list (a2ui-obj "id" id "component" "ChoicePicker" "label" label
+                                    "variant" "multipleSelection"
+                                    "options" (a2ui-agui--options (gethash "enum" (gethash "items" s)))
+                                    "value" value)))
+            ('date (let ((format (gethash "format" s)))
+                     (list (a2ui-obj "id" id "component" "DateTimeInput" "label" label "value" value
+                                     "enableDate" (a2ui-bool (not (equal format "time")))
+                                     "enableTime" (a2ui-bool (not (equal format "date")))))))
+            ('text (list (a2ui-obj "id" id "component" "TextField" "label" label "value" value
+                                   "variant" (cond ((eq (gethash "writeOnly" s) t) "obscured")
+                                                   ((and (numberp (gethash "maxLength" s))
+                                                         (> (gethash "maxLength" s) 200))
+                                                    "longText")
+                                                   (t "shortText")))))
+            ('slider (list (a2ui-obj "id" id "component" "Slider" "label" label "value" value
+                                     "min" (gethash "minimum" s) "max" (gethash "maximum" s))))
+            ('number (list (a2ui-obj "id" id "component" "TextField" "label" label "value" value
+                                     "variant" "number")))
+            ('json (list (a2ui-obj "id" id "component" "TextField" "label" label "value" value
+                                   "variant" "longText")))
+            ('readonly (list (a2ui-obj "id" id "component" "Text"
+                                       "text" (format "**%s**: %s" (plist-get field :name)
+                                                      (a2ui-stringify (gethash "default" s))))))
+            ('const nil)
+            ('object
+             (let* ((col (concat id "#col"))
+                    (title (concat id "#title"))
+                    (parts (mapcar (lambda (c) (a2ui-agui--form-components c sections))
+                                   (plist-get field :children)))
+                    (ids (apply #'append (mapcar #'car parts)))
+                    (inner (apply #'append (mapcar #'cdr parts))))
+               (append
+                (if sections
+                    (list (a2ui-obj "id" id "component" "Section" "title" label "child" col)
+                          (a2ui-obj "id" col "component" "Column" "children" (vconcat ids)))
+                  (list (a2ui-obj "id" id "component" "Card" "child" col)
+                        (a2ui-obj "id" col "component" "Column" "children" (vconcat (cons title ids)))
+                        (a2ui-obj "id" title "component" "Text" "variant" "h4" "text" label)))
+                inner))))))
+    (if (null main)
+        (cons nil nil)
+      (cons (if about (list id (gethash "id" about)) (list id))
+            (append main (and about (list about)))))))
+
+;;;;; Building the payload
+
+(defvar a2ui-agui--form-errors nil
+  "Messages collected while an interrupt form's payload is built.")
+
+(defun a2ui-agui--form-error (format-string &rest args)
+  "Note a payload error, formatted from FORMAT-STRING and ARGS."
+  (push (apply #'format format-string args) a2ui-agui--form-errors))
+
+(defun a2ui-agui--form-empty (field)
+  "Return what an empty FIELD contributes: null, omission or an error."
+  (cond ((not (plist-get field :required)) 'omit)
+        ((plist-get field :nullable) nil)
+        (t (a2ui-agui--form-error "%s is required" (plist-get field :name)) 'omit)))
+
+(defun a2ui-agui--check-string (field text)
+  "Check TEXT against FIELD's string keywords."
+  (let* ((s (plist-get field :schema))
+         (name (plist-get field :name))
+         (min (gethash "minLength" s)) (max (gethash "maxLength" s))
+         (pattern (gethash "pattern" s)))
+    (when (or (and (numberp min) (< (length text) min))
+              (and (numberp max) (> (length text) max)))
+      (a2ui-agui--form-error "%s must be %s" name
+                             (a2ui-agui--range-text (and (numberp min) min) (and (numberp max) max)
+                                                    " characters")))
+    (when (and (stringp pattern)
+               (not (ignore-errors (string-match-p (a2ui-js-regex-to-emacs pattern) text))))
+      (a2ui-agui--form-error "%s must match %s" name pattern))
+    (when (and (equal (gethash "format" s) "email")
+               (not (string-match-p "\\`[^[:space:]@]+@[^[:space:]@]+\\.[^[:space:]@]+\\'" text)))
+      (a2ui-agui--form-error "%s must be an email address" name))))
+
+(defun a2ui-agui--check-number (field number)
+  "Check NUMBER against FIELD's numeric keywords."
+  (let* ((s (plist-get field :schema))
+         (name (plist-get field :name))
+         (num (lambda (k) (let ((v (gethash k s))) (and (numberp v) v))))
+         (min (funcall num "minimum")) (max (funcall num "maximum"))
+         (xmin (funcall num "exclusiveMinimum")) (xmax (funcall num "exclusiveMaximum"))
+         (step (funcall num "multipleOf")))
+    (when (or (and min (< number min)) (and max (> number max)))
+      (a2ui-agui--form-error "%s must be %s" name (a2ui-agui--range-text min max "")))
+    (when (and xmin (<= number xmin))
+      (a2ui-agui--form-error "%s must be more than %s" name (a2ui-stringify xmin)))
+    (when (and xmax (>= number xmax))
+      (a2ui-agui--form-error "%s must be less than %s" name (a2ui-stringify xmax)))
+    (when (and step (> step 0)
+               (let ((q (/ (float number) step)))
+                 (> (abs (- q (fround q))) 1e-9)))
+      (a2ui-agui--form-error "%s must be a multiple of %s" name (a2ui-stringify step)))))
+
+(defun a2ui-agui--enum-member (values text)
+  "Return (MEMBER) for the member of VALUES whose string is TEXT, or nil."
+  (seq-some (lambda (v) (and (equal (a2ui-stringify v) text) (list v))) values))
+
+(defun a2ui-agui--form-blank-p (field value)
+  "Return non-nil when VALUE, FIELD's payload, counts as not set."
+  (or (eq value 'omit)
+      (memq (plist-get field :kind) '(const readonly))
+      (and (eq (plist-get field :kind) 'boolean) (eq value :false))
+      (and (eq (plist-get field :kind) 'multi) (equal value []))
+      (and (eq (plist-get field :kind) 'object) (hash-table-p value) (hash-table-empty-p value))))
+
+(defun a2ui-agui--form-payload (field raw)
+  "Return FIELD's payload from RAW, its value in the data model.
+`omit' means the field is left out.  Problems are noted with
+`a2ui-agui--form-error'."
+  (let* ((s (plist-get field :schema))
+         (name (plist-get field :name)))
+    (pcase (plist-get field :kind)
+      ('const (gethash "const" s))
+      ('readonly (if (a2ui-agui--has s "default") (gethash "default" s) 'omit))
+      ('boolean (a2ui-bool (a2ui-true-p raw)))
+      ('choice
+       (let ((text (and (vectorp raw) (> (length raw) 0) (aref raw 0))))
+         (if (null text)
+             (a2ui-agui--form-empty field)
+           (if-let* ((member (a2ui-agui--enum-member (gethash "enum" s) text)))
+               (car member)
+             (a2ui-agui--form-error "%s must be one of %s" name
+                                    (mapconcat #'a2ui-stringify (gethash "enum" s) ", "))
+             'omit))))
+      ('multi
+       (let* ((values (gethash "enum" (gethash "items" s)))
+              (chosen (append raw nil))
+              (min (gethash "minItems" s)) (max (gethash "maxItems" s))
+              (bad (seq-remove (lambda (text) (a2ui-agui--enum-member values text)) chosen))
+              (result (vconcat (seq-filter (lambda (v) (member (a2ui-stringify v) chosen)) values))))
+         (cond
+          (bad (a2ui-agui--form-error "%s must be chosen from %s" name
+                                      (mapconcat #'a2ui-stringify values ", "))
+               'omit)
+          ((= (length result) 0) (a2ui-agui--form-empty field))
+          (t (when (or (and (numberp min) (< (length result) min))
+                       (and (numberp max) (> (length result) max)))
+               (a2ui-agui--form-error "Choose %s" (a2ui-agui--range-text (and (numberp min) min)
+                                                                         (and (numberp max) max) "")))
+             result))))
+      ((or 'text 'date)
+       (let ((text (a2ui-stringify raw)))
+         (if (string-empty-p text)
+             (a2ui-agui--form-empty field)
+           (when (eq (plist-get field :kind) 'text) (a2ui-agui--check-string field text))
+           text)))
+      ('slider
+       (let ((number (or (a2ui-number raw) (gethash "minimum" s))))
+         (when (equal (plist-get field :type) "integer") (setq number (round number)))
+         (a2ui-agui--check-number field number)
+         number))
+      ('number
+       (let ((text (string-trim (a2ui-stringify raw))))
+         (cond
+          ((string-empty-p text) (a2ui-agui--form-empty field))
+          ((not (a2ui-number text)) (a2ui-agui--form-error "%s must be a number" name) 'omit)
+          ((and (equal (plist-get field :type) "integer")
+                (not (string-match-p "\\`-?[0-9]+\\'" text)))
+           (a2ui-agui--form-error "%s must be a whole number" name) 'omit)
+          (t (let ((number (a2ui-number text)))
+               (a2ui-agui--check-number field number)
+               number)))))
+      ('json
+       (let ((text (string-trim (a2ui-stringify raw))))
+         (if (string-empty-p text)
+             (a2ui-agui--form-empty field)
+           (condition-case nil
+               (a2ui-json-parse text)
+             (json-error (a2ui-agui--form-error "%s is not valid JSON" name) 'omit)))))
+      ('object
+       (let ((obj (a2ui-obj)) (blank t) (errors nil))
+         (let ((a2ui-agui--form-errors nil))
+           (dolist (child (plist-get field :children))
+             (let* ((key (car (last (a2ui-pointer-segments (plist-get child :path)))))
+                    (value (a2ui-agui--form-payload
+                            child (and (hash-table-p raw) (gethash key raw)))))
+               (unless (a2ui-agui--form-blank-p child value) (setq blank nil))
+               (unless (eq value 'omit) (puthash key value obj))))
+           (setq errors a2ui-agui--form-errors))
+         (if (and blank (not (plist-get field :required)))
+             'omit
+           (setq a2ui-agui--form-errors (append errors a2ui-agui--form-errors))
+           obj))))))
+
+(defun a2ui-agui--form-submit (form surface)
+  "Return (PAYLOAD . ERRORS) for the interrupt FORM shown on SURFACE.
+ERRORS lists messages, oldest first; the payload counts only without."
+  (let* ((a2ui-agui--form-errors nil)
+         (payload (a2ui-agui--form-payload form (a2ui-get surface (plist-get form :path)))))
+    (cons (if (eq payload 'omit) nil payload) (reverse a2ui-agui--form-errors))))
+
+;;;;; Showing interrupts
+
+(defun a2ui-agui--interrupt-surface-id (iid)
+  "Return the id of the surface showing interrupt IID."
+  (concat a2ui-agui--interrupt-prefix iid))
+
+(defun a2ui-agui--interrupt-time (interrupt)
+  "Return INTERRUPT's expiresAt as a Lisp time, or nil if it does not parse."
+  (let ((text (gethash "expiresAt" interrupt)))
+    (and (stringp text)
+         (ignore-errors (encode-time (iso8601-parse text))))))
+
+(defun a2ui-agui--button (id label name variant iid)
+  "Return a Button ID with LABEL sending event NAME about interrupt IID.
+VARIANT is the button's style."
+  (list (a2ui-obj "id" (concat id "-label") "component" "Text" "text" label)
+        (a2ui-obj "id" id "component" "Button" "child" (concat id "-label")
+                  "variant" variant
+                  "action" (a2ui-obj "event" (a2ui-obj "name" name
+                                                       "context" (a2ui-obj "interruptId" iid))))))
+
+(defun a2ui-agui--interrupt-components (agent interrupt catalog)
+  "Return (COMPONENTS . DATA) for AGENT's INTERRUPT surface in CATALOG.
+DATA is the initial data model, or nil without a form."
+  (let* ((iid (gethash "id" interrupt))
+         (schema (gethash "responseSchema" interrupt))
+         (message (gethash "message" interrupt))
+         (reason (gethash "reason" interrupt)))
+    (if (not (hash-table-p schema))
+        (cons (append
+               (list (a2ui-obj "id" "root" "component" "Column"
+                               "children" ["title" "message" "buttons"])
+                     (a2ui-obj "id" "title" "component" "Text" "variant" "h3"
+                               "text" (format "%s asks you to confirm" (a2ui-agui-agent-name agent)))
+                     (a2ui-obj "id" "message" "component" "Text"
+                               "text" (or message (format "Reason: %s" reason)))
+                     (a2ui-obj "id" "buttons" "component" "Row" "children" ["approve" "reject"]))
+               (a2ui-agui--button "approve" "Approve" "approve" "primary" iid)
+               (a2ui-agui--button "reject" "Reject" "reject" "default" iid))
+              nil)
+      (let* ((form (a2ui-agui--form schema))
+             (specs (and catalog (a2ui-catalog-component-specs catalog)))
+             (sections (and specs (gethash "Section" specs) t))
+             (fields (if (eq (plist-get form :kind) 'object)
+                         (let ((parts (mapcar (lambda (c) (a2ui-agui--form-components c sections))
+                                              (plist-get form :children))))
+                           (cons (apply #'append (mapcar #'car parts))
+                                 (apply #'append (mapcar #'cdr parts))))
+                       (a2ui-agui--form-components form sections)))
+             (expires (a2ui-agui--interrupt-time interrupt))
+             (header
+              (delq nil
+                    (list (a2ui-obj "id" "title" "component" "Text" "variant" "h3"
+                                    "text" (or (and (stringp (gethash "title" schema)) (gethash "title" schema))
+                                               (format "%s needs your input" (a2ui-agui-agent-name agent))))
+                          (and (stringp message)
+                               (a2ui-obj "id" "message" "component" "Text" "text" message))
+                          (and (stringp reason)
+                               (a2ui-obj "id" "reason" "component" "Text" "variant" "caption"
+                                         "text" (format "Reason: %s" reason)))
+                          (and expires
+                               (a2ui-obj "id" "expires" "component" "Text" "variant" "caption"
+                                         "text" (format-time-string "Answer by %H:%M" expires)))
+                          (and (stringp (gethash "description" schema))
+                               (a2ui-obj "id" "about" "component" "Text" "variant" "caption"
+                                         "text" (gethash "description" schema))))))
+             (submit (a2ui-agui--button "submit" "Submit" "submit" "primary" iid)))
+        (puthash "checks" (vconcat (a2ui-agui--form-checks form)) (nth 1 submit))
+        (setf (alist-get iid (a2ui-agui-agent-forms agent) nil nil #'equal) form)
+        (cons (append
+               (list (a2ui-obj "id" "root" "component" "Column"
+                               "children" (vconcat (mapcar (lambda (c) (gethash "id" c)) header)
+                                                   (car fields)
+                                                   ["errors" "buttons"])))
+               header
+               (cdr fields)
+               (list (a2ui-obj "id" "errors" "component" "Text" "tone" "error"
+                               "text" (a2ui-obj "path" "/errors")
+                               "visible" (a2ui-obj "path" "/hasErrors"))
+                     (a2ui-obj "id" "buttons" "component" "Row" "children" ["submit" "cancel"]))
+               submit
+               (a2ui-agui--button "cancel" "Cancel" "cancel" "default" iid))
+              (a2ui-obj "form" (a2ui-agui--form-initial form)
+                        "errors" ""
+                        "hasErrors" :false))))))
+
 (defun a2ui-agui--show-interrupts (agent interrupts)
-  "Show each of INTERRUPTS from AGENT as a surface with two buttons."
-  (setf (a2ui-agui-agent-interrupts agent) (append interrupts nil)
-        (a2ui-agui-agent-resolutions agent) nil)
-  (seq-doseq (interrupt interrupts)
-    (let* ((iid (gethash "id" interrupt))
-           (sid (concat a2ui-agui--interrupt-prefix iid))
-           (button (lambda (id label name variant)
-                     (list (a2ui-obj "id" (concat id "-label") "component" "Text" "text" label)
-                           (a2ui-obj "id" id "component" "Button" "child" (concat id "-label")
-                                     "variant" variant
-                                     "action" (a2ui-obj "event" (a2ui-obj "name" name
-                                                                          "context" (a2ui-obj "interruptId" iid))))))))
-      (a2ui-agui--apply-operations
-       agent
-       (list (a2ui-obj "version" "v0.9"
-                       "createSurface" (a2ui-obj "surfaceId" sid "catalogId" a2ui-basic-catalog-id))
-             (a2ui-obj "version" "v0.9"
-                       "updateComponents"
-                       (a2ui-obj "surfaceId" sid
-                                 "components"
-                                 (vconcat
-                                  (list (a2ui-obj "id" "root" "component" "Column"
-                                                  "children" ["title" "message" "buttons"])
-                                        (a2ui-obj "id" "title" "component" "Text" "variant" "h3"
-                                                  "text" (format "%s asks you to confirm"
-                                                                 (a2ui-agui-agent-name agent)))
-                                        (a2ui-obj "id" "message" "component" "Text"
-                                                  "text" (or (gethash "message" interrupt)
-                                                             (format "Reason: %s" (gethash "reason" interrupt))))
-                                        (a2ui-obj "id" "buttons" "component" "Row"
-                                                  "children" ["approve" "reject"]))
-                                  (funcall button "approve" "Approve" "approve" "primary")
-                                  (funcall button "reject" "Reject" "reject" "default"))))))))
+  "Show each of INTERRUPTS from AGENT as a surface.
+An interrupt with a responseSchema gets a form; one without, Approve
+and Reject buttons.  Each counts as waiting until it is answered."
+  (a2ui-agui--drop-interrupts agent)
+  (setf (a2ui-agui-agent-interrupts agent) (append interrupts nil))
+  (let* ((session (a2ui-agui-agent-session agent))
+         (catalog-id (a2ui-agui--default-catalog-id agent))
+         (catalog (gethash catalog-id (a2ui-session-catalogs session))))
+    (seq-doseq (interrupt interrupts)
+      (let* ((iid (gethash "id" interrupt))
+             (sid (a2ui-agui--interrupt-surface-id iid))
+             (parts (a2ui-agui--interrupt-components agent interrupt catalog))
+             (expires (a2ui-agui--interrupt-time interrupt)))
+        (a2ui-agui--apply-operations
+         agent
+         (delq nil
+               (list (a2ui-obj "version" "v0.9"
+                               "createSurface" (a2ui-obj "surfaceId" sid "catalogId" catalog-id))
+                     (and (cdr parts)
+                          (a2ui-obj "version" "v0.9"
+                                    "updateDataModel" (a2ui-obj "surfaceId" sid "path" "/" "value" (cdr parts))))
+                     (a2ui-obj "version" "v0.9"
+                               "updateComponents" (a2ui-obj "surfaceId" sid "components" (vconcat (car parts)))))))
+        (when expires
+          (push (run-at-time expires nil #'a2ui-agui--expire agent iid)
+                (a2ui-agui-agent-timers agent)))
+        (a2ui-waiting-add (list 'agui agent iid) session sid))))
   (a2ui-agui--text agent "status" (format "[%d interrupt(s) waiting for you]" (length interrupts))))
 
-(defun a2ui-agui--resolve-interrupt (agent action)
-  "Record the user's ACTION on an interrupt surface of AGENT.
-Once every interrupt has an answer, the run resumes."
-  (let* ((iid (gethash "interruptId" (gethash "context" action)))
-         (approved (equal (gethash "name" action) "approve")))
-    (setf (alist-get iid (a2ui-agui-agent-resolutions agent) nil nil #'equal)
-          (a2ui-obj "interruptId" iid "status" "resolved"
-                    "payload" (a2ui-obj "approved" (a2ui-bool approved))))
-    (a2ui-delete-surface (a2ui-agui-agent-session agent) (concat a2ui-agui--interrupt-prefix iid))
-    (a2ui-agui--text agent "status" (format "[%s %s]" (if approved "approved" "rejected") iid))
-    (when (cl-every (lambda (i) (assoc (gethash "id" i) (a2ui-agui-agent-resolutions agent)))
-                    (a2ui-agui-agent-interrupts agent))
-      (let ((resume (vconcat (mapcar (lambda (i)
-                                       (cdr (assoc (gethash "id" i) (a2ui-agui-agent-resolutions agent))))
-                                     (a2ui-agui-agent-interrupts agent)))))
-        (setf (a2ui-agui-agent-interrupts agent) nil
-              (a2ui-agui-agent-resolutions agent) nil)
+(defun a2ui-agui--unanswered (agent)
+  "Return AGENT's pending interrupts that have no answer yet."
+  (seq-remove (lambda (i) (assoc (gethash "id" i) (a2ui-agui-agent-resolutions agent)))
+              (a2ui-agui-agent-interrupts agent)))
+
+(defun a2ui-agui--drop-interrupts (agent)
+  "Forget AGENT's pending interrupts without answering them.
+Their surfaces are deleted, their waits end and their timers stop."
+  (let ((interrupts (a2ui-agui-agent-interrupts agent)))
+    ;; Cleared first, so deleting the surfaces does not count as a cancel.
+    (setf (a2ui-agui-agent-interrupts agent) nil
+          (a2ui-agui-agent-resolutions agent) nil
+          (a2ui-agui-agent-forms agent) nil)
+    (mapc #'cancel-timer (a2ui-agui-agent-timers agent))
+    (setf (a2ui-agui-agent-timers agent) nil)
+    (dolist (i interrupts)
+      (a2ui-waiting-remove (list 'agui agent (gethash "id" i)))
+      (a2ui-delete-surface (a2ui-agui-agent-session agent)
+                           (a2ui-agui--interrupt-surface-id (gethash "id" i))))))
+
+(defun a2ui-agui--resume-entries (agent)
+  "Return the resume array for AGENT's interrupts, in their order.
+An interrupt without an answer is cancelled."
+  (vconcat (mapcar (lambda (i)
+                     (let ((iid (gethash "id" i)))
+                       (or (cdr (assoc iid (a2ui-agui-agent-resolutions agent)))
+                           (a2ui-obj "interruptId" iid "status" "cancelled"))))
+                   (a2ui-agui-agent-interrupts agent))))
+
+(defun a2ui-agui--answer (agent iid entry note)
+  "Record ENTRY as the answer to AGENT's interrupt IID.
+NOTE says how in the transcript.  The interrupt stops waiting and its
+surface goes.  Once every interrupt has an answer, the run resumes."
+  (when (and (seq-find (lambda (i) (equal (gethash "id" i) iid)) (a2ui-agui-agent-interrupts agent))
+             (not (assoc iid (a2ui-agui-agent-resolutions agent))))
+    (setf (alist-get iid (a2ui-agui-agent-resolutions agent) nil nil #'equal) entry)
+    (a2ui-waiting-remove (list 'agui agent iid))
+    (a2ui-delete-surface (a2ui-agui-agent-session agent) (a2ui-agui--interrupt-surface-id iid))
+    (a2ui-agui--text agent "status" (format "[%s %s]" note iid))
+    (unless (a2ui-agui--unanswered agent)
+      (let ((resume (a2ui-agui--resume-entries agent)))
+        (a2ui-agui--drop-interrupts agent)
         (a2ui-agui-run agent :resume resume)))))
+
+(defun a2ui-agui--resolve-interrupt (agent action)
+  "Handle the user's ACTION on an interrupt surface of AGENT.
+Approve and Reject answer with {approved}; Submit with the form's
+payload, once it is valid; Cancel with a cancellation."
+  (let* ((iid (gethash "interruptId" (gethash "context" action)))
+         (sid (a2ui-agui--interrupt-surface-id iid)))
+    (pcase (gethash "name" action)
+      ((and (or "approve" "reject") name)
+       (let ((approved (equal name "approve")))
+         (a2ui-agui--answer agent iid
+                            (a2ui-obj "interruptId" iid "status" "resolved"
+                                      "payload" (a2ui-obj "approved" (a2ui-bool approved)))
+                            (if approved "approved" "rejected"))))
+      ("cancel"
+       (a2ui-agui--answer agent iid (a2ui-obj "interruptId" iid "status" "cancelled") "cancelled"))
+      ("submit"
+       (let ((form (cdr (assoc iid (a2ui-agui-agent-forms agent))))
+             (surface (a2ui-session-surface (a2ui-agui-agent-session agent) sid)))
+         (when (and form surface)
+           (pcase-let ((`(,payload . ,errors) (a2ui-agui--form-submit form surface)))
+             (if errors
+                 (progn (a2ui-set surface "/errors" (string-join errors "\n"))
+                        (a2ui-set surface "/hasErrors" t))
+               (a2ui-agui--answer agent iid
+                                  (a2ui-obj "interruptId" iid "status" "resolved" "payload" payload)
+                                  "answered")))))))))
+
+(defun a2ui-agui--interrupt-closed (agent surface-id)
+  "Cancel AGENT's interrupt shown on SURFACE-ID if it was deleted unanswered."
+  (when (and (string-prefix-p a2ui-agui--interrupt-prefix surface-id)
+             (not (a2ui-session-surface (a2ui-agui-agent-session agent) surface-id)))
+    (let ((iid (substring surface-id (length a2ui-agui--interrupt-prefix))))
+      (a2ui-agui--answer agent iid (a2ui-obj "interruptId" iid "status" "cancelled") "cancelled"))))
+
+(defun a2ui-agui--expire (agent iid)
+  "Drop AGENT's pending interrupts if IID is still unanswered.
+A resume past expiresAt is not allowed, nor a partial one."
+  (when (seq-find (lambda (i) (equal (gethash "id" i) iid)) (a2ui-agui--unanswered agent))
+    (a2ui-agui--drop-interrupts agent)
+    (a2ui-agui--text agent "status" (format "[request %s expired]" iid))
+    (a2ui-agui--status agent "idle")))
 
 ;;;; Event reducer
 
@@ -965,21 +1576,34 @@ NAME is a key of `a2ui-agui-agents', or an AG-UI endpoint URL."
                                           (if a2ui-agui-current-agent
                                               (a2ui-agui-agent-name a2ui-agui-current-agent)
                                             "agent")))))
-  (let ((agent (or a2ui-agui-current-agent (call-interactively #'a2ui-agui-connect))))
+  (let* ((agent (or a2ui-agui-current-agent (call-interactively #'a2ui-agui-connect)))
+         (n (length (a2ui-agui--unanswered agent))))
     (display-buffer (a2ui-agui-transcript agent))
-    (a2ui-agui-send-message agent text)))
+    (if (or (zerop n)
+            (y-or-n-p (format "Cancel %d pending request(s) from %s and send? "
+                              n (a2ui-agui-agent-name agent))))
+        (a2ui-agui-send-message agent text t)
+      (message "a2ui: not sent"))))
 
-(defun a2ui-agui-abort ()
-  "Stop the current agent's run."
+(defun a2ui-agui-abort (&optional agent)
+  "Stop AGENT's run, by default the current agent's.
+Its pending interrupts are dropped unanswered."
   (interactive)
-  (if-let* ((agent a2ui-agui-current-agent)
-            (proc (a2ui-agui-agent-process agent)))
-      (progn (setf (a2ui-agui-agent-finished agent) t)
-             ;; Before deleting: the sentinel runs at once and reads it
-             (a2ui-agui--status agent "aborted")
-             (delete-process proc)
-             (a2ui-agui--text agent "status" "[aborted]"))
-    (message "No run in progress")))
+  (let* ((agent (or agent a2ui-agui-current-agent))
+         (proc (and agent (a2ui-agui-agent-process agent)))
+         (pending (and agent (a2ui-agui-agent-interrupts agent))))
+    (when pending
+      (a2ui-agui--drop-interrupts agent)
+      (a2ui-agui--status agent "idle")
+      (a2ui-agui--text agent "status" (format "[dropped %d pending request(s)]" (length pending))))
+    (cond
+     ((process-live-p proc)
+      (setf (a2ui-agui-agent-finished agent) t)
+      ;; Before deleting: the sentinel runs at once and reads it
+      (a2ui-agui--status agent "aborted")
+      (delete-process proc)
+      (a2ui-agui--text agent "status" "[aborted]"))
+     ((not pending) (message "No run in progress")))))
 
 (provide 'a2ui-agui)
 ;;; a2ui-agui.el ends here

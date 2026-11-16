@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- AG-UI interrupts with a `responseSchema` open as a form generated from the schema: checkboxes, pickers, text, date and number fields, sliders and sections, with `title`, `description`, `default` and `required` honoured. Parts the form can't express (`oneOf`, `$ref` and the like) become JSON text fields. Submit runs the schema's checks first and answers with values of the schema's types; Cancel, or closing the surface, answers `cancelled`.
+- Interrupt surfaces use the agent's default catalog, the Emacs catalog when it is loaded. Reject still answers `resolved` with `{"approved": false}`, as AG-UI asks.
+- Pending AG-UI interrupts count as waiting: the mode line shows them, `a2ui-goto-waiting` goes to them, and `a2ui-waiting-change-hook` runs as they start and stop. They stop on an answer, when they expire (`expiresAt`), or on `a2ui-agui-abort`. While they wait, actions on the agent's other surfaces are held back, and `a2ui-agui-send` asks before cancelling them to send a message.
+- `a2ui-waiting-add` and `a2ui-waiting-remove` let a transport report waits that aren't `a2ui_await_action` calls.
+- The basic catalog's `length` counts an array's items.
+
 ## 0.3.0 (2026-11-11)
 
 - Status colours: Text, the new Progress and Sparkline components, and Table cells (through a column's `toneKey`) take a `tone` of `success`, `warning`, `error` or `muted`, drawn with faces that follow your theme.

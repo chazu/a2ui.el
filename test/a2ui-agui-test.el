@@ -13,6 +13,8 @@
 
 (require 'ert)
 (require 'a2ui-agui)
+;; For `a2ui-goto-waiting' and the Emacs catalog's Section.
+(require 'a2ui)
 
 (defconst a2ui-agui-test--dir
   (expand-file-name "fixtures/agui" (file-name-directory (or load-file-name buffer-file-name))))
@@ -47,6 +49,9 @@ fixture files FIXTURES, fed in small chunks."
             (a2ui-agui-text-functions nil)
             (a2ui-message-functions nil)
             (a2ui-agui-catalog-detail nil)
+            (a2ui-tools--external-waits nil)
+            (a2ui-waiting-functions nil)
+            (a2ui-waiting-change-hook nil)
             (a2ui-agui-post-function
              (lambda (agent body)
                (push (a2ui-json-parse body) a2ui-agui-test--inputs)
@@ -347,6 +352,433 @@ fixture files FIXTURES, fed in small chunks."
   (let ((headers (a2ui-agui--headers (list :url "http://h" :headers '(("X-Token" . (lambda (c) (plist-get c :url))))))))
     (should (equal (cdr (assoc "X-Token" headers)) "http://h"))
     (should (equal (cdr (assoc "Accept" headers)) "text/event-stream"))))
+
+;;;; Interrupts with a responseSchema
+
+(defconst a2ui-agui-test--schema
+  "{\"title\": \"Deploy settings\",
+    \"description\": \"Choose how to deploy.\",
+    \"type\": \"object\",
+    \"required\": [\"notify\", \"env\", \"replicas\"],
+    \"properties\": {
+      \"notify\": {\"type\": \"boolean\", \"title\": \"Notify team\", \"default\": true},
+      \"env\": {\"type\": \"string\", \"enum\": [\"staging\", \"prod\"], \"description\": \"Where to deploy\"},
+      \"level\": {\"enum\": [1, 2, 3]},
+      \"when\": {\"type\": \"string\", \"format\": \"date\"},
+      \"at\": {\"type\": \"string\", \"format\": \"date-time\"},
+      \"note\": {\"type\": \"string\", \"maxLength\": 500},
+      \"token\": {\"type\": \"string\", \"writeOnly\": true},
+      \"email\": {\"type\": \"string\", \"format\": \"email\"},
+      \"replicas\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 10, \"default\": 3},
+      \"timeout\": {\"type\": \"number\", \"exclusiveMinimum\": 0},
+      \"count\": {\"type\": \"integer\"},
+      \"regions\": {\"type\": \"array\", \"items\": {\"enum\": [\"us\", \"eu\", \"ap\"]}, \"minItems\": 1},
+      \"limits\": {\"type\": \"object\", \"title\": \"Limits\",
+                   \"properties\": {\"cpu\": {\"type\": \"number\", \"minimum\": 0, \"maximum\": 8},
+                                    \"memory\": {\"type\": \"string\"}}},
+      \"kind\": {\"const\": \"deploy\"},
+      \"owner\": {\"type\": \"string\", \"readOnly\": true, \"default\": \"ops\"},
+      \"extra\": {\"type\": \"object\", \"additionalProperties\": true},
+      \"choice\": {\"oneOf\": [{\"type\": \"string\"}, {\"type\": \"number\"}]},
+      \"maybe\": {\"type\": [\"string\", \"null\"]}}}"
+  "A responseSchema using every construct an interrupt form handles.")
+
+(defun a2ui-agui-test--interrupt (agent &rest interrupts)
+  "Finish AGENT's run with INTERRUPTS, JSON object strings."
+  (a2ui-agui-test--event
+   agent (format "{\"type\":\"RUN_FINISHED\",\"threadId\":\"t\",\"runId\":\"r\",\"outcome\":{\"type\":\"interrupt\",\"interrupts\":[%s]}}"
+                 ;; One line: a line break would end the SSE data field.
+                 (replace-regexp-in-string "\n" " " (string-join interrupts ",")))))
+
+(defun a2ui-agui-test--schema-interrupt (id schema &optional extra)
+  "Return an interrupt ID asking for SCHEMA, with EXTRA JSON members."
+  (format "{\"id\":%S,\"reason\":\"input_required\",\"message\":\"Settings?\",\"responseSchema\":%s%s}"
+          id schema (if extra (concat "," extra) "")))
+
+(defun a2ui-agui-test--isurface (agent id)
+  "Return the surface showing AGENT's interrupt ID."
+  (a2ui-session-surface (a2ui-agui-agent-session agent) (concat "a2ui-agui-interrupt-" id)))
+
+(defun a2ui-agui-test--press (surface button)
+  "Press BUTTON on SURFACE."
+  (a2ui-dispatch-action surface (a2ui-surface-component surface button)))
+
+(defun a2ui-agui-test--resume ()
+  "Return the resume array of the last run input."
+  (gethash "resume" (a2ui-agui-test--last-input)))
+
+(defun a2ui-agui-test--type (surface id)
+  "Return the component type of SURFACE's component ID."
+  (gethash "component" (a2ui-surface-component surface id)))
+
+(ert-deftest a2ui-agui-schema-form-components ()
+  (let ((a2ui-default-catalogs '(basic emacs)))
+    (a2ui-agui-test--with-agent (agent '(nil))
+      (a2ui-agui-send-message agent "deploy")
+      (a2ui-agui-test--interrupt agent (a2ui-agui-test--schema-interrupt "i1" a2ui-agui-test--schema))
+      (let* ((s (a2ui-agui-test--isurface agent "i1"))
+             (c (lambda (id) (a2ui-surface-component s id)))
+             (prop (lambda (id prop) (gethash prop (funcall c id)))))
+        (should (eq (a2ui-surface-catalog s) (a2ui-catalog 'emacs)))
+        ;; Header, in order, then fields, errors and buttons.
+        (should (equal (append (funcall prop "root" "children") nil)
+                       '("title" "message" "reason" "about"
+                         "f/notify" "f/env" "f/env#about" "f/level" "f/when" "f/at" "f/note"
+                         "f/token" "f/email" "f/replicas" "f/timeout" "f/count" "f/regions"
+                         "f/limits" "f/owner" "f/extra" "f/choice" "f/maybe" "errors" "buttons")))
+        (should (equal (funcall prop "title" "text") "Deploy settings"))
+        (should (equal (funcall prop "reason" "text") "Reason: input_required"))
+        (should (equal (funcall prop "about" "text") "Choose how to deploy."))
+        ;; Each schema construct and its component.
+        (should (equal (a2ui-agui-test--type s "f/notify") "CheckBox"))
+        (should (equal (funcall prop "f/notify" "label") "Notify team *"))
+        (should (eq (a2ui-get s "/form/notify") t))
+        (should (equal (a2ui-agui-test--type s "f/env") "ChoicePicker"))
+        (should (equal (funcall prop "f/env" "variant") "mutuallyExclusive"))
+        (should (equal (funcall prop "f/env" "label") "env *"))
+        (should (equal (a2ui-json-encode (funcall prop "f/env" "options"))
+                       "[{\"label\":\"staging\",\"value\":\"staging\"},{\"label\":\"prod\",\"value\":\"prod\"}]"))
+        (should (equal (funcall prop "f/env#about" "text") "Where to deploy"))
+        (should (equal (a2ui-get s "/form/env") []))
+        (should (equal (funcall prop "f/level" "label") "level"))
+        (should (equal (gethash "value" (aref (funcall prop "f/level" "options") 1)) "2"))
+        (should (equal (a2ui-agui-test--type s "f/when") "DateTimeInput"))
+        (should (eq (funcall prop "f/when" "enableTime") :false))
+        (should (eq (funcall prop "f/at" "enableTime") t))
+        (should (eq (funcall prop "f/at" "enableDate") t))
+        (should (equal (funcall prop "f/note" "variant") "longText"))
+        (should (equal (funcall prop "f/token" "variant") "obscured"))
+        (should (equal (funcall prop "f/email" "variant") "shortText"))
+        (should (equal (a2ui-agui-test--type s "f/replicas") "Slider"))
+        (should (equal (list (funcall prop "f/replicas" "min") (funcall prop "f/replicas" "max")) '(1 10)))
+        (should (equal (a2ui-get s "/form/replicas") 3))
+        (should (equal (funcall prop "f/timeout" "variant") "number"))
+        (should (equal (a2ui-get s "/form/timeout") ""))
+        (should (equal (funcall prop "f/regions" "variant") "multipleSelection"))
+        (should (equal (a2ui-agui-test--type s "f/limits") "Section"))
+        (should (equal (funcall prop "f/limits" "title") "Limits"))
+        (should (equal (funcall prop "f/limits#col" "children") ["f/limits/cpu" "f/limits/memory"]))
+        (should (equal (a2ui-agui-test--type s "f/limits/cpu") "Slider"))
+        (should (equal (a2ui-get s "/form/limits/cpu") 0))
+        (should-not (funcall c "f/kind"))
+        (should (equal (funcall prop "f/owner" "text") "**owner**: ops"))
+        ;; Unsupported schemas degrade to JSON text, field by field.
+        (should (equal (funcall prop "f/extra" "label") "extra (JSON)"))
+        (should (equal (funcall prop "f/extra" "variant") "longText"))
+        (should (equal (funcall prop "f/choice" "label") "choice (JSON)"))
+        (should (equal (funcall prop "f/maybe" "variant") "shortText"))
+        ;; The checks gate Submit.
+        (let ((messages (mapcar (lambda (check) (gethash "message" check))
+                                (funcall prop "submit" "checks"))))
+          (should (member "env is required" messages))
+          (should (member "email must be an email address" messages))
+          (should (member "count must be a whole number" messages))
+          (should (member "Choose at least 1" messages))
+          ;; An optional field's checks pass while it is empty.
+          (should (equal (a2ui-check-failures (funcall c "submit") s)
+                         '("env is required")))
+          (a2ui-set s "/form/env" ["prod"])
+          (a2ui-set s "/form/email" "nope")
+          (should (equal (a2ui-check-failures (funcall c "submit") s)
+                         '("email must be an email address"))))
+        (should (equal (a2ui-json-encode (funcall prop "errors" "visible")) "{\"path\":\"/hasErrors\"}"))
+        (should (eq (a2ui-get s "/hasErrors") :false))))))
+
+(ert-deftest a2ui-agui-schema-form-basic-catalog ()
+  ;; Without Section, an object is a Card with a title.
+  (let ((a2ui-default-catalogs '(basic)))
+    (a2ui-agui-test--with-agent (agent '(nil))
+      (a2ui-agui-send-message agent "deploy")
+      (a2ui-agui-test--interrupt agent (a2ui-agui-test--schema-interrupt "i1" a2ui-agui-test--schema))
+      (let ((s (a2ui-agui-test--isurface agent "i1")))
+        (should (eq (a2ui-surface-catalog s) (a2ui-catalog 'basic)))
+        (should (equal (a2ui-agui-test--type s "f/limits") "Card"))
+        (should (equal (gethash "children" (a2ui-surface-component s "f/limits#col"))
+                       ["f/limits#title" "f/limits/cpu" "f/limits/memory"]))
+        (should (equal (gethash "variant" (a2ui-surface-component s "f/limits#title")) "h4"))))))
+
+(ert-deftest a2ui-agui-schema-submit-payload ()
+  (a2ui-agui-test--with-agent (agent '(nil nil))
+    (a2ui-agui-send-message agent "deploy")
+    (a2ui-agui-test--interrupt agent (a2ui-agui-test--schema-interrupt "i1" a2ui-agui-test--schema))
+    (let ((s (a2ui-agui-test--isurface agent "i1")))
+      (a2ui-set s "/form/env" ["prod"])
+      (a2ui-set s "/form/level" ["2"])
+      (a2ui-set s "/form/note" "hi")
+      (a2ui-set s "/form/replicas" 4.0)
+      (a2ui-set s "/form/timeout" "2.5")
+      (a2ui-set s "/form/count" "7")
+      (a2ui-set s "/form/regions" ["eu" "us"])
+      (a2ui-set s "/form/limits/cpu" 2)
+      (a2ui-set s "/form/extra" "{\"a\": [1]}")
+      (a2ui-set s "/form/choice" "1")
+      (a2ui-set s "/form/email" "a@b.co")
+      (a2ui-agui-test--press s "submit"))
+    (should-not (a2ui-agui-test--isurface agent "i1"))
+    (let* ((resume (a2ui-agui-test--resume))
+           (entry (aref resume 0))
+           (payload (gethash "payload" entry)))
+      (should (= (length resume) 1))
+      (should (equal (gethash "interruptId" entry) "i1"))
+      (should (equal (gethash "status" entry) "resolved"))
+      (should (a2ui-agui--json-equal
+               payload
+               (a2ui-json-parse "{\"notify\":true,\"env\":\"prod\",\"level\":2,\"note\":\"hi\",\"email\":\"a@b.co\",
+                                  \"replicas\":4,\"timeout\":2.5,\"count\":7,\"regions\":[\"us\",\"eu\"],
+                                  \"limits\":{\"cpu\":2},\"kind\":\"deploy\",\"owner\":\"ops\",
+                                  \"extra\":{\"a\":[1]},\"choice\":1}")))
+      ;; Numbers as numbers, an enum member with its own type, arrays as arrays.
+      (should (integerp (gethash "replicas" payload)))
+      (should (integerp (gethash "level" payload)))
+      (should (floatp (gethash "timeout" payload)))
+      (should (vectorp (gethash "regions" payload))))
+    (should (equal (a2ui-agui-agent-interrupts agent) nil))))
+
+(ert-deftest a2ui-agui-schema-submit-validation ()
+  (a2ui-agui-test--with-agent (agent '(nil nil))
+    (a2ui-agui-send-message agent "deploy")
+    (a2ui-agui-test--interrupt agent (a2ui-agui-test--schema-interrupt "i1" a2ui-agui-test--schema))
+    (let ((s (a2ui-agui-test--isurface agent "i1")))
+      (a2ui-set s "/form/count" "1.5")
+      (a2ui-set s "/form/timeout" "0")
+      (a2ui-set s "/form/email" "nope")
+      (a2ui-set s "/form/extra" "{")
+      (a2ui-agui-test--press s "submit")
+      ;; Nothing is sent; the surface shows why.
+      (should (= 1 (length a2ui-agui-test--inputs)))
+      (should (eq (a2ui-get s "/hasErrors") t))
+      (should (equal (split-string (a2ui-get s "/errors") "\n")
+                     '("env is required" "email must be an email address" "timeout must be more than 0"
+                       "count must be a whole number" "extra is not valid JSON")))
+      (should (a2ui-agui-test--isurface agent "i1")))))
+
+(ert-deftest a2ui-agui-schema-root-not-object ()
+  ;; A bare schema is one field, and the payload its bare value.
+  (a2ui-agui-test--with-agent (agent '(nil nil))
+    (a2ui-agui-send-message agent "go")
+    (a2ui-agui-test--interrupt
+     agent (a2ui-agui-test--schema-interrupt "n" "{\"type\":\"number\",\"exclusiveMinimum\":0,\"multipleOf\":0.5}"))
+    (let ((s (a2ui-agui-test--isurface agent "n")))
+      (should (equal (gethash "children" (a2ui-surface-component s "root"))
+                     ["title" "message" "reason" "f" "errors" "buttons"]))
+      (should (equal (gethash "label" (a2ui-surface-component s "f")) "Answer *"))
+      (a2ui-set s "/form" "0.7")
+      (a2ui-agui-test--press s "submit")
+      (should (equal (a2ui-get s "/errors") "Answer must be a multiple of 0.5"))
+      (a2ui-set s "/form" "1.5")
+      (a2ui-agui-test--press s "submit"))
+    (should (equal (gethash "payload" (aref (a2ui-agui-test--resume) 0)) 1.5))))
+
+(ert-deftest a2ui-agui-schema-unsupported-degrades ()
+  (a2ui-agui-test--with-agent (agent '(nil nil))
+    (a2ui-agui-send-message agent "go")
+    ;; A $ref root, too deep sections, and object items: JSON text.
+    (a2ui-agui-test--interrupt
+     agent (a2ui-agui-test--schema-interrupt
+            "j" "{\"type\":\"object\",\"properties\":{
+                   \"a\":{\"$ref\":\"#/$defs/x\"},
+                   \"rows\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},
+                   \"d1\":{\"type\":\"object\",\"properties\":{\"d2\":{\"type\":\"object\",\"properties\":{
+                     \"d3\":{\"type\":\"object\",\"properties\":{\"d4\":{\"type\":\"object\",\"properties\":{
+                       \"d5\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}}}}}}}}}}}"))
+    (let ((s (a2ui-agui-test--isurface agent "j")))
+      (should (equal (gethash "label" (a2ui-surface-component s "f/a")) "a (JSON)"))
+      (should (equal (gethash "label" (a2ui-surface-component s "f/rows")) "rows (JSON)"))
+      (should (equal (gethash "label" (a2ui-surface-component s "f/d1/d2/d3/d4/d5")) "d5 (JSON)"))
+      (should-not (a2ui-surface-component s "f/d1/d2/d3/d4/d5/x"))
+      (a2ui-set s "/form/a" "[1, {\"b\": null}]")
+      (a2ui-set s "/form/d1/d2/d3/d4/d5" "{\"x\": \"y\"}")
+      (a2ui-agui-test--press s "submit"))
+    (let ((payload (gethash "payload" (aref (a2ui-agui-test--resume) 0))))
+      (should (equal (a2ui-json-encode payload)
+                     "{\"a\":[1,{\"b\":null}],\"d1\":{\"d2\":{\"d3\":{\"d4\":{\"d5\":{\"x\":\"y\"}}}}}}"))))
+  ;; Over 100 fields: the whole payload is one JSON field.
+  (a2ui-agui-test--with-agent (agent '(nil nil))
+    (a2ui-agui-send-message agent "go")
+    (a2ui-agui-test--interrupt
+     agent (a2ui-agui-test--schema-interrupt
+            "big" (format "{\"type\":\"object\",\"properties\":{%s}}"
+                          (mapconcat (lambda (i) (format "\"p%d\":{\"type\":\"string\"}" i))
+                                     (number-sequence 1 101) ","))))
+    (let ((s (a2ui-agui-test--isurface agent "big")))
+      (should (equal (gethash "label" (a2ui-surface-component s "f")) "Answer (JSON) *"))
+      (should-not (a2ui-surface-component s "f/p1")))))
+
+(ert-deftest a2ui-agui-schema-cancel-and-close ()
+  (a2ui-agui-test--with-agent (agent '(nil nil nil))
+    (a2ui-agui-send-message agent "go")
+    (a2ui-agui-test--interrupt agent (a2ui-agui-test--schema-interrupt "c" "{\"type\":\"string\"}"))
+    (a2ui-agui-test--press (a2ui-agui-test--isurface agent "c") "cancel")
+    (should (equal (a2ui-json-encode (a2ui-agui-test--resume))
+                   "[{\"interruptId\":\"c\",\"status\":\"cancelled\"}]"))
+    ;; Closing an unanswered interrupt's surface cancels it too.
+    (a2ui-agui-test--interrupt agent "{\"id\":\"k\",\"reason\":\"confirmation\"}")
+    (a2ui-delete-surface (a2ui-agui-agent-session agent) "a2ui-agui-interrupt-k")
+    (should (equal (a2ui-json-encode (a2ui-agui-test--resume))
+                   "[{\"interruptId\":\"k\",\"status\":\"cancelled\"}]"))
+    (should (= 3 (length a2ui-agui-test--inputs)))))
+
+(ert-deftest a2ui-agui-interrupt-without-schema ()
+  (let ((a2ui-default-catalogs '(basic emacs)))
+    (a2ui-agui-test--with-agent (agent '(nil nil nil))
+      (a2ui-agui-send-message agent "go")
+      (a2ui-agui-test--interrupt agent "{\"id\":\"a\",\"reason\":\"confirmation\",\"message\":\"Deploy?\"}")
+      (let ((s (a2ui-agui-test--isurface agent "a")))
+        ;; The agent's default catalog, and the two buttons.
+        (should (eq (a2ui-surface-catalog s) (a2ui-catalog 'emacs)))
+        (should (equal (gethash "children" (a2ui-surface-component s "buttons")) ["approve" "reject"]))
+        (a2ui-agui-test--press s "approve"))
+      (should (equal (a2ui-json-encode (a2ui-agui-test--resume))
+                     "[{\"interruptId\":\"a\",\"status\":\"resolved\",\"payload\":{\"approved\":true}}]"))
+      ;; Reject is a resolution with approved false, not a cancellation.
+      (a2ui-agui-test--interrupt agent "{\"id\":\"b\",\"reason\":\"confirmation\"}")
+      (a2ui-agui-test--press (a2ui-agui-test--isurface agent "b") "reject")
+      (should (equal (a2ui-json-encode (a2ui-agui-test--resume))
+                     "[{\"interruptId\":\"b\",\"status\":\"resolved\",\"payload\":{\"approved\":false}}]")))))
+
+(ert-deftest a2ui-agui-multiple-interrupts ()
+  (a2ui-agui-test--with-agent (agent '(nil nil))
+    (a2ui-agui-send-message agent "go")
+    (a2ui-agui-test--interrupt agent
+                               "{\"id\":\"one\",\"reason\":\"confirmation\"}"
+                               (a2ui-agui-test--schema-interrupt "two" "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"}}}")
+                               "{\"id\":\"three\",\"reason\":\"confirmation\"}")
+    (a2ui-agui-test--press (a2ui-agui-test--isurface agent "three") "reject")
+    (let ((s (a2ui-agui-test--isurface agent "two")))
+      (a2ui-set s "/form/n" "12")
+      (a2ui-agui-test--press s "submit"))
+    ;; Not resumed until every interrupt has an answer.
+    (should (= 1 (length a2ui-agui-test--inputs)))
+    (should (equal (a2ui-agui--unanswered agent) (list (car (a2ui-agui-agent-interrupts agent)))))
+    (a2ui-agui-test--press (a2ui-agui-test--isurface agent "one") "approve")
+    (should (= 2 (length a2ui-agui-test--inputs)))
+    ;; One resume, in the interrupts' order.
+    (should (equal (a2ui-json-encode (a2ui-agui-test--resume))
+                   (concat "[{\"interruptId\":\"one\",\"status\":\"resolved\",\"payload\":{\"approved\":true}},"
+                           "{\"interruptId\":\"two\",\"status\":\"resolved\",\"payload\":{\"n\":12}},"
+                           "{\"interruptId\":\"three\",\"status\":\"resolved\",\"payload\":{\"approved\":false}}]")))))
+
+(ert-deftest a2ui-agui-interrupts-wait ()
+  (a2ui-agui-test--with-agent (agent '(nil nil nil))
+    (let* ((changes 0) (started nil)
+           (session (a2ui-agui-agent-session agent))
+           (a2ui-waiting-change-hook (list (lambda () (cl-incf changes))))
+           (a2ui-waiting-functions (list (lambda (session id) (push (cons session id) started)))))
+      (a2ui-agui-send-message agent "go")
+      (should-not (a2ui-waiting))
+      (a2ui-agui-test--interrupt agent "{\"id\":\"one\",\"reason\":\"confirmation\"}"
+                                 (a2ui-agui-test--schema-interrupt "two" "{\"type\":\"string\"}"))
+      ;; Both wait, and each start was announced.
+      (should (= changes 2))
+      (should (equal (sort (mapcar #'cdr started) #'string<)
+                     '("a2ui-agui-interrupt-one" "a2ui-agui-interrupt-two")))
+      (should (equal (sort (mapcar #'cdr (a2ui-waiting)) #'string<)
+                     '("a2ui-agui-interrupt-one" "a2ui-agui-interrupt-two")))
+      (should (eq (car (car (a2ui-waiting))) session))
+      ;; The mode line counts them.
+      (should (string-match-p "a2ui: 2 waiting" (a2ui--waiting-mode-line)))
+      ;; An answer ends that wait only.
+      (a2ui-agui-test--press (a2ui-agui-test--isurface agent "one") "approve")
+      (should (= changes 3))
+      (should (equal (mapcar #'cdr (a2ui-waiting)) '("a2ui-agui-interrupt-two")))
+      ;; The last answer resumes the run, and nothing waits.
+      (a2ui-set (a2ui-agui-test--isurface agent "two") "/form" "x")
+      (a2ui-agui-test--press (a2ui-agui-test--isurface agent "two") "submit")
+      (should-not (a2ui-waiting))
+      (should (= changes 4))
+      ;; Aborting drops pending interrupts and their waits.
+      (a2ui-agui-test--interrupt agent "{\"id\":\"three\",\"reason\":\"confirmation\"}")
+      (should (a2ui-waiting))
+      (let ((inputs (length a2ui-agui-test--inputs)))
+        (a2ui-agui-abort agent)
+        (should-not (a2ui-waiting))
+        (should-not (a2ui-agui-test--isurface agent "three"))
+        (should (= inputs (length a2ui-agui-test--inputs)))
+        (should (equal (a2ui-agui-agent-status agent) "idle"))))))
+
+(ert-deftest a2ui-agui-interrupts-goto-waiting ()
+  (a2ui-agui-test--with-agent (agent '(nil))
+    (let ((a2ui-vui-auto-show nil)
+          (session (a2ui-agui-agent-session agent))
+          buffer)
+      (a2ui-vui-attach session)
+      (a2ui-agui-send-message agent "go")
+      (a2ui-agui-test--interrupt agent "{\"id\":\"g\",\"reason\":\"confirmation\",\"message\":\"Go?\"}")
+      (unwind-protect
+          (save-window-excursion
+            (delete-other-windows)
+            (a2ui-goto-waiting)
+            (setq buffer (window-buffer (selected-window)))
+            (should (equal (buffer-local-value 'a2ui-vui-surface-id buffer) "a2ui-agui-interrupt-g")))
+        (when (buffer-live-p buffer) (kill-buffer buffer))))))
+
+(ert-deftest a2ui-agui-interrupts-block-other-runs ()
+  (a2ui-agui-test--with-agent (agent '(nil nil))
+    (a2ui-agui-send-message agent "go")
+    (a2ui-agui--apply-operations
+     agent (list (a2ui-json-parse (format "{\"version\":\"v0.9\",\"createSurface\":{\"surfaceId\":\"s\",\"catalogId\":%S}}"
+                                          a2ui-basic-catalog-id))))
+    (a2ui-agui-test--interrupt agent "{\"id\":\"one\",\"reason\":\"confirmation\"}"
+                               "{\"id\":\"two\",\"reason\":\"confirmation\"}")
+    (a2ui-agui-test--press (a2ui-agui-test--isurface agent "one") "approve")
+    ;; An action on another surface is not sent.
+    (let (said)
+      (cl-letf (((symbol-function 'message)
+                 (lambda (fmt &rest args) (push (apply #'format fmt args) said))))
+        (a2ui-dispatch-action (a2ui-session-surface (a2ui-agui-agent-session agent) "s")
+                              (a2ui-json-parse "{\"id\":\"b\",\"action\":{\"event\":{\"name\":\"go\"}}}")))
+      (should (equal said '("a2ui: answer test's pending request first (M-x a2ui-goto-waiting)"))))
+    (should (= 1 (length a2ui-agui-test--inputs)))
+    ;; A message needs consent to cancel what is unanswered.
+    (should-error (a2ui-agui-send-message agent "never mind") :type 'user-error)
+    (a2ui-agui-send-message agent "never mind" t)
+    (let ((input (a2ui-agui-test--last-input)))
+      (should (equal (a2ui-json-encode (gethash "resume" input))
+                     (concat "[{\"interruptId\":\"one\",\"status\":\"resolved\",\"payload\":{\"approved\":true}},"
+                             "{\"interruptId\":\"two\",\"status\":\"cancelled\"}]")))
+      (should (equal (car (last (a2ui-agui-test--roles input))) "user")))
+    (should-not (a2ui-waiting))
+    (should-not (a2ui-agui-test--isurface agent "two"))))
+
+(ert-deftest a2ui-agui-interrupt-expiry ()
+  (a2ui-agui-test--with-agent (agent '(nil))
+    (a2ui-agui-send-message agent "go")
+    (let ((soon (format-time-string "%FT%T.%3NZ" (time-add nil 0.05) t))
+          (said nil))
+      (let ((a2ui-agui-text-functions (list (lambda (_a _r text) (push text said)))))
+        (a2ui-agui-test--interrupt
+         agent (a2ui-agui-test--schema-interrupt "e" "{\"type\":\"string\"}"
+                                                 (format "\"expiresAt\":%S" soon))
+         "{\"id\":\"other\",\"reason\":\"confirmation\",\"expiresAt\":\"not a time\"}")
+        (should (string-prefix-p "Answer by " (gethash "text" (a2ui-surface-component
+                                                                (a2ui-agui-test--isurface agent "e")
+                                                                "expires"))))
+        (should (a2ui-waiting))
+        (sleep-for 0.2))
+      ;; Every pending interrupt is dropped, without a resume.
+      (should (member "[request e expired]" said))
+      (should-not (a2ui-agui-test--isurface agent "e"))
+      (should-not (a2ui-agui-test--isurface agent "other"))
+      (should-not (a2ui-waiting))
+      (should (= 1 (length a2ui-agui-test--inputs)))
+      (should (equal (a2ui-agui-agent-status agent) "idle")))))
+
+(ert-deftest a2ui-agui-schema-interrupt-recorded ()
+  ;; A whole run ending in an interrupt with a responseSchema.
+  (a2ui-agui-test--with-agent (agent '("schema-interrupt.sse" nil))
+    (a2ui-agui-send-message agent "roll out billing")
+    (should (equal (a2ui-agui-agent-status agent) "interrupted"))
+    (let ((s (a2ui-agui-test--isurface agent "settings-1")))
+      (should (equal (gethash "text" (a2ui-surface-component s "title")) "Rollout settings"))
+      (should (equal (gethash "text" (a2ui-surface-component s "message")) "How should billing roll out?"))
+      (should (equal (a2ui-get s "/form/replicas") 5))
+      (a2ui-set s "/form/strategy" ["canary"])
+      (a2ui-set s "/form/regions" ["ap" "us"])
+      (a2ui-agui-test--press s "submit"))
+    (let ((input (a2ui-agui-test--last-input)))
+      (should (equal (a2ui-json-encode (gethash "resume" input))
+                     "[{\"interruptId\":\"settings-1\",\"status\":\"resolved\",\"payload\":{\"strategy\":\"canary\",\"replicas\":5,\"regions\":[\"us\",\"ap\"],\"dryRun\":false}}]"))
+      (should (equal (gethash "threadId" input) (a2ui-agui-agent-thread-id agent))))))
 
 ;;;; A real subprocess
 
