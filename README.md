@@ -23,7 +23,7 @@ Let AI agents draw native, interactive UI in Emacs: forms, tables, diffs and pic
   - Code (fontified by the language's major mode)
   - Picker (`completing-read`), FileRef and OrgText
   - Progress and Sparkline
-  - Chart (a Vega-Lite subset drawn as SVG in your theme's colours; it redraws as its bound data changes, a click or RET on a mark sends the agent that datum, and where images can't show it is a table)
+  - Chart (a Vega-Lite subset drawn as SVG in your theme's colours; it redraws as its bound data changes, a click or RET on a mark sends the agent that datum, and where images can't show it is a table. On Emacs 32, dense charts draw on a canvas)
   - Diagram (Graphviz DOT drawn by `dot` in your theme's colours; a click or RET on a node sends the agent its name, and where images can't show it is the source and a list of nodes. `dot` runs sandboxed, and sources that would read files are refused)
 - **Status colours and conditional parts**: Text, Progress, Sparkline and Table cells take a `tone` (`success`, `warning`, `error` or `muted`) drawn with your theme's faces. Any component takes `visible`, bound to data, so an agent can show or hide parts of a surface without resending it.
 - **Live binding**: inputs write to the data model as you type, and checks run as you go. A field's errors show once you've touched it, or after a blocked submit. Charts, diagrams and tables bound to data redraw as an agent streams updates into it.
