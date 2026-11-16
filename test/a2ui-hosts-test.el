@@ -185,6 +185,38 @@
     (should (string-match-p "\"status\":\"closed\"" result))
     (should-not (a2ui-tools-host-waiters host))))
 
+(ert-deftest a2ui-hosts-late-errors ()
+  ;; An error that comes after the render returned (a Diagram is drawn
+  ;; later) fails the surface: a pending await gets it, so does the
+  ;; next one, and save_a2ui refuses.  The chat is not interrupted.
+  (let* ((delivered nil)
+         (host (a2ui-hosts-test--host (lambda (text) (push text delivered))))
+         (surface nil)
+         result)
+    (a2ui-hosts-test--call host "render_a2ui" a2ui-hosts-test--form)
+    (setq surface (a2ui-session-surface (a2ui-tools-host-session host) "f"))
+    (a2ui-tools-call host "a2ui_await_action" (a2ui-obj "surfaceId" "f") (lambda (r) (setq result r)))
+    (should-not result)
+    (let ((inhibit-message t))
+      (a2ui-report-validation-error surface "/components/root/source" "dot failed: syntax error"))
+    (let ((answer (a2ui-json-parse result)))
+      (should (equal (gethash "status" answer) "invalid"))
+      (should (equal (gethash "errors" answer)
+                     ["VALIDATION_FAILED /components/root/source: dot failed: syntax error"])))
+    (should-not (a2ui-tools-host-waiters host))
+    (should-not delivered)
+    (should (string-match-p "\"status\":\"invalid\".*dot failed"
+                            (a2ui-hosts-test--call host "a2ui_await_action" "{\"surfaceId\":\"f\"}")))
+    (should (string-match-p "Fix the failed render"
+                            (a2ui-hosts-test--call host "save_a2ui" "{\"surfaceId\":\"f\",\"name\":\"x\"}")))
+    ;; An error about no surface in particular changes nothing.
+    (let ((inhibit-message t))
+      (a2ui--send-error (a2ui-tools-host-session host) nil "INVALID_MESSAGE" "bad"))
+    (should (= 1 (length (alist-get "f" (a2ui-tools-host-failed host) nil nil #'equal))))
+    ;; Rendering again clears it.
+    (a2ui-hosts-test--call host "render_a2ui" a2ui-hosts-test--form)
+    (should-not (alist-get "f" (a2ui-tools-host-failed host) nil nil #'equal))))
+
 (defun a2ui-hosts-test--waiting-p (host &optional surface-id)
   "Return non-nil when HOST's agent waits, on SURFACE-ID when given."
   (seq-find (pcase-lambda (`(,session . ,id))

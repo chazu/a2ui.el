@@ -145,6 +145,19 @@ EMACS = {
          "title": ref("DynamicString"),
          "action": ref("Action")},
         ["spec"]),
+    "Diagram": component(
+        "Diagram",
+        "A graph drawn by Graphviz from DOT source, in the user's theme colours.  Attributes that read files, "
+        "links, and attributes that set the size or orientation are refused; clicking a node sends the action "
+        "with context.nodeId.  Shown as its source where images cannot be.",
+        "Diagram: source:str language?:dot width?:num action?:action  (a Graphviz graph from dot source, "
+        "e.g. \"digraph{build->test->deploy}\": flows, dependencies, state machines; no image, URL or file "
+        "attributes; clicking a node sends action with context.nodeId)",
+        {"source": ref("DynamicString", "The graph in Graphviz DOT, e.g. digraph { build -> test -> deploy }."),
+         "language": {"type": "string", "enum": ["dot"], "default": "dot"},
+         "width": ref("DynamicNumber"),
+         "action": ref("Action")},
+        ["source"]),
     "Code": component(
         "Code",
         "Source code fontified with the language's major mode.",
@@ -179,7 +192,7 @@ catalog["$id"] = CATALOG_ID
 catalog["catalogId"] = CATALOG_ID
 catalog["title"] = "a2ui.el Emacs catalog"
 catalog["description"] = ("The A2UI v0.9 basic catalog plus Emacs components: "
-                          "Section, Table, Diff, Code, Picker, FileRef, OrgText, Progress, Sparkline and Chart.  Prefer them to "
+                          "Section, Table, Diff, Code, Picker, FileRef, OrgText, Progress, Sparkline, Chart and Diagram.  Prefer them to "
                           "building the same thing from Rows and Text.  Any component takes visible?:bool, "
                           "usually bound to data, to show or hide it without sending components again.")
 # Every component may be shown or hidden from the data model.

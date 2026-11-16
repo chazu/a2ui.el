@@ -24,11 +24,12 @@ Let AI agents draw native, interactive UI in Emacs: forms, tables, diffs and pic
   - Picker (`completing-read`), FileRef and OrgText
   - Progress and Sparkline
   - Chart (a Vega-Lite subset drawn as SVG in your theme's colours; it redraws as its bound data changes, a click or RET on a mark sends the agent that datum, and where images can't show it is a table)
+  - Diagram (Graphviz DOT drawn by `dot` in your theme's colours; a click or RET on a node sends the agent its name, and where images can't show it is the source and a list of nodes. `dot` runs sandboxed, and sources that would read files are refused)
 - **Status colours and conditional parts**: Text, Progress, Sparkline and Table cells take a `tone` (`success`, `warning`, `error` or `muted`) drawn with your theme's faces. Any component takes `visible`, bound to data, so an agent can show or hide parts of a surface without resending it.
-- **Live binding**: inputs write to the data model as you type, and checks run as you go. A field's errors show once you've touched it, or after a blocked submit. Charts and tables bound to data redraw as an agent streams updates into it.
+- **Live binding**: inputs write to the data model as you type, and checks run as you go. A field's errors show once you've touched it, or after a blocked submit. Charts, diagrams and tables bound to data redraw as an agent streams updates into it.
 - **Works with the agents you already use**: gptel (native tools), agent-shell (Claude Code, Codex and other ACP agents), Claude Code or Codex in a terminal (through an MCP server inside Emacs), and any [AG-UI](https://docs.ag-ui.com) agent. See [Connecting an agent](#connecting-an-agent).
 - **Feedback for the model**: invalid surfaces come back to it as compact errors so it can fix them. AG-UI interrupts become forms generated from their `responseSchema`, or Approve/Reject surfaces without one.
-- **Token-efficient prompting**: models get a compact catalog digest of about 1,300 tokens, only when they ask for it, instead of a 5,000-token JSON Schema. `update_a2ui` changes part of a surface without resending it.
+- **Token-efficient prompting**: models get a compact catalog digest of about 1,400 tokens, only when they ask for it, instead of a 5,000-token JSON Schema. `update_a2ui` changes part of a surface without resending it.
 - **Saved UIs**: agents can save named surfaces in a repository folder, list them, and recall them in a later conversation with their field values intact, or with new values filled in.
 - **Knowing when an agent waits**: while an agent waits for your button press or an AG-UI interrupt waits for your answer, the mode line says so, and you're told if its surface is off screen. `M-x a2ui-goto-waiting` takes you there.
 - **No agent required**: `a2ui-replay-file` renders a file of A2UI messages.
@@ -167,7 +168,7 @@ frontend tools that run in Emacs, and the library is the one for the
 
 Ask for UI in any gptel chat buffer, e.g. *"Show me a form to collect the deploy target and replica count."* When you press a button, the press is typed into the chat as `User performed action "…" … Context: {…}` and sent, so the model answers in the conversation. Set `a2ui-gptel-send-actions` to nil to have the model wait in `a2ui_await_action` instead. Each chat buffer has its own surfaces.
 
-You can turn the tools on or off per buffer from gptel's tool menu (category `a2ui`). Small local models often skip `a2ui_catalog` and guess component shapes. Setting `a2ui-tools-catalog-in-description` to t puts the digest in the tool description, at about 1,300 tokens per request.
+You can turn the tools on or off per buffer from gptel's tool menu (category `a2ui`). Small local models often skip `a2ui_catalog` and guess component shapes. Setting `a2ui-tools-catalog-in-description` to t puts the digest in the tool description, at about 1,400 tokens per request.
 
 Use a model that calls tools reliably. These were checked live with `examples/agents/drive-gptel.el`, through OpenRouter:
 - Claude Haiku 5.5 got it right on the first try, both waiting in `a2ui_await_action` and taking the press as a chat message.
@@ -370,6 +371,8 @@ In a long-text edit buffer, `C-c C-c` saves and `C-c C-k` cancels. A Modal's pop
 | `a2ui-time-zone` | `nil` | Zone for `formatDate`; `nil` means local time |
 | `a2ui-emacs-language-modes` | (alist) | Major modes for Code components |
 | `a2ui-emacs-bar-width`, `a2ui-emacs-table-bar-width` | `20`, `8` | Width of Progress bars, and of bars in Table cells |
+| `a2ui-diagram-dot-program` | `"dot"` | The Graphviz program that draws Diagrams |
+| `a2ui-diagram-timeout`, `a2ui-diagram-max-source`, `a2ui-diagram-max-output` | `10`, `100000`, 5 MB | Seconds `dot` may run, characters of source, and bytes of SVG a Diagram allows |
 | `a2ui-log-messages`, `a2ui-agui-log-events` | `t` | Whether to keep the logs |
 
 ## For package authors

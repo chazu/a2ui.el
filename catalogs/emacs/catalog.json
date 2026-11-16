@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/chazu/a2ui.el/catalogs/emacs/v0.1",
   "title": "a2ui.el Emacs catalog",
-  "description": "The A2UI v0.9 basic catalog plus Emacs components: Section, Table, Diff, Code, Picker, FileRef, OrgText, Progress, Sparkline and Chart.  Prefer them to building the same thing from Rows and Text.  Any component takes visible?:bool, usually bound to data, to show or hide it without sending components again.",
+  "description": "The A2UI v0.9 basic catalog plus Emacs components: Section, Table, Diff, Code, Picker, FileRef, OrgText, Progress, Sparkline, Chart and Diagram.  Prefer them to building the same thing from Rows and Text.  Any component takes visible?:bool, usually bound to data, to show or hide it without sending components again.",
   "catalogId": "https://github.com/chazu/a2ui.el/catalogs/emacs/v0.1",
   "components": {
     "Text": {
@@ -1258,6 +1258,49 @@
       ],
       "unevaluatedProperties": false
     },
+    "Diagram": {
+      "type": "object",
+      "description": "A graph drawn by Graphviz from DOT source, in the user's theme colours.  Attributes that read files, links, and attributes that set the size or orientation are refused; clicking a node sends the action with context.nodeId.  Shown as its source where images cannot be.",
+      "x-a2ui-digest": "Diagram: source:str language?:dot width?:num action?:action  (a Graphviz graph from dot source, e.g. \"digraph{build->test->deploy}\": flows, dependencies, state machines; no image, URL or file attributes; clicking a node sends action with context.nodeId)",
+      "allOf": [
+        {
+          "$ref": "https://a2ui.org/specification/v0_9/common_types.json#/$defs/ComponentCommon"
+        },
+        {
+          "$ref": "#/$defs/CatalogComponentCommon"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "component": {
+              "const": "Diagram"
+            },
+            "source": {
+              "$ref": "https://a2ui.org/specification/v0_9/common_types.json#/$defs/DynamicString",
+              "description": "The graph in Graphviz DOT, e.g. digraph { build -> test -> deploy }."
+            },
+            "language": {
+              "type": "string",
+              "enum": [
+                "dot"
+              ],
+              "default": "dot"
+            },
+            "width": {
+              "$ref": "https://a2ui.org/specification/v0_9/common_types.json#/$defs/DynamicNumber"
+            },
+            "action": {
+              "$ref": "https://a2ui.org/specification/v0_9/common_types.json#/$defs/Action"
+            }
+          },
+          "required": [
+            "component",
+            "source"
+          ]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
     "Code": {
       "type": "object",
       "description": "Source code fontified with the language's major mode.",
@@ -2026,6 +2069,9 @@
         },
         {
           "$ref": "#/components/Chart"
+        },
+        {
+          "$ref": "#/components/Diagram"
         },
         {
           "$ref": "#/components/Code"

@@ -172,6 +172,7 @@ It returns the process, or nil, and feeds the response to
   continue                              ; start another run on exit
   (retries 0)
   run-tools                             ; (NAME . FAILED) of local calls this run
+  surface-calls                         ; (SURFACE-ID . CALL-ID) of the latest render or update
   transcript)
 
 (defvar a2ui-agui-current-agent nil
@@ -473,15 +474,46 @@ resume them."
 (defvar a2ui-agui--current-call nil
   "The id of the `render_a2ui' call whose operations are being applied.")
 
+(defun a2ui-agui--touched (agent surface-id call-id)
+  "Note that AGENT's call CALL-ID rendered or updated SURFACE-ID."
+  (when (stringp surface-id)
+    (setf (alist-get surface-id (a2ui-agui-agent-surface-calls agent) nil nil #'equal) call-id)))
+
 (defun a2ui-agui--record-error (agent error)
-  "Note the A2UI ERROR object against AGENT's current render call."
-  (let ((text (format "[%s] %s: %s" (gethash "code" error)
-                      (or (gethash "path" error) "") (gethash "message" error))))
+  "Note the A2UI ERROR object against AGENT's current render call.
+An error that comes later, when no call is being applied (a Diagram
+is drawn after its render), goes to the latest render_a2ui or
+update_a2ui call that touched its surface, when that call is still
+unanswered; if the run has finished, a follow-up run sends it."
+  (let* ((text (format "[%s] %s: %s" (gethash "code" error)
+                       (or (gethash "path" error) "") (gethash "message" error)))
+         (late (null a2ui-agui--current-call))
+         (id (or a2ui-agui--current-call
+                 (alist-get (gethash "surfaceId" error) (a2ui-agui-agent-surface-calls agent)
+                            nil nil #'equal)))
+         (call (and id (a2ui-agui--call agent id))))
     (a2ui-agui--text agent "status" (format "[A2UI error: %s]" text))
-    (when a2ui-agui--current-call
-      (a2ui-agui--call-put agent a2ui-agui--current-call :errors
-                           (cons text (plist-get (a2ui-agui--call agent a2ui-agui--current-call)
-                                                 :errors))))))
+    (when (and id (not (and late (plist-get call :answered))))
+      (unless (and late (member text (plist-get call :errors)))
+        (a2ui-agui--call-put agent id :errors (cons text (plist-get call :errors)))
+        (when late (a2ui-agui--late-retry agent))))))
+
+(defun a2ui-agui--late-retry (agent)
+  "Send a late render error of AGENT back, if its run has finished.
+A run still going sends it when it finishes, as for any failed
+render; a finished one is followed by a new run at once, while
+retries remain."
+  (when (and (a2ui-agui-agent-finished agent)
+             (not (a2ui-agui-agent-interrupts agent))
+             (not (a2ui-agui-agent-continue agent))
+             (not (equal (a2ui-agui-agent-status agent) "aborted"))
+             (< (a2ui-agui-agent-retries agent) a2ui-agui-render-retries))
+    (cl-incf (a2ui-agui-agent-retries agent))
+    (a2ui-agui--text agent "status" "[sending errors back to the agent]")
+    (if (a2ui-agui-running-p agent)
+        ;; RUN_FINISHED came, but the stream has not closed yet.
+        (setf (a2ui-agui-agent-continue agent) t)
+      (a2ui-agui-run agent))))
 
 ;;;; Applying A2UI
 
@@ -530,6 +562,7 @@ of the surfaces touched."
             (let ((surfaces (a2ui-agui--apply-operations
                              agent (a2ui-agui--render-operations agent args))))
               (a2ui-agui--call-put agent id :surfaces surfaces)
+              (dolist (surface-id surfaces) (a2ui-agui--touched agent surface-id id))
               (a2ui-agui--text agent "status" (format "[surface %s]" (string-join surfaces ", "))))))
       ((a2ui-error json-error)
        (a2ui-agui--record-error
@@ -564,6 +597,8 @@ again if a MESSAGES_SNAPSHOT drops it."
                                             "toolCallId" id "content" result))
     (a2ui-agui--call-put agent id :result result)
     (a2ui-agui--call-put agent id :answered t)
+    (when (equal name "update_a2ui")
+      (a2ui-agui--touched agent (ignore-errors (gethash "surfaceId" (a2ui-agui--call-args call))) id))
     (push (cons name (and (member status '("invalid" "error")) t))
           (a2ui-agui-agent-run-tools agent))
     (a2ui-agui--text agent "status" (format "[%s: %s]" name (or status "done")))))

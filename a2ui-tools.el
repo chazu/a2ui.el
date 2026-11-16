@@ -187,13 +187,42 @@ answers actions itself."
           (gethash "sourceComponentId" action)
           (a2ui-json-encode (or (gethash "context" action) (a2ui-obj)))))
 
+(defun a2ui-tools--late-error (host error)
+  "Note ERROR, which came after HOST's tool call on its surface returned.
+A Diagram, for one, is drawn after its render_a2ui returned.  The
+error joins the surface's failed renders, so a2ui_await_action on it
+returns at once with the errors, and a pending one is answered now.
+It is not given to the host's DELIVER function, so the user's chat
+is not interrupted."
+  (let ((surface-id (gethash "surfaceId" error))
+        (text (a2ui-tools--error-text error)))
+    (message "a2ui: %s" text)
+    (when (and (stringp surface-id) (not (string-empty-p surface-id))
+               (a2ui-session-surface (a2ui-tools-host-session host) surface-id))
+      (let ((errors (alist-get surface-id (a2ui-tools-host-failed host) nil nil #'equal)))
+        (unless (member text errors)
+          (setf (alist-get surface-id (a2ui-tools-host-failed host) nil nil #'equal)
+                (append errors (list text)))))
+      (dolist (waiter (a2ui-tools-host-waiters host))
+        (when (equal (car waiter) surface-id)
+          (a2ui-tools--set-waiters host (delq waiter (a2ui-tools-host-waiters host)))
+          (funcall (nth 1 waiter)
+                   (a2ui-tools--failed-result host surface-id)))))))
+
+(defun a2ui-tools--failed-result (host surface-id)
+  "Return the a2ui_await_action result for HOST's failed SURFACE-ID."
+  (a2ui-tools--result "invalid" "surfaceId" surface-id
+                      "errors" (vconcat (alist-get surface-id (a2ui-tools-host-failed host)
+                                                   nil nil #'equal))
+                      "hint" "The last render of this surface failed; fix it before waiting."))
+
 (defun a2ui-tools--outbound (host message)
   "Handle MESSAGE, an outbound A2UI envelope of HOST."
   (cond
    ((gethash "error" message)
     (if (listp a2ui-tools--errors)
         (push (a2ui-tools--error-text (gethash "error" message)) a2ui-tools--errors)
-      (message "a2ui: %s" (a2ui-tools--error-text (gethash "error" message)))))
+      (a2ui-tools--late-error host (gethash "error" message))))
    ((gethash "action" message)
     (a2ui-tools--deliver host (gethash "surfaceId" (gethash "action" message))
                          (a2ui-tools-action-text (gethash "action" message))))))
@@ -448,10 +477,7 @@ at once instead of waiting for a press that cannot come."
       (funcall callback (a2ui-tools--result "invalid" "errors"
                                             (vector (format "No surface %s; show it with render_a2ui first" surface-id)))))
      ((and surface-id (alist-get surface-id (a2ui-tools-host-failed host) nil nil #'equal))
-      (funcall callback (a2ui-tools--result "invalid" "surfaceId" surface-id
-                                            "errors" (vconcat (alist-get surface-id (a2ui-tools-host-failed host)
-                                                                         nil nil #'equal))
-                                            "hint" "The last render of this surface failed; fix it before waiting.")))
+      (funcall callback (a2ui-tools--failed-result host surface-id)))
      (t
       (let* ((done nil)
              (waiter (list surface-id
