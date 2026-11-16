@@ -76,7 +76,9 @@ shared library.  The directory is created on the first save."
               "components" (vconcat
                             (sort (hash-table-values (a2ui-surface-components surface))
                                   (lambda (a b) (string< (gethash "id" a) (gethash "id" b)))))
-              "data" (a2ui-surface-data surface))))
+              ;; Paths the client keeps, such as the AG-UI state, are not saved.
+              "data" (a2ui-data-without-reserved (a2ui-surface-session surface)
+                                                 (a2ui-surface-data surface)))))
 
 (defun a2ui-library--read (file)
   "Read a saved UI from FILE and check its envelope."
@@ -184,6 +186,8 @@ replacing any existing surface.  Buttons send actions to SESSION, and
 relative file references use SESSION's directory."
   (unless (or (null data) (hash-table-p data))
     (signal 'a2ui-error '("data must be an object of top-level keys to replace")))
+  (when-let* ((inside (and data (a2ui--reserved-inside session "/" data))))
+    (signal 'a2ui-error (list (a2ui-reserved-message (caar inside) :agent))))
   (let* ((snapshot (a2ui-library--read (a2ui-library--file session name)))
          (surface (a2ui-library--validate session snapshot surface-id))
          (id (a2ui-surface-id surface)))
@@ -195,6 +199,7 @@ relative file references use SESSION's directory."
         (maphash (lambda (k v) (puthash k v model)) data)))
     (setf (a2ui-surface-session surface) session)
     (puthash id surface (a2ui-session-surfaces session))
+    (run-hook-with-args 'a2ui-apply-functions session (list id))
     (a2ui--notify session (list id))
     id))
 

@@ -50,6 +50,11 @@
 ;; responseSchema, or Approve and Reject buttons without one.  While
 ;; they wait for answers they count as waiting (`a2ui-waiting').
 ;;
+;; The agent's shared state (STATE_SNAPSHOT, STATE_DELTA) is mirrored
+;; read-only at /agui/state in each of its surfaces, so Tables and
+;; Charts bound there follow it live, and `a2ui-agui-show-state' shows
+;; it in a surface of its own.
+;;
 ;; This file depends only on `a2ui-core'; a renderer subscribes through
 ;; `a2ui-agui-session-functions'.
 
@@ -119,6 +124,16 @@ from `a2ui-tools-specs'.  `a2ui_catalog' is declared as well when
   :type '(set (const "update_a2ui") (const "save_a2ui")
               (const "list_a2ui") (const "recall_a2ui")))
 
+(defcustom a2ui-agui-auto-show-state nil
+  "Whether an agent's state viewer opens on its first state event.
+See `a2ui-agui-show-state'."
+  :type 'boolean)
+
+(defcustom a2ui-agui-state-refresh-seconds 0.5
+  "The least time between two rebuilds of an open state viewer.
+State events in between are shown together when it is up."
+  :type 'number)
+
 (defvar a2ui-agui-session-functions nil
   "Abnormal hook run with each new agent's A2UI session.
 A renderer adds itself here, e.g. `a2ui-vui-attach'.")
@@ -150,6 +165,21 @@ It returns the process, or nil, and feeds the response to
 (defconst a2ui-agui--reserved-prefix "a2ui-agui-"
   "Prefix of the surface ids the client keeps for itself.")
 
+(defconst a2ui-agui--state-surface-id "a2ui-agui-state"
+  "The id of the surface showing an agent's state.")
+
+(defconst a2ui-agui--mirror-root "/agui"
+  "The data path the client keeps in an agent's surfaces.")
+
+(defconst a2ui-agui--mirror-path "/agui/state"
+  "Where each surface of an agent holds a copy of the agent's state.")
+
+(add-to-list 'a2ui-reserved-path-messages
+             (list a2ui-agui--mirror-root
+                   :agent "the client mirrors your shared AG-UI state at /agui/state; change it with STATE_SNAPSHOT or STATE_DELTA"
+                   :input "Inputs can't bind under /agui, which mirrors the agent's state; bind a path of your own"
+                   :user "/agui/state mirrors the agent's state and can't be edited"))
+
 ;;;; Agents
 
 (cl-defstruct (a2ui-agui-agent (:constructor a2ui-agui--make) (:copier nil))
@@ -172,7 +202,13 @@ It returns the process, or nil, and feeds the response to
   continue                              ; start another run on exit
   (retries 0)
   run-tools                             ; (NAME . FAILED) of local calls this run
+  state-seen                            ; a state event has come
+  state-built                           ; when the state viewer was last built
+  state-timer                           ; pending rebuild of the state viewer
   transcript)
+
+(defvar a2ui-agui--session-agents (make-hash-table :test 'eq :weakness 'key)
+  "Session -> the agent it belongs to.")
 
 (defvar a2ui-agui-current-agent nil
   "The agent `a2ui-agui-send' talks to.")
@@ -197,6 +233,10 @@ Its session is announced through `a2ui-agui-session-functions'."
            ;; Closing an unanswered interrupt's surface cancels it.
            :on-change-fn (lambda (surface-id)
                            (a2ui-agui--interrupt-closed agent surface-id))))
+    ;; The state mirror is the client's: see `a2ui-agui--mirror'.
+    (setf (a2ui-session-reserved-paths (a2ui-agui-agent-session agent))
+          (list a2ui-agui--mirror-root))
+    (puthash (a2ui-agui-agent-session agent) agent a2ui-agui--session-agents)
     ;; The frontend tools of `a2ui-tools' run against the same session.
     (setf (a2ui-agui-agent-host agent)
           (a2ui-tools-host-create :name name :session (a2ui-agui-agent-session agent)))
@@ -245,7 +285,7 @@ Its session is announced through `a2ui-agui-session-functions'."
 ;;;; RunAgentInput
 
 (defconst a2ui-agui--render-guide
-  "Call render_a2ui to show the user UI in Emacs instead of asking in prose.  Args: surfaceId (reuse it to update that surface), components (flat array of {\"id\",\"component\":Type,...props}; one has id \"root\"; children are named by id; a Button's child is a Text id), data (initial data model; bind with {\"path\":\"/x\"}).  The result only confirms the render; a button press arrives later as a log_a2ui_event tool result with the action name and resolved context."
+  "Call render_a2ui to show the user UI in Emacs instead of asking in prose.  Args: surfaceId (reuse it to update that surface), components (flat array of {\"id\",\"component\":Type,...props}; one has id \"root\"; children are named by id; a Button's child is a Text id), data (initial data model; bind with {\"path\":\"/x\"}).  The result only confirms the render; a button press arrives later as a log_a2ui_event tool result with the action name and resolved context.  Your shared state is mirrored read-only at /agui/state in every surface: bind Tables and Charts there for live views; never write /agui."
   "How to use the render tool, sent as run context.")
 
 (defconst a2ui-agui--tools-guide
@@ -1236,6 +1276,341 @@ A resume past expiresAt is not allowed, nor a partial one."
     (a2ui-agui--text agent "status" (format "[request %s expired]" iid))
     (a2ui-agui--status agent "idle")))
 
+;;;; Shared state
+
+;; The state is the agent's: STATE_SNAPSHOT replaces it and STATE_DELTA
+;; patches it.  Each of the agent's surfaces but the client's own holds
+;; a copy at /agui/state, which the session reserves, so neither the
+;; agent's data updates nor the user can change it.
+
+(defun a2ui-agui--mirrored-p (surface-id)
+  "Return non-nil when SURFACE-ID holds a mirror of the state."
+  (not (string-prefix-p a2ui-agui--reserved-prefix surface-id)))
+
+(defun a2ui-agui--mirror (agent surface-ids)
+  "Copy AGENT's state to /agui/state of SURFACE-IDS; return those written.
+The client's own surfaces, the interrupts and the state viewer, are
+left out.  Nothing is notified."
+  (let ((session (a2ui-agui-agent-session agent))
+        (state (a2ui-agui-agent-state agent))
+        written)
+    (dolist (id surface-ids)
+      (when-let* ((surface (and (a2ui-agui--mirrored-p id) (a2ui-session-surface session id))))
+        (a2ui-write-reserved surface a2ui-agui--mirror-path (a2ui-json-copy state))
+        (push id written)))
+    (nreverse written)))
+
+(defun a2ui-agui--after-apply (session surface-ids)
+  "Mirror the state into SURFACE-IDS of SESSION if an agent owns it.
+Run from `a2ui-apply-functions', so a data update at / or a new
+surface has the state before it is drawn."
+  (when-let* ((agent (gethash session a2ui-agui--session-agents)))
+    (a2ui-agui--mirror agent surface-ids)))
+
+(add-hook 'a2ui-apply-functions #'a2ui-agui--after-apply)
+
+(defun a2ui-agui--set-state (agent state)
+  "Make STATE AGENT's state, mirror it, and show it in the viewer."
+  (setf (a2ui-agui-agent-state agent) state)
+  (let* ((session (a2ui-agui-agent-session agent))
+         (written (a2ui-agui--mirror agent (a2ui-session-surface-ids session))))
+    (a2ui-notify-path session written a2ui-agui--mirror-path))
+  (if (and a2ui-agui-auto-show-state (not (a2ui-agui-agent-state-seen agent)))
+      (progn (setf (a2ui-agui-agent-state-seen agent) t)
+             (a2ui-agui-show-state agent))
+    (setf (a2ui-agui-agent-state-seen agent) t)
+    (a2ui-agui--state-refresh agent)))
+
+;;;;; The state viewer
+
+(defconst a2ui-agui-state-max-components 1000
+  "The most components the state viewer has.")
+
+(defconst a2ui-agui-state-max-rows 500
+  "The most rows a table of the state viewer shows.")
+
+(defconst a2ui-agui-state-max-columns 8
+  "The most columns a table of the state viewer has.")
+
+(defconst a2ui-agui-state-sample-rows 50
+  "How many rows of a table give its columns.")
+
+(defconst a2ui-agui-state-cell-chars 40
+  "How long a nested value in a table cell is, as JSON.")
+
+(defconst a2ui-agui-state-text-chars 200
+  "How long a value shown as text is.")
+
+(defvar a2ui-agui--clock #'float-time
+  "Function returning the time now, in seconds; tests replace it.")
+
+(defun a2ui-agui--schedule (seconds fn)
+  "Call FN in SECONDS; return the timer."
+  (run-at-time seconds nil fn))
+
+(defun a2ui-agui--cut (text limit)
+  "Return TEXT cut to LIMIT characters, the last one an ellipsis."
+  (if (> (length text) limit)
+      (concat (substring text 0 (1- limit)) "…")
+    text))
+
+(defun a2ui-agui--scalar-text (value)
+  "Return the scalar VALUE as the state viewer shows it."
+  (cond ((stringp value)
+         (let ((lines (split-string value "\n")))
+           (if (cdr lines)
+               (format "%s (%d lines)" (a2ui-agui--cut (car lines) a2ui-agui-state-text-chars)
+                       (length lines))
+             (a2ui-agui--cut value a2ui-agui-state-text-chars))))
+        (t (a2ui-json-encode value))))
+
+(defun a2ui-agui--records-p (value)
+  "Return non-nil when VALUE is a non-empty array of objects."
+  (and (vectorp value) (> (length value) 0) (cl-every #'hash-table-p value)))
+
+(defun a2ui-agui--numbers-p (value)
+  "Return non-nil when VALUE is an array of 2 or more numbers."
+  (and (vectorp value) (>= (length value) 2) (cl-every #'numberp value)))
+
+(defun a2ui-agui--columns (rows)
+  "Return the column keys of ROWS: the first rows' keys, in order seen."
+  (let (keys)
+    (cl-loop for row across rows for i below a2ui-agui-state-sample-rows
+             do (maphash (lambda (k _) (unless (member k keys) (push k keys))) row))
+    (seq-take (nreverse keys) a2ui-agui-state-max-columns)))
+
+(defun a2ui-agui--display-rows (rows columns)
+  "Return the first rows of ROWS with COLUMNS, nested values as short JSON."
+  (vconcat
+   (cl-loop for row across rows for i below a2ui-agui-state-max-rows
+            collect (let ((out (a2ui-obj)))
+                      (dolist (k columns out)
+                        (let ((v (gethash k row)))
+                          (puthash k (if (or (hash-table-p v) (vectorp v))
+                                         (a2ui-agui--cut (a2ui-json-encode v) a2ui-agui-state-cell-chars)
+                                       v)
+                                   out)))))))
+
+(cl-defstruct (a2ui-agui--box (:constructor a2ui-agui--box-make) (:copier nil))
+  "A container of the state viewer whose children are being laid out."
+  column                                ; the Column component
+  children                              ; ids, newest first
+  (pending 0)                           ; entries not laid out yet
+  (dropped 0))                          ; entries left out for room
+
+(defun a2ui-agui-state-view (title state emacs &optional time)
+  "Return (COMPONENTS . DISPLAY) for a state viewer of STATE.
+TITLE heads it, and TIME, by default now, is when it was updated.
+EMACS non-nil means the Emacs catalog's Section, Table and Sparkline
+may be used.  DISPLAY is the value the components read at /state.
+Values are laid out breadth first, so when the viewer would pass
+`a2ui-agui-state-max-components' it is the deepest parts that are
+left out, each container saying how many keys it does not show."
+  (let* ((components nil)
+         (used 0)
+         (display (a2ui-obj))
+         (queue nil)
+         (reserve 0)
+         (boxes nil)
+         (root (a2ui-obj "id" "root" "component" "Column"))
+         (root-box (a2ui-agui--box-make :column root :children (list "updated" "title"))))
+    (cl-labels
+        ((emit (&rest pairs)
+           (let ((c (apply #'a2ui-obj pairs)))
+             (push c components)
+             (cl-incf used)
+             c))
+         (text (id string &optional variant)
+           (if variant
+               (emit "id" id "component" "Text" "text" string "variant" variant)
+             (emit "id" id "component" "Text" "text" string)))
+         (show (pointer value)
+           (setq display (a2ui-pointer-set display pointer value)))
+         (open-box (column-id entries)
+           (let ((box (a2ui-agui--box-make
+                       :column (emit "id" column-id "component" "Column")
+                       :pending (length entries))))
+             (push box boxes)
+             (when entries (cl-incf reserve))
+             (dolist (e entries)
+               (setq queue (nconc queue (list (append e (list box))))))
+             box))
+         (entries (pointer value depth)
+           (let (out)
+             (maphash (lambda (k v)
+                        (push (list (concat pointer "/" (a2ui-agui--pointer-escape k)) k v depth) out))
+                      value)
+             (nreverse out)))
+         (cost (value)
+           (cond ((and (hash-table-p value) (> (hash-table-count value) 0)) (if emacs 2 3))
+                 ((and emacs (a2ui-agui--records-p value))
+                  (if (> (length value) a2ui-agui-state-max-rows) 4 2))
+                 (t 1)))
+         (lay-out (pointer key value depth box)
+           (let ((id (concat "s" pointer))
+                 (bold (format "**%s**" key)))
+             (push id (a2ui-agui--box-children box))
+             (cond
+              ((and (hash-table-p value) (> (hash-table-count value) 0))
+               (let ((heading (format "%s {%d}" key (hash-table-count value)))
+                     (kids (entries pointer value (1+ depth))))
+                 (if emacs
+                     (let ((section (emit "id" id "component" "Section" "title" heading
+                                          "child" (concat id "~keys"))))
+                       (when (>= depth 2) (puthash "collapsed" t section))
+                       (open-box (concat id "~keys") kids))
+                   (emit "id" id "component" "Card" "child" (concat id "~keys"))
+                   (let ((inner (open-box (concat id "~keys") kids)))
+                     (setf (a2ui-agui--box-children inner) (list (concat id "~title")))
+                     (text (concat id "~title") (format "**%s** {%d}" key (hash-table-count value)))))))
+              ((hash-table-p value) (text id (concat bold ": {}")))
+              ((and (vectorp value) (zerop (length value))) (text id (concat bold ": []")))
+              ((and emacs (a2ui-agui--records-p value))
+               (let* ((n (length value))
+                      (columns (a2ui-agui--columns value))
+                      (long (> n a2ui-agui-state-max-rows))
+                      (section (emit "id" id "component" "Section"
+                                     "title" (format "%s [%d]" key n)
+                                     "child" (concat id (if long "~rows" "~table")))))
+                 (when (>= depth 2) (puthash "collapsed" t section))
+                 (emit "id" (concat id "~table") "component" "Table"
+                       "rows" (a2ui-obj "path" (concat "/state" pointer))
+                       "columns" (vconcat (mapcar (lambda (k) (a2ui-obj "label" k "key" k)) columns)))
+                 (show pointer (a2ui-agui--display-rows value columns))
+                 (when long
+                   (emit "id" (concat id "~rows") "component" "Column"
+                         "children" (vector (concat id "~table") (concat id "~note")))
+                   (text (concat id "~note")
+                         (format "Showing the first %d of %d rows." a2ui-agui-state-max-rows n)
+                         "caption"))))
+              ((and emacs (a2ui-agui--numbers-p value))
+               (show pointer value)
+               (emit "id" id "component" "Sparkline" "label" key
+                     "values" (a2ui-obj "path" (concat "/state" pointer))
+                     "text" (a2ui-json-encode (aref value (1- (length value))))))
+              ((vectorp value)
+               (text id (concat bold (if (a2ui-agui--records-p value) (format " [%d]" (length value)) "")
+                                ": " (a2ui-agui--cut (a2ui-json-encode value)
+                                                     a2ui-agui-state-text-chars))))
+              (t (text id (concat bold ": " (a2ui-agui--scalar-text value))))))))
+      (push root components)
+      (setq used 1)
+      (text "title" (format "%s state" title) "h3")
+      (text "updated" (format-time-string "Updated %H:%M:%S" time) "caption")
+      (push root-box boxes)
+      (cond
+       ((not (hash-table-p state))
+        (setf (a2ui-agui--box-pending root-box) 1)
+        (cl-incf reserve)
+        (setq queue (list (list "" "state" state 1 root-box))))
+       ((zerop (hash-table-count state))
+        (push "empty" (a2ui-agui--box-children root-box))
+        (text "empty" "The state is empty." "caption"))
+       (t
+        (let ((kids (entries "" state 1)))
+          (setf (a2ui-agui--box-pending root-box) (length kids))
+          (cl-incf reserve)
+          (setq queue (mapcar (lambda (e) (append e (list root-box))) kids)))))
+      ;; Breadth first, keeping room for a note in each box not done.
+      (while queue
+        (pcase-let* ((`(,pointer ,key ,value ,depth ,box) (car queue))
+                     (opens (and (hash-table-p value) (> (hash-table-count value) 0)))
+                     (after (+ reserve
+                               (if (= (a2ui-agui--box-pending box) 1) -1 0)
+                               (if opens 1 0))))
+          (if (> (+ used (cost value) after) a2ui-agui-state-max-components)
+              (progn
+                (dolist (e queue) (cl-incf (a2ui-agui--box-dropped (nth 4 e))))
+                (setq queue nil))
+            (pop queue)
+            (when (zerop (cl-decf (a2ui-agui--box-pending box)))
+              (cl-decf reserve))
+            (lay-out pointer key value depth box))))
+      (dolist (box boxes)
+        (let ((column (a2ui-agui--box-column box)))
+          (when (> (a2ui-agui--box-dropped box) 0)
+            (let ((id (concat (gethash "id" column) "~more")))
+              (push id (a2ui-agui--box-children box))
+              (text id (format "… (%d more keys; the state is too large to show in full)"
+                               (a2ui-agui--box-dropped box))
+                    "caption")))
+          (puthash "children" (vconcat (reverse (a2ui-agui--box-children box))) column))))
+    (cons (nreverse components) display)))
+
+;;;;; Showing the viewer
+
+(declare-function a2ui-show-surface "a2ui-vui" (session surface-id))
+
+(defun a2ui-agui--state-build (agent)
+  "Rebuild AGENT's state viewer from its state, if the viewer is open.
+Like a render that replaces a surface, the old components are cleared
+first."
+  (setf (a2ui-agui-agent-state-built agent) (funcall a2ui-agui--clock))
+  (let* ((session (a2ui-agui-agent-session agent))
+         (sid a2ui-agui--state-surface-id)
+         (surface (a2ui-session-surface session sid)))
+    (when surface
+      (let* ((specs (a2ui-catalog-component-specs (a2ui-surface-catalog surface)))
+             (view (a2ui-agui-state-view (a2ui-agui-agent-name agent)
+                                         (a2ui-agui-agent-state agent)
+                                         (and specs (gethash "Section" specs) t))))
+        (clrhash (a2ui-surface-components surface))
+        (a2ui-agui--apply-operations
+         agent
+         (list (a2ui-obj "version" "v0.9"
+                         "updateDataModel" (a2ui-obj "surfaceId" sid "path" "/"
+                                                     "value" (a2ui-obj "state" (cdr view))))
+               (a2ui-obj "version" "v0.9"
+                         "updateComponents" (a2ui-obj "surfaceId" sid
+                                                      "components" (vconcat (car view))))))))))
+
+(defun a2ui-agui--state-refresh (agent)
+  "Rebuild AGENT's open state viewer, at most once per refresh interval.
+A rebuild due sooner waits on a timer for the rest of the interval,
+and then shows the state as it is by then.  See
+`a2ui-agui-state-refresh-seconds'."
+  (when (and (a2ui-session-surface (a2ui-agui-agent-session agent) a2ui-agui--state-surface-id)
+             (not (a2ui-agui-agent-state-timer agent)))
+    (let* ((last (a2ui-agui-agent-state-built agent))
+           (wait (if last
+                     (- (+ last a2ui-agui-state-refresh-seconds) (funcall a2ui-agui--clock))
+                   0)))
+      (if (<= wait 0)
+          (a2ui-agui--state-build agent)
+        (setf (a2ui-agui-agent-state-timer agent)
+              (a2ui-agui--schedule wait (lambda ()
+                                          (setf (a2ui-agui-agent-state-timer agent) nil)
+                                          (a2ui-agui--state-build agent))))))))
+
+(defun a2ui-agui--state-buffer-killed ()
+  "Delete the state viewer shown in the buffer being killed."
+  (when-let* ((session (bound-and-true-p a2ui-vui-session)))
+    (a2ui-delete-surface session a2ui-agui--state-surface-id)))
+
+;;;###autoload
+(defun a2ui-agui-show-state (&optional agent)
+  "Show the shared state of AGENT, by default the current agent.
+The viewer is a read-only surface in the agent's session.  It follows
+the state as it changes, and closing it deletes it."
+  (interactive)
+  (let* ((agent (or agent a2ui-agui-current-agent
+                    (user-error "No AG-UI agent; connect with M-x a2ui-agui-connect")))
+         (session (a2ui-agui-agent-session agent))
+         (sid a2ui-agui--state-surface-id))
+    (unless (a2ui-session-surface session sid)
+      (a2ui-agui--apply-operations
+       agent (list (a2ui-obj "version" "v0.9"
+                             "createSurface" (a2ui-obj "surfaceId" sid
+                                                       "catalogId" (a2ui-agui--default-catalog-id agent))))))
+    (when-let* ((timer (a2ui-agui-agent-state-timer agent)))
+      (when (timerp timer) (cancel-timer timer))
+      (setf (a2ui-agui-agent-state-timer agent) nil))
+    (a2ui-agui--state-build agent)
+    (when (fboundp 'a2ui-show-surface)
+      (with-current-buffer (a2ui-show-surface session sid)
+        (add-hook 'kill-buffer-hook #'a2ui-agui--state-buffer-killed nil t)))
+    agent))
+
 ;;;; Event reducer
 
 (defun a2ui-agui--assistant (agent id)
@@ -1347,10 +1722,10 @@ A resume past expiresAt is not allowed, nor a partial one."
        (when-let* ((ops (a2ui-agui--operations-in content)))
          (a2ui-agui--apply-operations agent ops))))
     ("STATE_SNAPSHOT"
-     (setf (a2ui-agui-agent-state agent) (or (gethash "snapshot" event) (a2ui-obj))))
+     (a2ui-agui--set-state agent (or (gethash "snapshot" event) (a2ui-obj))))
     ("STATE_DELTA"
-     (setf (a2ui-agui-agent-state agent)
-           (a2ui-agui-json-patch (a2ui-agui-agent-state agent) (gethash "delta" event))))
+     (a2ui-agui--set-state
+      agent (a2ui-agui-json-patch (a2ui-agui-agent-state agent) (gethash "delta" event))))
     ("MESSAGES_SNAPSHOT"
      (setf (a2ui-agui-agent-messages agent)
            (seq-remove (lambda (m) (equal (gethash "role" m) "activity"))

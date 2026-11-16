@@ -73,6 +73,25 @@ nil means local time, t means UTC; any ZONE accepted by
 Each function is called with DIRECTION (`in' or `out'), the SESSION,
 the MESSAGE and its METADATA (nil for incoming messages).")
 
+(defvar a2ui-apply-functions nil
+  "Abnormal hook run with (SESSION SURFACE-IDS) after a message is applied.
+SURFACE-IDS are the surfaces the message changed; some may have been
+deleted.  It runs before the renderer is told of the change, so a
+function here can add to what the renderer then shows.")
+
+(defvar a2ui-change-path nil
+  "The one data path a change notification is about, or nil.
+The core binds it while it notifies of a write that touched nothing
+else, as `a2ui-notify-path' does, so a renderer need not render again
+views that show nothing under it.")
+
+(defvar a2ui-reserved-path-messages nil
+  "Alist of (PATH . PLIST) explaining why data PATH is reserved.
+PLIST takes :agent, the reason the agent is given when it writes there,
+:input, the message for an input bound there, and :user, what the echo
+area says when the user tries to edit it.  See `a2ui-session's
+`reserved-paths'.")
+
 ;;;; JSON
 
 (defun a2ui-json-parse (string)
@@ -226,7 +245,8 @@ is sent to the agent as VALIDATION_FAILED."
 (defun a2ui--ref-shape (schema)
   "Return how SCHEMA references components, or nil if it does not.
 The result is `id' for a ComponentId, `children' for a ChildList,
-`action' for an Action, `dynamic' for a Dynamic* value, or
+`action' for an Action, `binding' for a DataBinding, `dynamic' for a
+Dynamic* value, or
 \(items . ALIST) for an array of objects
 whose properties reference components, ALIST mapping property names
 to shapes."
@@ -235,6 +255,7 @@ to shapes."
       (cond ((and (stringp ref) (string-suffix-p "/ComponentId" ref)) 'id)
             ((and (stringp ref) (string-suffix-p "/ChildList" ref)) 'children)
             ((and (stringp ref) (string-suffix-p "/Action" ref)) 'action)
+            ((and (stringp ref) (string-suffix-p "/DataBinding" ref)) 'binding)
             ((and (stringp ref) (string-match-p "/Dynamic[A-Za-z]*\\'" ref)) 'dynamic)
             ((equal (gethash "type" schema) "array")
              (when-let* ((items (gethash "items" schema))
@@ -392,7 +413,8 @@ surface and scope.  BODY returns the function's JSON result."
   (catalogs (make-hash-table :test 'equal)) ; catalog id -> a2ui-catalog
   send-action-fn                            ; (lambda (message metadata))
   on-change-fn                              ; (lambda (surface-id))
-  display-fn)                               ; (lambda (surface-id)) shows a new surface
+  display-fn                                ; (lambda (surface-id)) shows a new surface
+  reserved-paths)                           ; data paths neither agent nor user writes
 
 (cl-defstruct (a2ui-surface (:constructor a2ui--surface-make) (:copier nil))
   "One A2UI surface: a component map plus its data model."
@@ -556,16 +578,110 @@ A renderer binds it while rendering to learn what the render reads.")
 (defun a2ui-set (surface path value &optional scope)
   "Set PATH in SURFACE's data model to VALUE, as a local edit.
 Nothing is sent to the agent; the session's change hook fires so
-bound components re-render."
-  (setf (a2ui-surface-data surface)
-        (a2ui-pointer-set (a2ui-surface-data surface) path value scope))
-  (a2ui--notify (a2ui-surface-session surface) (list (a2ui-surface-id surface))))
+bound components re-render.  A path at or below one of the session's
+`reserved-paths' is refused with a message in the echo area."
+  (if-let* ((reserved (a2ui-reserved-path (a2ui-surface-session surface)
+                                          (a2ui-pointer-resolve path scope))))
+      (progn (message "a2ui: %s" (a2ui-reserved-message reserved :user)) nil)
+    (setf (a2ui-surface-data surface)
+          (a2ui-pointer-set (a2ui-surface-data surface) path value scope))
+    (a2ui--notify (a2ui-surface-session surface) (list (a2ui-surface-id surface)))))
 
 (defun a2ui--notify (session surface-ids)
   "Tell SESSION's renderer that SURFACE-IDS changed."
   (when-let* ((fn (a2ui-session-on-change-fn session)))
     (dolist (id surface-ids)
       (funcall fn id))))
+
+(defun a2ui-notify-path (session surface-ids path)
+  "Tell SESSION's renderer that only PATH of SURFACE-IDS changed.
+`a2ui-change-path' is PATH meanwhile, so views that show nothing
+under PATH need not render again."
+  (let ((a2ui-change-path path))
+    (a2ui--notify session surface-ids)))
+
+;;;; Reserved paths
+
+;; A session's `reserved-paths' are data paths the client keeps for
+;; itself, such as the AG-UI state mirrored at /agui.  The agent's
+;; updateDataModel cannot write them, inputs cannot bind there, and
+;; `a2ui-set' refuses them; only `a2ui-write-reserved' writes.
+
+(defun a2ui--within-p (segments ancestor)
+  "Return non-nil when pointer SEGMENTS are ANCESTOR's or below them."
+  (and (<= (length ancestor) (length segments))
+       (equal ancestor (seq-take segments (length ancestor)))))
+
+(defun a2ui-reserved-path (session path)
+  "Return SESSION's reserved path that absolute PATH is at or below, or nil."
+  (when (and session (stringp path))
+    (let ((segments (a2ui-pointer-segments path)))
+      (seq-find (lambda (r) (a2ui--within-p segments (a2ui-pointer-segments r)))
+                (a2ui-session-reserved-paths session)))))
+
+(defun a2ui-reserved-message (reserved kind)
+  "Return the KIND message about the RESERVED path.
+KIND is :agent, :input or :user; see `a2ui-reserved-path-messages'."
+  (let ((custom (plist-get (cdr (assoc reserved a2ui-reserved-path-messages)) kind)))
+    (pcase kind
+      (:agent (format "\"%s\" is reserved: %s" reserved
+                      (or custom "the client writes it, not the agent")))
+      (:input (or custom (format "Inputs can't bind under %s, which the client keeps; bind a path of your own"
+                                 reserved)))
+      (_ (or custom (format "%s is kept by the client and can't be edited" reserved))))))
+
+(defun a2ui--pointer-has (data segments)
+  "Return non-nil when DATA has a value, even null, at pointer SEGMENTS."
+  (let ((node data) (found t))
+    (dolist (seg segments found)
+      (cond ((and (hash-table-p node) (not (eq (gethash seg node 'absent) 'absent)))
+             (setq node (gethash seg node)))
+            ((and (vectorp node) (a2ui--index seg) (< (a2ui--index seg) (length node)))
+             (setq node (aref node (a2ui--index seg))))
+            (t (setq found nil node nil))))))
+
+(defun a2ui--reserved-inside (session path value)
+  "Return the reserved paths of SESSION held in VALUE written at PATH.
+Each is returned as (RESERVED . RELATIVE-SEGMENTS)."
+  (let ((base (a2ui-pointer-segments path)))
+    (delq nil
+          (mapcar (lambda (r)
+                    (let ((segments (a2ui-pointer-segments r)))
+                      (when (and (a2ui--within-p segments base)
+                                 (> (length segments) (length base)))
+                        (let ((rel (nthcdr (length base) segments)))
+                          (and (a2ui--pointer-has value rel) (cons r rel))))))
+                  (and session (a2ui-session-reserved-paths session))))))
+
+(defun a2ui--pointer-join (segments)
+  "Return the JSON pointer of SEGMENTS, escaping them."
+  (mapconcat (lambda (s) (concat "/" (string-replace "/" "~1" (string-replace "~" "~0" s))))
+             segments ""))
+
+(defun a2ui--without (value relatives)
+  "Return VALUE without the values at RELATIVES, lists of segments.
+VALUE itself is left as it was."
+  (let ((copy (if (cl-every (lambda (rel) (null (cdr rel))) relatives)
+                  (copy-hash-table value)
+                (a2ui-json-copy value))))
+    (dolist (rel relatives copy)
+      (setq copy (a2ui--pointer-put copy rel nil t)))))
+
+(defun a2ui-data-without-reserved (session data)
+  "Return DATA without SESSION's reserved paths, as sent or saved.
+DATA is left as it was."
+  (let ((found (and (hash-table-p data) (a2ui--reserved-inside session "/" data))))
+    (if found (a2ui--without data (mapcar #'cdr found)) data)))
+
+(defun a2ui-write-reserved (surface path value)
+  "Store VALUE at PATH of SURFACE's data model, reserved or not.
+This is how the client writes the paths it keeps.  Nothing is
+notified; see `a2ui-notify-path'.  A data model whose shape cannot
+hold PATH is left as it was."
+  (condition-case nil
+      (setf (a2ui-surface-data surface)
+            (a2ui-pointer-set (a2ui-surface-data surface) path value))
+    (a2ui-error nil)))
 
 ;;;; Dynamic values
 
@@ -645,7 +761,9 @@ Errors are reported to the agent and yield nil."
     (a2ui-obj "a2uiClientDataModel"
               (a2ui-obj "version" "v0.9"
                         "surfaces" (a2ui-obj (a2ui-surface-id surface)
-                                             (a2ui-surface-data surface))))))
+                                             (a2ui-data-without-reserved
+                                              (a2ui-surface-session surface)
+                                              (a2ui-surface-data surface)))))))
 
 (defun a2ui--send (session message &optional surface)
   "Send MESSAGE through SESSION's transport, with SURFACE's metadata."
@@ -802,6 +920,32 @@ An object must be a binding {path} or a function call {call, args}."
                     append (a2ui--validate-ref shape v (format "%s/%s" path prop)))
            (when validator (funcall validator component path)))))))))
 
+;;;;; Reserved bindings
+
+(defconst a2ui--input-types
+  '("TextField" "CheckBox" "ChoicePicker" "Slider" "DateTimeInput" "Picker")
+  "Components whose `value' binding the user writes.")
+
+(defun a2ui--reserved-binding-errors (session catalog component path)
+  "Return (PATH . MESSAGE) errors for COMPONENT's writes to reserved paths.
+These are its two-way bindings in CATALOG: the `value' of an input,
+and every DataBinding prop, bound to an absolute path at or below
+one of SESSION's `reserved-paths'.  COMPONENT is at PATH."
+  (when (and (hash-table-p component) (a2ui-session-reserved-paths session))
+    (let* ((type (gethash "component" component))
+           (specs (a2ui-catalog-component-specs catalog))
+           (spec (and specs (stringp type) (gethash type specs)))
+           (props (append (and (member type a2ui--input-types) '("value"))
+                          (cl-loop for (prop . shape) in (plist-get spec :refs)
+                                   when (eq shape 'binding) collect prop))))
+      (cl-loop for prop in (delete-dups props)
+               for binding = (gethash prop component)
+               for target = (and (a2ui-binding-p binding) (gethash "path" binding))
+               for reserved = (and (string-prefix-p "/" (or target ""))
+                                   (a2ui-reserved-path session target))
+               when reserved
+               collect (cons (format "%s/%s" path prop) (a2ui-reserved-message reserved :input))))))
+
 ;;;; Message application
 
 (defvar a2ui-protocol-versions
@@ -829,6 +973,8 @@ surfaces that changed, after notifying the session's renderer."
                                            (format "Protocol version %s is not supported" version))
                          nil)
                         (t (funcall handler session message)))))
+    (when changed
+      (run-hook-with-args 'a2ui-apply-functions session changed))
     (a2ui--notify session changed)
     changed))
 
@@ -886,8 +1032,10 @@ surfaces that changed, after notifying the session's renderer."
       (if (not (vectorp components))
           (a2ui--send-error session id "VALIDATION_FAILED" "components must be an array" "/components")
         (cl-loop for c across components for i from 0
-                 for errors = (a2ui--validate-component (a2ui-surface-catalog surface)
-                                                        c (format "/components/%d" i))
+                 for errors = (let ((path (format "/components/%d" i)))
+                                (or (a2ui--validate-component (a2ui-surface-catalog surface) c path)
+                                    (a2ui--reserved-binding-errors
+                                     session (a2ui-surface-catalog surface) c path)))
                  if errors
                  ;; Sent every time: each message is new, unlike the
                  ;; errors a re-render keeps finding.
@@ -897,17 +1045,29 @@ surfaces that changed, after notifying the session's renderer."
       (list id))))
 
 (defun a2ui--update-data-model (session id body)
-  "Apply updateDataModel BODY to SESSION's surface ID."
+  "Apply updateDataModel BODY to SESSION's surface ID.
+A path at or below a reserved path is refused.  A value holding a
+reserved path has it dropped, and the rest is applied."
   (when-let* ((surface (a2ui--require-surface session id)))
-    (let ((path (or (gethash "path" body) "/"))
-          (value (gethash "value" body 'absent)))
-      (condition-case err
-          (setf (a2ui-surface-data surface)
-                (if (eq value 'absent)
-                    (a2ui-pointer-remove (a2ui-surface-data surface) path)
-                  (a2ui-pointer-set (a2ui-surface-data surface) path value)))
-        (a2ui-error
-         (a2ui--send-error session id "VALIDATION_FAILED" (error-message-string err) "/path")))
+    (let* ((path (or (gethash "path" body) "/"))
+           (value (gethash "value" body 'absent))
+           (reserved (and (stringp path) (a2ui-reserved-path session (a2ui-pointer-resolve path)))))
+      (if reserved
+          (a2ui--send-error session id "VALIDATION_FAILED" (a2ui-reserved-message reserved :agent)
+                            "/updateDataModel/path")
+        (when-let* ((inside (and (stringp path) (hash-table-p value)
+                                 (a2ui--reserved-inside session path value))))
+          (pcase-dolist (`(,r . ,rel) inside)
+            (a2ui--send-error session id "VALIDATION_FAILED" (a2ui-reserved-message r :agent)
+                              (concat "/updateDataModel/value" (a2ui--pointer-join rel))))
+          (setq value (a2ui--without value (mapcar #'cdr inside))))
+        (condition-case err
+            (setf (a2ui-surface-data surface)
+                  (if (eq value 'absent)
+                      (a2ui-pointer-remove (a2ui-surface-data surface) path)
+                    (a2ui-pointer-set (a2ui-surface-data surface) path value)))
+          (a2ui-error
+           (a2ui--send-error session id "VALIDATION_FAILED" (error-message-string err) "/path"))))
       (list id))))
 
 (defun a2ui--delete-surface (session id _body)

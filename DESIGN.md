@@ -236,7 +236,7 @@ The AG-UI adapter is an SSE client plus an event reducer: it POSTs a `RunAgentIn
 | `TEXT_MESSAGE_*` | Accumulated into `messages`; optionally echoed to a host transcript via hook |
 | `TOOL_CALL_START` / `ARGS` / `END` | Args deltas concatenated; on END, if the tool is `render_a2ui`, the args are applied to the core |
 | `TOOL_CALL_RESULT` | Scanned for an A2UI payload (see below) |
-| `STATE_SNAPSHOT` / `STATE_DELTA` | Stored; deltas applied with a small RFC 6902 implementation |
+| `STATE_SNAPSHOT` / `STATE_DELTA` | Stored; deltas applied with a small RFC 6902 implementation. Mirrored into the agent's surfaces and shown by `a2ui-agui-show-state`; see [Shared state](#4-shared-state) |
 | `MESSAGES_SNAPSHOT` | Replaces `messages` |
 | `ACTIVITY_*`, `CUSTOM` | Checked for A2UI payloads; else ignored |
 | everything else | Logged, ignored |
@@ -454,7 +454,7 @@ Completing the design (after host integrations):
 
 ## Charts, diagrams, schema interrupts, shared state and AG-UI tools
 
-Nov 15, 2026 · spec for the next stories. Schema interrupts (part 3) and the external waits of the groundwork are built; see [Built](#schema-interrupts-built). So are the AG-UI frontend tools (part 5); see [Built](#ag-ui-frontend-tools-built). So is the Chart (part 1), with the validators, `EXTRA` and JSON helpers of the groundwork; see [Built](#chart-built). The rest is not built yet.
+Nov 15, 2026 · spec for the next stories. Schema interrupts (part 3) and the external waits of the groundwork are built; see [Built](#schema-interrupts-built). So are the AG-UI frontend tools (part 5); see [Built](#ag-ui-frontend-tools-built). So is the Chart (part 1), with the validators, `EXTRA` and JSON helpers of the groundwork; see [Built](#chart-built). So is the shared state (part 4), with the reserved paths of the groundwork; see [Built](#shared-state-built). The rest is not built yet.
 
 This section specifies five additions. Later stories implement exactly what it says. Each part gives the JSON shapes, what is supported and what is refused, the error the agent receives, and the limits and fallbacks. Where it disagrees with an earlier section, this section wins.
 
@@ -1082,6 +1082,24 @@ The agent's AG-UI state is kept up to date already: `STATE_SNAPSHOT` replaces it
 - `a2uiClientDataModel` metadata drops the `agui` key, since the agent has its own state.
 - `save_a2ui` drops `agui` from the saved data.
 - The render guide sent as context gains one sentence (about 30 tokens): `Your shared state is mirrored read-only at /agui/state in every surface: bind Tables and Charts there for live views; never write /agui.`
+
+#### Shared state: built
+
+Nov 15, 2026. Built as specified above, in `a2ui-agui.el` (section "Shared state"), with the reserved paths in `a2ui-core.el` (section "Reserved paths") and the change path in `a2ui-vui.el`. Where the spec left a choice open, or the code differs:
+
+- **Reserved paths in the core.** The core knows nothing of AG-UI. `a2ui-reserved-path-messages` maps a reserved path to its three messages (`:agent`, `:input`, `:user`), and `a2ui-agui.el` adds the `/agui` entry with the spec's wording. The helpers are `a2ui-reserved-path` (the reserved path a path is at or below), `a2ui-data-without-reserved` (for metadata and `save_a2ui`), `a2ui-write-reserved` (the mirror's setter: no check, no notification) and `a2ui-notify-path` (notifies with `a2ui-change-path` bound). Relative paths are resolved before the check, so `keep/x` is `/keep/x`.
+- **Two-way bindings.** A DataBinding prop is found from the catalog schema: `a2ui--ref-shape` has a new shape, `binding`, for `$ref`s ending `/DataBinding`. Inputs' `value` is checked by type (`a2ui--input-types`). A component with ordinary validation errors reports only those.
+- **When the mirror is written.** A new core hook, `a2ui-apply-functions`, runs with the session and the changed surface ids after each message is applied and before the renderer is told. `a2ui-agui.el` finds the agent through a weak session-to-agent table and writes the mirror there, so a new surface or a data update at `/` is drawn once, with the state. `a2ui-library-recall` runs the hook too, since it puts the surface in place without a message.
+- **`recall_a2ui` data** naming `agui` fails the whole call with the agent message, rather than dropping the key: the call has no separate error channel.
+- **Rendering.** The renderer's change handler describes a notification under `a2ui-change-path` as the write `(SURFACE PATH nil nil nil)`, and passes it to modals and inline views as well. It never shows a surface that isn't shown: without that, a surface whose buffer was killed (not deleted) would pop up again on every delta.
+- **Viewer ids.** Helper components add a suffix starting with `~` to the value's id: `s/P~keys` (an object's Column), `s/P~table`, `s/P~rows` and `s/P~note` (a long table), `s/P~title` (a Card's title, basic catalog), and `ID~more` for a container's note. Escaped pointers only use `~0` and `~1`, so these never clash with a key. The root's note is `root~more`.
+- **Viewer layout.** Top-level keys are depth 1, so Sections are folded from their children on. Values are laid out breadth first, keeping room for one note per container with keys still to lay out, so the viewer never passes 1000 components and what is cut is the deepest part. A state that isn't an object is shown as one value named `state`; an empty one as the caption `The state is empty.`. Without the Emacs catalog, an object is a Card holding a Column whose first child is a Text `**K** {n}`, an array of objects is a Text `**K** [n]: JSON`, and numbers are a Text like other arrays.
+- **Display copy.** `/state` holds only what is bound: each Table's rows (the first 500, with only the shown columns, nested values as JSON cut to 40 characters) and each Sparkline's numbers. Everything else is in the Texts.
+- **Throttle.** A state event rebuilds an open viewer at once when the last build is at least `a2ui-agui-state-refresh-seconds` old. Otherwise one timer is set for the rest of the interval, and it builds from the state as it is then. `a2ui-agui--clock` and `a2ui-agui--schedule` let tests drive it.
+- **Opening and closing.** `a2ui-agui-show-state` (taking an optional AGENT) creates the surface if needed, builds it at once and, when the renderer is loaded, shows it with `a2ui-show-surface`. Its buffer gets a local `kill-buffer-hook` that deletes the surface, so killing the buffer closes it as `C-c C-k` does. `a2ui-agui-auto-show-state` opens it on an agent's first state event only; once closed, it stays closed.
+- **A failed patch** leaves the state, the mirror and the viewer as they were: `a2ui-agui-json-patch` is all or nothing, and the reducer reports the event as bad.
+- **Example.** `examples/agents/state_agent.py` draws a Chart and a Table bound under `/agui/state` and then only streams `STATE_DELTA` appends; `examples/agents/drive-state.el` plays it in batch Emacs. Checked live: the chart's 18 rows and the viewer arrived through deltas alone.
+- **Tests:** viewer components for a sample state in both catalogs, and the caps (rows, columns, cells, strings, 1000 components, breadth first) in `test/a2ui-agui-test.el`; a snapshot then deltas shown in the viewer, through to the buffer; the throttle on a fake clock; auto-show; the mirror after snapshot, delta, render and a data update at `/`; a Table and a Chart bound to the state following a delta, while a surface showing nothing of the state is not rendered again; reserved paths for the agent, the user and inputs, through the tools, `save_a2ui`, `recall_a2ui` and the metadata. The core's rules have their own tests in `test/a2ui-core-test.el`.
 
 ### 5. AG-UI frontend tools
 

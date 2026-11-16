@@ -257,8 +257,21 @@ When a run ends in interrupts, each one opens its own surface:
 
 The agent resumes once every interrupt has an answer. Until then they count as waiting: the mode line shows them and `M-x a2ui-goto-waiting` takes you to them. While they wait, buttons on the agent's other surfaces aren't sent, and `a2ui-agui-send` asks before cancelling them to send your message. An interrupt with an `expiresAt` is dropped when that time passes, and `a2ui-agui-abort` drops pending ones.
 
+The agent's shared state (`STATE_SNAPSHOT`, `STATE_DELTA`) is mirrored read-only at `/agui/state` in each of its surfaces, and the render guide tells the agent so. A Table, Chart, Sparkline or list bound there follows the state live, without the agent sending data updates:
+
+```json
+{"id": "lat", "component": "Chart", "data": {"path": "/agui/state/latency"},
+ "spec": {"mark": "line", "encoding": {"x": {"field": "t", "type": "quantitative"},
+                                       "y": {"field": "ms", "type": "quantitative"}}}}
+```
+
+Only the state events change `/agui`. An agent's data update there is refused with an error saying why, inputs can't bind there, and you can't edit it. It is left out of the data model sent with actions and of saved UIs.
+
+`M-x a2ui-agui-show-state` shows the state itself, read-only: a foldable section per object, a table per array of objects, a sparkline per array of numbers, and text for the rest. It follows the state, rebuilding at most every `a2ui-agui-state-refresh-seconds`, and shows at most 1000 components and 500 rows per table. Set `a2ui-agui-auto-show-state` to open it on an agent's first state event.
+
 `examples/agents/` has test agents, each run with `uv run`:
 - `deploy_agent.py` is scripted and needs no API key.
+- `state_agent.py` is scripted too: it draws a chart bound to its state, then streams `STATE_DELTA` appends, and the chart follows.
 - `llm_agent.py` is backed by OpenAI.
 - `claude_agent.py` uses your Claude Code login through `claude -p`.
 
@@ -266,7 +279,7 @@ The `drive-*.el` files next to them play the user in batch Emacs against each ho
 - `drive-gptel.el` for gptel
 - `drive-agent-shell.el` for agent-shell
 - `drive-mcp.el` for Claude Code or Codex in a terminal
-- `drive-deploy.el` and `drive-catalog.el` for AG-UI agents
+- `drive-deploy.el`, `drive-catalog.el` and `drive-state.el` for AG-UI agents
 
 ## Where surfaces appear
 
@@ -316,6 +329,7 @@ An inline surface is as live as one in its own buffer: fields, buttons and data 
 | `a2ui-agui-connect` | Start a thread with an agent from `a2ui-agui-agents`, or with a URL |
 | `a2ui-agui-send` | Send a message to the current agent; surfaces appear as it answers |
 | `a2ui-agui-abort` | Stop the running request, and drop interrupts waiting for an answer |
+| `a2ui-agui-show-state` | Show the current agent's shared state, live and read-only |
 | `a2ui-list-surfaces` | Every live surface; `RET` shows one, `d` deletes it |
 | `a2ui-goto-waiting` | Go to the surface an agent is waiting on, including an AG-UI interrupt; clicking the mode line's "a2ui: waiting" does the same |
 | `a2ui-replay-file` | Feed a `.jsonl` file of A2UI messages into a local session |
