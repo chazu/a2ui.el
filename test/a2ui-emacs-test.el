@@ -497,6 +497,251 @@ SPEC is (SESSION BUFFER SURFACE); see `a2ui-vui-test--with-surface'."
         (a2ui-emacs--chart-resized (selected-window))
         (should (equal refreshed '(surface)))))))
 
+;;;; Chart on a canvas
+
+(defvar a2ui-emacs-test--refreshed nil
+  "The canvas specs refreshed, newest first, while canvas is stubbed in.")
+
+(defvar a2ui-emacs-test--canvas t
+  "Whether `a2ui-emacs-chart-canvas-p' is stubbed to say yes.")
+
+(defmacro a2ui-emacs-test--with-canvas (spec &rest body)
+  "Run BODY with the test Chart shown, with canvas images stubbed in.
+SPEC is (SESSION BUFFER SURFACE), as for `a2ui-emacs-test--with-chart'.
+`a2ui-emacs-test--refreshed' collects the specs refreshed, and
+`a2ui-emacs-test--canvas' says whether canvas is available."
+  (declare (indent 1))
+  `(let ((a2ui-emacs-test--refreshed nil)
+         (a2ui-emacs-test--canvas t)
+         (a2ui-chart-renderer 'auto))
+     (cl-letf (((symbol-function 'a2ui-emacs-chart-canvas-p)
+                (lambda () (and a2ui-emacs-test--canvas (not (eq a2ui-chart-renderer 'svg)))))
+               ((symbol-function 'a2ui-emacs--canvas-refresh)
+                (lambda (spec) (push spec a2ui-emacs-test--refreshed))))
+       (a2ui-emacs-test--with-chart ,spec ,@body))))
+
+(defun a2ui-emacs-test--points (n)
+  "Return N rows for the test Chart, as parsed JSON."
+  (a2ui-json-parse
+   (concat "["
+           (mapconcat (lambda (i) (format "{\"a\":%d,\"b\":%d,\"pod\":\"%s\"}"
+                                          i (% (* i 37) 1000) (if (cl-evenp i) "x" "y")))
+                      (number-sequence 1 n) ",")
+           "]")))
+
+(defun a2ui-emacs-test--chart-state (surface)
+  "Return the state of SURFACE's Chart \"root\"."
+  (a2ui-emacs--chart-state surface "root@"))
+
+(defun a2ui-emacs-test--displays ()
+  "Return the display properties of the Chart \"root\" in this buffer, in order."
+  (should (vui-goto-key "root@"))
+  (let ((pos (point)) (end (point-max)) (out nil))
+    (while (< pos end)
+      (let ((display (get-text-property pos 'display))
+            (next (next-single-property-change pos 'display nil end)))
+        (when display (push display out))
+        (setq pos next)))
+    (nreverse out)))
+
+(ert-deftest a2ui-emacs-chart-canvas-dense ()
+  ;; A dense chart is a hybrid: three lines of frame slices around one
+  ;; canvas, built by hand.
+  (a2ui-emacs-test--with-canvas (session buffer surface)
+    (a2ui-set surface "/rows" (a2ui-emacs-test--points 3000))
+    (a2ui-vui-test--settle buffer)
+    (let* ((state (a2ui-emacs-test--chart-state surface))
+           (label (a2ui-emacs--chart-label state))
+           (spec (a2ui-emacs--chart-canvas-spec state))
+           (displays (a2ui-emacs-test--displays))
+           (canvases (seq-filter (lambda (d) (eq (plist-get (cdr-safe d) :type) 'canvas)) displays))
+           (slices (seq-filter (lambda (d) (eq (car-safe (car-safe d)) 'slice)) displays)))
+      (should (eq (a2ui-emacs--chart-mode state) 'canvas))
+      (should (= (length (split-string label "\n")) 3))
+      ;; The newlines have no line spacing.
+      (should (eql (get-text-property (string-search "\n" label) 'line-spacing label) 0))
+      ;; One canvas, the very spec the state keeps, as built by hand.
+      (should (= (length canvases) 1))
+      (should (eq (car canvases) spec))
+      (let ((id (plist-get (cdr spec) :id)))
+        (should (symbolp id))
+        (should-not (eq id (intern-soft (symbol-name id)))))
+      (should (equal (plist-get (cdr spec) :scale) 1))
+      (should (eq (plist-get (cdr spec) :data) (a2ui-raster-pixels (a2ui-emacs--chart-raster state))))
+      (should (= (plist-get (cdr spec) :data-width) (a2ui-raster-width (a2ui-emacs--chart-raster state))))
+      ;; Four slices of one frame SVG, without a map.
+      (should (= (length slices) 4))
+      (let ((frame (cadr (car slices))))
+        (should (eq (plist-get (cdr frame) :type) 'svg))
+        (should-not (plist-get (cdr frame) :map))
+        (should (seq-every-p (lambda (d) (eq (cadr d) frame)) slices)))
+      ;; A hover map in canvas pixels, at most `a2ui-chart-max-marks' areas.
+      (let ((map (plist-get (cdr spec) :map)))
+        (should map)
+        (should (<= (length map) a2ui-chart-max-marks))
+        (should (eq (nth 1 (car map)) 'a2ui-chart)))
+      ;; The canvas was refreshed once, with its pixels.
+      (should (equal a2ui-emacs-test--refreshed (list spec)))
+      ;; Rendering the same input again changes nothing.
+      (setq a2ui-emacs-test--refreshed nil)
+      (a2ui-vui-refresh surface)
+      (a2ui-vui-test--settle buffer)
+      (should-not a2ui-emacs-test--refreshed)
+      (should (eq (a2ui-emacs--chart-canvas-spec state) spec))
+      (should (equal (a2ui-emacs--chart-label state) label))
+      (should (eq (car (seq-filter (lambda (d) (eq (plist-get (cdr-safe d) :type) 'canvas))
+                                   (a2ui-emacs-test--displays)))
+                  spec)))))
+
+(ert-deftest a2ui-emacs-chart-canvas-auto-rule ()
+  (a2ui-emacs-test--with-canvas (session buffer surface)
+    (let ((state (a2ui-emacs-test--chart-state surface)))
+      ;; 500 points are SVG in `auto'...
+      (a2ui-set surface "/rows" (a2ui-emacs-test--points 500))
+      (a2ui-vui-test--settle buffer)
+      (should (eq (a2ui-emacs--chart-mode state) 'svg))
+      (should (eq (plist-get (cdr (car (a2ui-emacs-test--displays))) :type) 'svg))
+      (should-not a2ui-emacs-test--refreshed)
+      ;; ...and a hybrid with the renderer set to `canvas'.
+      (setq a2ui-chart-renderer 'canvas)
+      (a2ui-vui-refresh surface)
+      (a2ui-vui-test--settle buffer)
+      (should (eq (a2ui-emacs--chart-mode state) 'canvas))
+      (should (memq (a2ui-emacs--chart-canvas-spec state) (a2ui-emacs-test--displays)))
+      ;; `svg' turns canvas off.
+      (setq a2ui-chart-renderer 'svg)
+      (a2ui-vui-refresh surface)
+      (a2ui-vui-test--settle buffer)
+      (should (eq (a2ui-emacs--chart-mode state) 'svg)))))
+
+(ert-deftest a2ui-emacs-chart-canvas-raster-limit ()
+  ;; On a canvas 12,000 points draw; without one they are today's error.
+  (a2ui-emacs-test--with-canvas (session buffer surface)
+    (let ((state (a2ui-emacs-test--chart-state surface)))
+      (a2ui-set surface "/rows" (a2ui-emacs-test--points 12000))
+      (a2ui-vui-test--settle buffer)
+      (should (eq (a2ui-emacs--chart-mode state) 'canvas))
+      (should-not (string-search "marks" (a2ui-vui-test--text buffer)))
+      (should (= (length (plist-get (a2ui-emacs-test--chart-scene surface) :hotspots)) 12000))
+      (setq a2ui-emacs-test--canvas nil)
+      (a2ui-vui-refresh surface)
+      (a2ui-vui-test--settle buffer)
+      (should (string-search "Chart would draw 12000 marks; at most 5000" (a2ui-vui-test--text buffer))))))
+
+(ert-deftest a2ui-emacs-chart-canvas-click ()
+  ;; A click on the canvas hit-tests it, offset into the chart, and
+  ;; sends the datum; a click on a slice of the frame sends nothing.
+  (a2ui-emacs-test--with-canvas (session buffer surface)
+    (setq a2ui-chart-renderer 'canvas)
+    (a2ui-vui-refresh surface)
+    (a2ui-vui-test--settle buffer)
+    (let* ((state (a2ui-emacs-test--chart-state surface))
+           (scene (a2ui-emacs-test--chart-scene surface))
+           (spot (nth 2 (plist-get scene :hotspots)))
+           (canvas (plist-get scene :canvas))
+           (spec (a2ui-emacs--chart-canvas-spec state))
+           (frame (a2ui-emacs--chart-frame-image state))
+           (x (- (plist-get spot :x) (nth 0 canvas)))
+           (y (- (plist-get spot :y) (nth 1 canvas)))
+           (map (progn (should (vui-goto-key "root@")) (get-text-property (point) 'keymap)))
+           (click (lambda (image x y)
+                    (funcall (lookup-key map [a2ui-chart mouse-1])
+                             `(mouse-1 (,(selected-window) ,(point) (0 . 0) 0 nil ,(point) (0 . 0)
+                                        ,image (,x . ,y) (10 . 10)))))))
+      ;; On the frame, at the datum's chart coordinates: nothing.
+      (funcall click frame (plist-get spot :x) (plist-get spot :y))
+      (should-not (a2ui-vui-test--actions))
+      (funcall click spec x y)
+      (let ((actions (a2ui-vui-test--actions)))
+        (should (= (length actions) 1))
+        (should (equal (a2ui-json-encode (gethash "datum" (gethash "context" (car actions))))
+                       "{\"a\":3,\"b\":15,\"pod\":\"y\"}")))
+      (should (eql (a2ui-vui-local surface "root@/focus" nil) 2)))))
+
+(ert-deftest a2ui-emacs-chart-canvas-keyboard-focus ()
+  ;; Keys work through the lazy tooltips, and focus is a ring painted
+  ;; into the canvas: moving it puts the pixels under the old ring back.
+  (a2ui-emacs-test--with-canvas (session buffer surface)
+    (setq a2ui-chart-renderer 'canvas)
+    (a2ui-vui-refresh surface)
+    (a2ui-vui-test--settle buffer)
+    (let* ((state (a2ui-emacs-test--chart-state surface))
+           (scene (a2ui-emacs-test--chart-scene surface))
+           (raster (a2ui-emacs--chart-raster state))
+           (spec (a2ui-emacs--chart-canvas-spec state))
+           (label (a2ui-emacs--chart-label state))
+           (plain (copy-sequence (a2ui-raster-pixels raster))))
+      (cl-flet ((key (k)
+                  (a2ui-vui-test--settle buffer)
+                  (should (vui-goto-key "root@"))
+                  (let ((messages nil))
+                    (cl-letf (((symbol-function 'message)
+                               (lambda (fmt &rest args) (push (apply #'format-message fmt args) messages))))
+                      (call-interactively (lookup-key (get-text-property (point) 'keymap) (kbd k))))
+                    (a2ui-vui-test--settle buffer)
+                    (car messages))))
+        (setq a2ui-emacs-test--refreshed nil)
+        (should (equal (key "n") "a: 1, b: 10, pod: x"))
+        (should (eql (a2ui-vui-local surface "root@/focus" nil) 0))
+        ;; The ring is painted and the canvas refreshed, in place.
+        (should-not (equal (a2ui-raster-pixels raster) plain))
+        (should (equal a2ui-emacs-test--refreshed (list spec)))
+        (should (eq (a2ui-emacs--chart-canvas-spec state) spec))
+        (should (equal (a2ui-emacs--chart-label state) label))
+        (a2ui-vui-test--press "root@")
+        (should (equal (a2ui-json-encode (gethash "datum" (gethash "context" (car (a2ui-vui-test--actions)))))
+                       "{\"a\":1,\"b\":10,\"pod\":\"x\"}"))
+        ;; The next datum: the old ring is gone, as if never painted.
+        (should (equal (key "n") "a: 2, b: 20, pod: x"))
+        (let ((expected (a2ui-raster-create (a2ui-raster-width raster) (a2ui-raster-height raster))))
+          (fillarray (a2ui-raster-pixels expected) 0)
+          (cl-replace (a2ui-raster-pixels expected) plain)
+          (a2ui-chart-paint-focus scene expected 1 nil)
+          (should (equal (a2ui-raster-pixels raster) (a2ui-raster-pixels expected))))
+        (should (= (length a2ui-emacs-test--refreshed) 2))))))
+
+(ert-deftest a2ui-emacs-chart-canvas-theme-switch ()
+  ;; A new theme rebuilds the frame and repaints the canvas.
+  (a2ui-emacs-test--with-canvas (session buffer surface)
+    (setq a2ui-chart-renderer 'canvas)
+    (a2ui-vui-refresh surface)
+    (a2ui-vui-test--settle buffer)
+    (let* ((state (a2ui-emacs-test--chart-state surface))
+           (theme (a2ui-chart-theme))
+           (frame (a2ui-emacs--chart-frame-image state))
+           (spec (a2ui-emacs--chart-canvas-spec state))
+           (label (a2ui-emacs--chart-label state))
+           (pixels (copy-sequence (a2ui-raster-pixels (a2ui-emacs--chart-raster state)))))
+      (setq a2ui-emacs-test--refreshed nil)
+      (cl-letf (((symbol-function 'a2ui-chart-theme)
+                 (lambda (&optional _)
+                   (append (list :fg "#f0e0d0" :bg "#102030") theme))))
+        (a2ui-emacs--chart-theme-changed)
+        (a2ui-vui-test--settle buffer))
+      (should-not (eq (a2ui-emacs--chart-frame-image state) frame))
+      (should-not (eq (a2ui-emacs--chart-canvas-spec state) spec))
+      (should-not (equal (a2ui-emacs--chart-label state) label))
+      (should-not (equal (a2ui-raster-pixels (a2ui-emacs--chart-raster state)) pixels))
+      (should (equal a2ui-emacs-test--refreshed (list (a2ui-emacs--chart-canvas-spec state))))
+      (should (memq (a2ui-emacs--chart-canvas-spec state) (a2ui-emacs-test--displays))))))
+
+(ert-deftest a2ui-emacs-chart-canvas-width-clamp ()
+  ;; A chart that may be a hybrid is no wider than its window.
+  (let ((c (a2ui-json-parse "{\"id\":\"c\",\"width\":800}"))
+        (spec (a2ui-json-parse "{}")))
+    (cl-letf (((symbol-function 'a2ui-emacs--chart-room) (lambda () 300)))
+      (pcase-let ((`(,w1 ,_ ,_ ,fit1) (a2ui-emacs--chart-size c nil nil spec t))
+                  (`(,w2 ,_ ,_ ,fit2) (a2ui-emacs--chart-size c nil nil spec t '(auto))))
+        (should (= w2 (round (* 300 (/ w1 800.0)))))
+        (should-not fit1)
+        (should fit2)))))
+
+(ert-deftest a2ui-emacs-chart-canvas-refresh-for-real ()
+  ;; Only where Emacs has canvas images: a2ui's own spec refreshes.
+  (skip-unless (fboundp 'canvas-refresh))
+  (let ((raster (a2ui-raster-create 4 3 #xFF102030)))
+    (a2ui-emacs--canvas-refresh (a2ui-emacs--canvas-spec raster nil))))
+
 ;;;; Diagram
 
 (defconst a2ui-emacs-test--diagram-svg

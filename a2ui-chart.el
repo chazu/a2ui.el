@@ -81,6 +81,35 @@ Changes in between show the last image until the interval is up; the
 last change is always drawn."
   :type 'number)
 
+(defcustom a2ui-chart-renderer 'auto
+  "How a Chart is drawn where Emacs can show canvas images (Emacs 32).
+`svg' draws every chart as one SVG image.  `canvas' draws every chart
+as a hybrid: an SVG frame of titles, labels and legends around a
+canvas holding the gridlines, axes and marks.  `auto' draws a chart
+as a hybrid when it has more than `a2ui-chart-canvas-min-marks'
+marks, and as SVG otherwise.  Where canvas images cannot be shown,
+every chart is SVG."
+  :type '(choice (const :tag "Hybrid when dense" auto)
+                 (const :tag "Always SVG" svg)
+                 (const :tag "Always hybrid" canvas)))
+
+(defcustom a2ui-chart-canvas-min-marks 2000
+  "Marks above which `auto' in `a2ui-chart-renderer' draws on a canvas.
+Marks are counted after line and area series are downsampled."
+  :type 'natnum)
+
+(defcustom a2ui-chart-max-raster-marks 50000
+  "Most marks a Chart drawn on a canvas draws.
+It takes the place of `a2ui-chart-max-marks' for charts drawn on a
+canvas; rows are still limited by `a2ui-chart-max-rows'."
+  :type 'natnum)
+
+(defcustom a2ui-chart-canvas-hover-cell 8
+  "Size in logical pixels of the hover cells of a Chart on a canvas.
+Tooltips are one per cell; the cell grows until at most
+`a2ui-chart-max-marks' cells hold a mark."
+  :type 'natnum)
+
 (defcustom a2ui-chart-fallback-rows 20
   "Rows of data a Chart shows as text where SVG cannot be displayed."
   :type 'natnum)
