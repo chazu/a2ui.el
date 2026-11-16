@@ -693,7 +693,7 @@ A relative FILE starts at the session's directory."
 (cl-defstruct (a2ui-emacs--chart (:constructor a2ui-emacs--chart-make) (:copier nil))
   "What one chart last drew."
   input                                 ; (SPEC ROWS W H FS FAMILY TITLE THEME GRAPHICAL CANVAS), copied
-  result                                ; (:scene SCENE [:canvas t :hover-cell N]) or (:errors MESSAGES)
+  result                                ; (:scene SCENE [:canvas t :hover-cell N :scale K]) or (:errors MESSAGES)
   built                                 ; when it was built, by `a2ui-chart--now'
   timer                                 ; the pending redraw, or nil
   image image-scene image-focus image-hash
@@ -735,15 +735,17 @@ A relative FILE starts at the session's directory."
 (defun a2ui-emacs--chart-canvas-input ()
   "Return what a hybrid chart is built with, or nil when there is none.
 That is nil when charts cannot be drawn on a canvas here, and
-otherwise (RENDERER STRIP-MIN MIN-MARKS MAX-MARKS HOVER-CELL), from
-`a2ui-chart-renderer', the default line height,
-`a2ui-chart-canvas-min-marks', `a2ui-chart-max-raster-marks' and
-`a2ui-chart-canvas-hover-cell' in device pixels."
+otherwise (RENDERER STRIP-MIN MIN-MARKS MAX-MARKS HOVER-CELL SCALE),
+from `a2ui-chart-renderer', the default line height,
+`a2ui-chart-canvas-min-marks', `a2ui-chart-max-raster-marks',
+`a2ui-chart-canvas-hover-cell' in device pixels and
+`a2ui-emacs--canvas-scale'."
   (and (a2ui-emacs-chart-canvas-p)
        (list a2ui-chart-renderer (default-line-height)
              a2ui-chart-canvas-min-marks a2ui-chart-max-raster-marks
              (max 1 (round (* a2ui-chart-canvas-hover-cell
-                              (image-compute-scaling-factor image-scaling-factor)))))))
+                              (image-compute-scaling-factor image-scaling-factor))))
+             (a2ui-emacs--canvas-scale))))
 
 (defun a2ui-emacs--chart-build-hybrid (spec rows w h fs family title theme canvas)
   "Build SPEC over ROWS as a hybrid chart, or return nil to draw SVG.
@@ -751,7 +753,7 @@ W, H, FS, FAMILY, TITLE and THEME are as for `a2ui-chart-scene', and
 CANVAS is from `a2ui-emacs--chart-canvas-input'.  In `auto', a chart
 of at most its MIN-MARKS marks is SVG; one that cannot have more,
 because it has too few rows, is not built at all."
-  (pcase-let ((`(,renderer ,strip-min ,min-marks ,max-marks ,cell) canvas))
+  (pcase-let ((`(,renderer ,strip-min ,min-marks ,max-marks ,cell ,scale) canvas))
     (when (or (eq renderer 'canvas)
               ;; A layer draws at most one mark per row.
               (let ((layers (a2ui-chart--get spec "layer")))
@@ -763,12 +765,12 @@ because it has too few rows, is not built at all."
                                      :canvas t :strip-min strip-min :max-marks max-marks
                                      :lazy-tooltips t)))
         (when (or (eq renderer 'canvas) (> (length (plist-get scene :hotspots)) min-marks))
-          (list :scene scene :canvas t :hover-cell cell))))))
+          (list :scene scene :canvas t :hover-cell cell :scale (or scale 1)))))))
 
 (defun a2ui-emacs--chart-build (input)
   "Build the chart INPUT describes.
-Return (:scene SCENE), (:scene SCENE :canvas t :hover-cell CELL) for
-a hybrid chart, or (:errors LIST)."
+Return (:scene SCENE), (:scene SCENE :canvas t :hover-cell CELL
+:scale SCALE) for a hybrid chart, or (:errors LIST)."
   (pcase-let ((`(,spec ,rows ,w ,h ,fs ,family ,title ,theme ,_ ,canvas) input))
     (cl-incf a2ui-emacs--chart-builds)
     (let ((problems (a2ui-chart-validate-data spec rows)))
@@ -825,6 +827,69 @@ and `a2ui-chart-renderer' other than `svg'."
   "Copy canvas image SPEC's :data into its canvas and redraw it.
 Every call of `canvas-refresh' goes through here, so tests can stub it."
   (canvas-refresh spec t))
+
+;; HiDPI.  Where a logical pixel is several device pixels
+;; (`frame-scale-factor' > 1: NS and pgtk), a canvas of one pixel per
+;; logical pixel looks coarse next to the frame SVG, which Emacs
+;; renders at the device scale.  Where the backend keeps a canvas's
+;; :scale across `canvas-refresh', the canvas is painted at twice the
+;; size and shown at :scale 0.5 instead.  The scene, the hover map and
+;; clicks stay in logical pixels; only the painter works in canvas
+;; pixels (`a2ui-chart-paint''s SCALE).
+
+(declare-function frame-scale-factor "frame.c" (&optional frame))
+
+(defconst a2ui-emacs--canvas-ns-scale-fixed-in nil
+  "The first Emacs version whose NS canvases keep :scale, or nil.
+On NS, `canvas-refresh' replaces the image with a new EmacsImage
+\(ns_image_reset), dropping its transform, so a canvas shown at
+:scale 0.5 would be drawn at full size and clipped.  Until a release
+carries the transform across, this is nil and NS canvases are not
+supersampled.  See docs/design/canvas.md, §1 and §11.")
+
+(defvar a2ui-emacs--canvas-scale-probes nil
+  "Alist of frame type, as `framep' gives it, to whether canvases keep :scale.
+Filled by `a2ui-emacs--canvas-keeps-scale-p', one probe per type.")
+
+(defun a2ui-emacs--canvas-scale-probe ()
+  "Return non-nil when canvas images on this frame keep :scale across a refresh.
+NS does not, until `a2ui-emacs--canvas-ns-scale-fixed-in'.
+Elsewhere a 4 by 4 canvas at :scale 0.5 must measure 2 by 2 both
+before and after `canvas-refresh'.  Any error means no."
+  (and (or (not (eq (framep (selected-frame)) 'ns))
+           (and a2ui-emacs--canvas-ns-scale-fixed-in
+                (version<= a2ui-emacs--canvas-ns-scale-fixed-in emacs-version)))
+       (condition-case nil
+           (let* ((spec (list 'image :type 'canvas :id (make-symbol "a2ui-scale-probe")
+                              :data-width 4 :data-height 4 :data (make-vector 16 #xFF000000)
+                              :scale 0.5 :transform-smoothing nil))
+                  (before (image-size spec t)))
+             (a2ui-emacs--canvas-refresh spec)
+             (prog1 (and (equal before '(2 . 2)) (equal (image-size spec t) '(2 . 2)))
+               (image-flush spec)))
+         (error nil))))
+
+(defun a2ui-emacs--canvas-keeps-scale-p ()
+  "Return non-nil when canvases on this type of frame keep :scale.
+The answer of `a2ui-emacs--canvas-scale-probe' is kept per frame type."
+  (let* ((type (framep (selected-frame)))
+         (known (assq type a2ui-emacs--canvas-scale-probes)))
+    (if known
+        (cdr known)
+      (let ((keeps (and (a2ui-emacs--canvas-scale-probe) t)))
+        (push (cons type keeps) a2ui-emacs--canvas-scale-probes)
+        keeps))))
+
+(defun a2ui-emacs--canvas-scale ()
+  "Return the canvas pixels per logical pixel for a hybrid chart here.
+That is 2 when a logical pixel is more than one device pixel and
+canvases keep :scale (`a2ui-emacs--canvas-keeps-scale-p'), and
+otherwise 1."
+  (if (and (fboundp 'frame-scale-factor)
+           (> (frame-scale-factor) 1)
+           (a2ui-emacs--canvas-keeps-scale-p))
+      2
+    1))
 
 (defun a2ui-emacs--clamp (lo hi n)
   "Return N between LO and HI."
@@ -918,7 +983,9 @@ Return nil when there is none."
 FKEY is where its focus is kept and SPOTS, a vector, its hotspots.
 CANVAS, for a hybrid chart, is (SPEC X0 . Y0): its canvas image spec
 and where the canvas is in the chart.  Then only clicks on that image
-hit-test, and its pixels are moved by X0, Y0 into the chart's."
+hit-test, and its pixels are moved by X0, Y0 into the chart's.  A
+click's pixels are the image's as shown, so they are logical even
+when the canvas is painted at 2 and shown at :scale 0.5."
   (let* ((n (length spots))
          (focus (lambda () (a2ui-emacs--chart-focus surface fkey n)))
          (show (lambda (i) (message "%s" (a2ui-chart-hotspot-echo (aref spots i)))))
@@ -1011,11 +1078,13 @@ STATE is the chart's state and TITLE its title or nil."
 (defvar a2ui-emacs--canvas-serial 0
   "How many canvas specs have been made, to tell their labels apart.")
 
-(defun a2ui-emacs--canvas-spec (raster map)
+(defun a2ui-emacs--canvas-spec (raster map &optional scale)
   "Return a new canvas image spec showing RASTER, with image map MAP.
 The spec is built by hand: its :id is a new uninterned symbol, so it
 never shares an image cache entry with another canvas, and its
-:scale is 1, as the canvas is already in device pixels.  Its :data
+:scale is 1, as the canvas is already in device pixels, or 1/SCALE
+for a RASTER painted at SCALE canvas pixels per logical pixel.  MAP
+is in logical pixels, those of the image as shown.  Its :data
 is RASTER's own pixel vector, which `a2ui-emacs--canvas-refresh'
 copies to the canvas.  Show this very object: Emacs finds the
 canvas by `eq'."
@@ -1023,7 +1092,8 @@ canvas by `eq'."
         :id (make-symbol (format "a2ui-chart-%d" (cl-incf a2ui-emacs--canvas-serial)))
         :data-width (a2ui-raster-width raster) :data-height (a2ui-raster-height raster)
         :data (a2ui-raster-pixels raster)
-        :scale 1 :ascent 'center :transform-smoothing nil
+        :scale (if (memql scale '(nil 1)) 1 (/ 1.0 scale))
+        :ascent 'center :transform-smoothing nil
         :map map))
 
 (defun a2ui-emacs--chart-canvas-label (scene frame spec text)
@@ -1051,29 +1121,32 @@ spacing, so the pieces meet."
                                   (slice (format "%s]" text) 0 y1 w (- h y1))))
                  newline))))
 
-(defun a2ui-emacs--chart-canvas (state scene focus cell title)
+(defun a2ui-emacs--chart-canvas (state scene focus cell scale title)
   "Return the label showing hybrid SCENE, STATE's, with datum FOCUS ringed.
 A new SCENE is painted into STATE's raster, kept while its size is
 the same, under a new canvas spec with a hover map of CELL pixel
 cells; its frame image is made again only when the frame changed.
+The raster has SCALE pixels per chart pixel each way, and the spec
+shows it at 1/SCALE.
 A new FOCUS is painted into the canvas.  The canvas is refreshed when
 its pixels changed.  TITLE goes in the label text."
   (let ((refresh nil))
     (unless (eq (a2ui-emacs--chart-canvas-scene state) scene)
       (pcase-let* ((`(,x0 ,y0 ,x1 ,y1) (plist-get scene :canvas))
-                   (cw (- x1 x0)) (ch (- y1 y0))
+                   (cw (* scale (- x1 x0))) (ch (* scale (- y1 y0)))
                    (old (a2ui-emacs--chart-raster state))
                    (raster (if (and old (= (a2ui-raster-width old) cw) (= (a2ui-raster-height old) ch))
                                old
                              (a2ui-raster-create cw ch)))
                    (svg (a2ui-chart-svg-string (a2ui-chart-frame-svg scene))))
-        (a2ui-chart-paint scene raster)
+        (a2ui-chart-paint scene raster scale)
         (unless (equal svg (a2ui-emacs--chart-frame-svg state))
           (setf (a2ui-emacs--chart-frame-svg state) svg
                 ;; No :map: clicks and hover belong to the canvas.
                 (a2ui-emacs--chart-frame-image state) (create-image svg 'svg t :scale 1 :ascent 'center)
                 (a2ui-emacs--chart-frame-hash state) (sxhash-equal svg)))
-        (let ((spec (a2ui-emacs--canvas-spec raster (a2ui-chart-hover-map scene cell a2ui-chart-max-marks))))
+        (let ((spec (a2ui-emacs--canvas-spec
+                     raster (a2ui-chart-hover-map scene cell a2ui-chart-max-marks) scale)))
           (setf (a2ui-emacs--chart-raster state) raster
                 (a2ui-emacs--chart-canvas-spec state) spec
                 (a2ui-emacs--chart-canvas-scene state) scene
@@ -1088,7 +1161,7 @@ its pixels changed.  TITLE goes in the label text."
     (unless (eql focus (a2ui-emacs--chart-canvas-focus state))
       (setf (a2ui-emacs--chart-canvas-saved state)
             (a2ui-chart-paint-focus scene (a2ui-emacs--chart-raster state) focus
-                                    (a2ui-emacs--chart-canvas-saved state))
+                                    (a2ui-emacs--chart-canvas-saved state) scale)
             (a2ui-emacs--chart-canvas-focus state) focus)
       (setq refresh t))
     (when refresh
@@ -1104,7 +1177,8 @@ TITLE the chart's title or nil."
          (fkey (concat key "/focus"))
          (spots (vconcat (plist-get scene :hotspots)))
          (focus (a2ui-emacs--chart-focus surface fkey (length spots)))
-         (label (a2ui-emacs--chart-canvas state scene focus (plist-get result :hover-cell) title))
+         (label (a2ui-emacs--chart-canvas state scene focus (plist-get result :hover-cell)
+                                          (or (plist-get result :scale) 1) title))
          (canvas (plist-get scene :canvas))
          (commands (a2ui-emacs--chart-commands
                     surface c scope fkey spots
