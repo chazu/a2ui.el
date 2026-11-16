@@ -23,13 +23,15 @@ Let AI agents draw native, interactive UI in Emacs: forms, tables, diffs and pic
   - Code (fontified by the language's major mode)
   - Picker (`completing-read`), FileRef and OrgText
   - Progress and Sparkline
+  - Chart (a Vega-Lite subset drawn as SVG in your theme's colours; it redraws as its bound data changes, a click or RET on a mark sends the agent that datum, and where images can't show it is a table)
+  - Diagram (Graphviz DOT drawn by `dot` in your theme's colours; a click or RET on a node sends the agent its name, and where images can't show it is the source and a list of nodes. `dot` runs sandboxed, and sources that would read files are refused)
 - **Status colours and conditional parts**: Text, Progress, Sparkline and Table cells take a `tone` (`success`, `warning`, `error` or `muted`) drawn with your theme's faces. Any component takes `visible`, bound to data, so an agent can show or hide parts of a surface without resending it.
-- **Live binding**: inputs write to the data model as you type, and checks run as you go. A field's errors show once you've touched it, or after a blocked submit.
+- **Live binding**: inputs write to the data model as you type, and checks run as you go. A field's errors show once you've touched it, or after a blocked submit. Charts, diagrams and tables bound to data redraw as an agent streams updates into it.
 - **Works with the agents you already use**: gptel (native tools), agent-shell (Claude Code, Codex and other ACP agents), Claude Code or Codex in a terminal (through an MCP server inside Emacs), and any [AG-UI](https://docs.ag-ui.com) agent. See [Connecting an agent](#connecting-an-agent).
-- **Feedback for the model**: invalid surfaces come back to it as compact errors so it can fix them. AG-UI interrupts become Approve/Reject surfaces.
-- **Token-efficient prompting**: models get a compact catalog digest of about 1,200 tokens, only when they ask for it, instead of a 5,000-token JSON Schema. `update_a2ui` changes part of a surface without resending it.
+- **Feedback for the model**: invalid surfaces come back to it as compact errors so it can fix them. AG-UI interrupts become forms generated from their `responseSchema`, or Approve/Reject surfaces without one.
+- **Token-efficient prompting**: models get a compact catalog digest of about 1,400 tokens, only when they ask for it, instead of a 5,000-token JSON Schema. `update_a2ui` changes part of a surface without resending it.
 - **Saved UIs**: agents can save named surfaces in a repository folder, list them, and recall them in a later conversation with their field values intact, or with new values filled in.
-- **Knowing when an agent waits**: while an agent waits for your button press, the mode line says so, and you're told if its surface is off screen. `M-x a2ui-goto-waiting` takes you there.
+- **Knowing when an agent waits**: while an agent waits for your button press or an AG-UI interrupt waits for your answer, the mode line says so, and you're told if its surface is off screen. `M-x a2ui-goto-waiting` takes you there.
 - **No agent required**: `a2ui-replay-file` renders a file of A2UI messages.
 
 ## Requirements
@@ -84,6 +86,7 @@ Press `[Merge]` without picking a reviewer and the button refuses. Pick one, pre
 - **A Kubernetes rollout, live** (`examples/k8s-rollout.el`, shown above). A scripted agent runs a simulated rollout through one surface that updates every second: pods, telemetry with sparklines, the PodDisruptionBudget and events. When the new pods run out of memory, it pauses and asks you what to do.
 - **Asking questions with a form** (`examples/intake-form.jsonl`). Instead of asking five questions in prose, an agent shows a form with its guesses filled in, and gets the whole spec back in one action.
 - **A saved release checklist** (`examples/release-checklist.jsonl`, saved as `.a2ui/release.json`). An agent working in this repository can recall it and fill it in from `git log`.
+- **A live chart** (`examples/live-chart.el`). A scripted agent streams a load test into two Charts bound to the data model; click a point and it tells you about it.
 - **A code review** (`examples/code-review.jsonl`), the Quick start surface.
 
 ```elisp
@@ -149,8 +152,9 @@ a shared library, including a folder in the a2ui.el checkout:
 ```
 
 The files contain declarative JSON; recall never evaluates Lisp. These tools
-are available through gptel, MCP, and agent-shell. AG-UI currently exposes only
-its existing render tool.
+are available through gptel, MCP, agent-shell and AG-UI. Over AG-UI they are
+frontend tools that run in Emacs, and the library is the one for the
+`default-directory` you connected from.
 
 ### gptel
 
@@ -164,7 +168,7 @@ its existing render tool.
 
 Ask for UI in any gptel chat buffer, e.g. *"Show me a form to collect the deploy target and replica count."* When you press a button, the press is typed into the chat as `User performed action "…" … Context: {…}` and sent, so the model answers in the conversation. Set `a2ui-gptel-send-actions` to nil to have the model wait in `a2ui_await_action` instead. Each chat buffer has its own surfaces.
 
-You can turn the tools on or off per buffer from gptel's tool menu (category `a2ui`). Small local models often skip `a2ui_catalog` and guess component shapes. Setting `a2ui-tools-catalog-in-description` to t puts the digest in the tool description, at about 1,200 tokens per request.
+You can turn the tools on or off per buffer from gptel's tool menu (category `a2ui`). Small local models often skip `a2ui_catalog` and guess component shapes. Setting `a2ui-tools-catalog-in-description` to t puts the digest in the tool description, at about 1,400 tokens per request.
 
 Use a model that calls tools reliably. These were checked live with `examples/agents/drive-gptel.el`, through OpenRouter:
 - Claude Haiku 5.5 got it right on the first try, both waiting in `a2ui_await_action` and taking the press as a chat message.
@@ -245,8 +249,30 @@ M-x a2ui-agui-send RET deploy the billing service RET
 
 The client declares `render_a2ui` to the agent, sends the catalog digest as context, and handles the AG-UI A2UI middleware's activity events. Behind that middleware, set `a2ui-agui-action-encoding` to `forwarded-props`.
 
+It also declares `update_a2ui`, `save_a2ui`, `list_a2ui` and `recall_a2ui` as frontend tools, with the definitions other hosts get, and `a2ui_catalog` when `a2ui-agui-catalog-detail` is nil. They run in Emacs, and their results go into the history at once, so the next run carries them. After `list_a2ui`, or a call that failed, the next run starts by itself; otherwise the agent waits for you, as after a render. `a2ui-agui-tools` trims the list.
+
+When a run ends in interrupts, each one opens its own surface:
+- An interrupt with a `responseSchema` gets a form built from the schema. Booleans become checkboxes, enums become pickers, strings become text fields (dates become date pickers), numbers with a `minimum` and a `maximum` become sliders, and nested objects become sections. Anything the form can't express, such as `oneOf` or `$ref`, becomes a field where you type JSON. Labels come from `title`, help text from `description`, starting values from `default`, and required fields are marked `*`.
+- Submit stays disabled until the form passes its checks (required fields, lengths, patterns, number ranges). The answer goes back with numbers as numbers and lists as lists. Cancel, or closing the surface with `C-c C-k`, tells the agent you declined.
+- An interrupt without a schema shows Approve and Reject; Reject answers `{"approved": false}`.
+
+The agent resumes once every interrupt has an answer. Until then they count as waiting: the mode line shows them and `M-x a2ui-goto-waiting` takes you to them. While they wait, buttons on the agent's other surfaces aren't sent, and `a2ui-agui-send` asks before cancelling them to send your message. An interrupt with an `expiresAt` is dropped when that time passes, and `a2ui-agui-abort` drops pending ones.
+
+The agent's shared state (`STATE_SNAPSHOT`, `STATE_DELTA`) is mirrored read-only at `/agui/state` in each of its surfaces, and the render guide tells the agent so. A Table, Chart, Sparkline or list bound there follows the state live, without the agent sending data updates:
+
+```json
+{"id": "lat", "component": "Chart", "data": {"path": "/agui/state/latency"},
+ "spec": {"mark": "line", "encoding": {"x": {"field": "t", "type": "quantitative"},
+                                       "y": {"field": "ms", "type": "quantitative"}}}}
+```
+
+Only the state events change `/agui`. An agent's data update there is refused with an error saying why, inputs can't bind there, and you can't edit it. It is left out of the data model sent with actions and of saved UIs.
+
+`M-x a2ui-agui-show-state` shows the state itself, read-only: a foldable section per object, a table per array of objects, a sparkline per array of numbers, and text for the rest. It follows the state, rebuilding at most every `a2ui-agui-state-refresh-seconds`, and shows at most 1000 components and 500 rows per table. Set `a2ui-agui-auto-show-state` to open it on an agent's first state event.
+
 `examples/agents/` has test agents, each run with `uv run`:
 - `deploy_agent.py` is scripted and needs no API key.
+- `state_agent.py` is scripted too: it draws a chart bound to its state, then streams `STATE_DELTA` appends, and the chart follows.
 - `llm_agent.py` is backed by OpenAI.
 - `claude_agent.py` uses your Claude Code login through `claude -p`.
 
@@ -254,7 +280,7 @@ The `drive-*.el` files next to them play the user in batch Emacs against each ho
 - `drive-gptel.el` for gptel
 - `drive-agent-shell.el` for agent-shell
 - `drive-mcp.el` for Claude Code or Codex in a terminal
-- `drive-deploy.el` and `drive-catalog.el` for AG-UI agents
+- `drive-deploy.el`, `drive-catalog.el` and `drive-state.el` for AG-UI agents
 
 ## Where surfaces appear
 
@@ -303,9 +329,10 @@ An inline surface is as live as one in its own buffer: fields, buttons and data 
 | `a2ui-mcp-start` / `a2ui-mcp-stop` | Run the MCP endpoint for Claude Code or Codex in a terminal |
 | `a2ui-agui-connect` | Start a thread with an agent from `a2ui-agui-agents`, or with a URL |
 | `a2ui-agui-send` | Send a message to the current agent; surfaces appear as it answers |
-| `a2ui-agui-abort` | Stop the running request |
+| `a2ui-agui-abort` | Stop the running request, and drop interrupts waiting for an answer |
+| `a2ui-agui-show-state` | Show the current agent's shared state, live and read-only |
 | `a2ui-list-surfaces` | Every live surface; `RET` shows one, `d` deletes it |
-| `a2ui-goto-waiting` | Go to the surface an agent is waiting on; clicking the mode line's "a2ui: waiting" does the same |
+| `a2ui-goto-waiting` | Go to the surface an agent is waiting on, including an AG-UI interrupt; clicking the mode line's "a2ui: waiting" does the same |
 | `a2ui-replay-file` | Feed a `.jsonl` file of A2UI messages into a local session |
 | `a2ui-show-log` | Every A2UI message in and out, as pretty JSON |
 | `a2ui-agui-show-log` | Raw AG-UI traffic, one event per line |
@@ -320,7 +347,7 @@ In a surface buffer:
 | `-` / `+` | Step a Slider (point on its value) |
 | `g` | Re-render |
 | `q` | Bury the buffer |
-| `C-c C-k` | Delete the surface; a model waiting in `a2ui_await_action` is told it was closed |
+| `C-c C-k` | Delete the surface; a model waiting in `a2ui_await_action` is told it was closed, and an AG-UI interrupt is cancelled |
 
 In a long-text edit buffer, `C-c C-c` saves and `C-c C-k` cancels. A Modal's popup closes with `C-c C-k` (or `C-c C-c`); edits in it go to the surface's data like any other.
 
@@ -342,7 +369,8 @@ In a long-text edit buffer, `C-c C-c` saves and `C-c C-k` cancels. A Modal's pop
 | `a2ui-agui-action-encoding` | `messages` | `messages` writes actions into the history; `forwarded-props` suits agents behind the AG-UI A2UI middleware |
 | `a2ui-agui-catalog-detail` | `digest` | Catalog info per run: `digest`, `schema` or `nil` (ids only) |
 | `a2ui-agui-default-catalog-id` | `nil` | Catalog for `render_a2ui` calls without one; `nil` uses the most capable catalog |
-| `a2ui-agui-render-retries` | `2` | Times in a row a failed render is sent straight back |
+| `a2ui-agui-render-retries` | `2` | Times in a row a failed render or tool call is sent straight back |
+| `a2ui-agui-tools` | all four | Which of `update_a2ui`, `save_a2ui`, `list_a2ui` and `recall_a2ui` AG-UI agents get |
 | `a2ui-agui-curl-program` | `"curl"` | The curl executable |
 | `a2ui-vui-width` | `60` | Width of rules and wrapped rows |
 | `a2ui-vui-field-width` | `30` | Width of text fields |
@@ -357,6 +385,8 @@ In a long-text edit buffer, `C-c C-c` saves and `C-c C-k` cancels. A Modal's pop
 | `a2ui-time-zone` | `nil` | Zone for `formatDate`; `nil` means local time |
 | `a2ui-emacs-language-modes` | (alist) | Major modes for Code components |
 | `a2ui-emacs-bar-width`, `a2ui-emacs-table-bar-width` | `20`, `8` | Width of Progress bars, and of bars in Table cells |
+| `a2ui-diagram-dot-program` | `"dot"` | The Graphviz program that draws Diagrams |
+| `a2ui-diagram-timeout`, `a2ui-diagram-max-source`, `a2ui-diagram-max-output` | `10`, `100000`, 5 MB | Seconds `dot` may run, characters of source, and bytes of SVG a Diagram allows |
 | `a2ui-log-messages`, `a2ui-agui-log-events` | `t` | Whether to keep the logs |
 
 ## For package authors
@@ -381,7 +411,7 @@ New components and functions are registered per catalog:
 (a2ui-define-function emacs "projectRoot" () (project-root (project-current)))
 ```
 
-To act when an agent starts waiting for the user (an `alert`, a sound, a tab-bar badge), add a function to `a2ui-waiting-functions`; it is called with the agent's session and the surface id it waits on. `a2ui-waiting-change-hook` runs whenever a wait starts or ends, and `(a2ui-waiting)` lists the current waits.
+To act when an agent starts waiting for the user (an `alert`, a sound, a tab-bar badge), add a function to `a2ui-waiting-functions`; it is called with the agent's session and the surface id it waits on. `a2ui-waiting-change-hook` runs whenever a wait starts or ends, and `(a2ui-waiting)` lists the current waits. A transport whose waits aren't `a2ui_await_action` calls, as AG-UI interrupts aren't, reports them with `(a2ui-waiting-add KEY SESSION SURFACE-ID)` and `(a2ui-waiting-remove KEY)`.
 
 The files:
 

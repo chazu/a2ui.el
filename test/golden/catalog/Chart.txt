@@ -1,0 +1,24 @@
+=== s
+p95 latency
+ms ▁▁▁▅█
+Minute ms
+1      120
+2      135
+3      128
+4      410
+5      612
+1 row without valid values not drawn
+Builds by stage
+Stage  Builds Status
+lint   1      failed
+test   2      failed
+lint   4      ok
+test   3      ok
+deploy 5      ok
+Waiting for data…
+--- faces
+a2ui-link: lint
+a2ui-link: test
+a2ui-link: lint
+a2ui-link: test
+a2ui-link: deploy

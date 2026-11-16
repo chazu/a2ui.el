@@ -55,7 +55,7 @@
 (defcustom a2ui-tools-catalog-in-description nil
   "When non-nil, put the catalog digest in render_a2ui's description.
 The model then never needs to call a2ui_catalog, at the cost of the
-digest (~1,200 tokens) in every request, UI or not."
+digest (~1,300 tokens) in every request, UI or not."
   :type 'boolean
   :group 'a2ui)
 
@@ -74,7 +74,7 @@ A renderer adds itself here, e.g. `a2ui-vui-attach'.")
   "One conversation's A2UI session and how its actions reach the model."
   name session deliver
   (queue nil)                           ; undelivered action texts, oldest first
-  (waiters nil)                         ; (SURFACE-ID CALLBACK LIVE-P) of awaits
+  (waiters nil)                         ; (SURFACE-ID CALLBACK LIVE-P START) of awaits
   (failed nil))                         ; (SURFACE-ID . ERRORS) of rejected renders
 
 ;;;; Waiting for the user
@@ -99,15 +99,47 @@ its a2ui_await_action waits on, or nil when it waits on any surface.")
     (unless (equal before waiters)
       (run-hooks 'a2ui-waiting-change-hook))))
 
+(defvar a2ui-tools--external-waits nil
+  "Waits that are not a2ui_await_action, as (KEY SESSION SURFACE-ID START).
+See `a2ui-waiting-add'.")
+
+(defun a2ui-waiting-add (key session surface-id)
+  "Note that SESSION's agent waits for the user on SURFACE-ID, as KEY.
+This is for waits that do not go through a2ui_await_action, such as
+an AG-UI interrupt.  KEY is any value compared with `equal'; adding
+it again replaces the earlier wait.  `a2ui-waiting-functions' runs
+with SESSION and SURFACE-ID, then `a2ui-waiting-change-hook'."
+  (setq a2ui-tools--external-waits
+        (cons (list key session surface-id (float-time))
+              (cl-remove key a2ui-tools--external-waits :key #'car :test #'equal)))
+  (run-hook-with-args 'a2ui-waiting-functions session surface-id)
+  (run-hooks 'a2ui-waiting-change-hook))
+
+(defun a2ui-waiting-remove (key)
+  "End the wait KEY added by `a2ui-waiting-add', if there is one.
+`a2ui-waiting-change-hook' runs when a wait ends."
+  (when (assoc key a2ui-tools--external-waits)
+    (setq a2ui-tools--external-waits
+          (cl-remove key a2ui-tools--external-waits :key #'car :test #'equal))
+    (run-hooks 'a2ui-waiting-change-hook)))
+
 (defun a2ui-waiting ()
   "Return (SESSION . SURFACE-ID) for each agent waiting on the user.
-The newest wait comes first.  SURFACE-ID is nil for a wait on any
-surface."
-  (cl-loop for host in a2ui-tools--waiting
-           append (cl-loop for (surface-id _ live-p) in (a2ui-tools-host-waiters host)
-                           ;; A client that gave up is no longer waiting.
-                           when (or (null live-p) (funcall live-p))
-                           collect (cons (a2ui-tools-host-session host) surface-id))))
+These are a2ui_await_action calls and the waits of `a2ui-waiting-add',
+the newest first.  SURFACE-ID is nil for a wait on any surface."
+  (mapcar
+   #'cdr
+   (sort (append
+          (cl-loop for host in a2ui-tools--waiting
+                   append (cl-loop for (surface-id _ live-p start) in (a2ui-tools-host-waiters host)
+                                   ;; A client that gave up is no longer waiting.
+                                   when (or (null live-p) (funcall live-p))
+                                   collect (cons (or start 0)
+                                                 (cons (a2ui-tools-host-session host) surface-id))))
+          (cl-loop for (_ session surface-id start) in a2ui-tools--external-waits
+                   collect (cons start (cons session surface-id))))
+         ;; Stable, so waits started together keep their order.
+         (lambda (a b) (> (car a) (car b))))))
 
 (defvar a2ui-tools-caller-live-p nil
   "Function telling whether the caller of the tool now running still waits.
@@ -118,21 +150,28 @@ the caller is assumed to wait.")
 (defvar a2ui-tools--errors t
   "Errors collected while a tool call applies messages, or t when not.")
 
-(cl-defun a2ui-tools-host-create (&key name directory deliver)
+(cl-defun a2ui-tools-host-create (&key name directory deliver session)
   "Return a new host NAME whose relative paths start at DIRECTORY.
 DELIVER, when non-nil, is called with each action as text when no
-a2ui_await_action is waiting for it."
-  (let* ((host (a2ui-tools--make-host :name name :deliver deliver))
-         (session (a2ui-session-create
-                   :name name :directory directory
-                   :send-action-fn (lambda (message _metadata)
-                                     (a2ui-tools--outbound host message)))))
-    (setf (a2ui-tools-host-session host) session
-          (a2ui-session-on-change-fn session)
-          (lambda (surface-id)
-            (unless (a2ui-session-surface session surface-id)
-              (a2ui-tools--closed host surface-id))))
-    (run-hook-with-args 'a2ui-tools-host-functions session)
+a2ui_await_action is waiting for it.
+
+With SESSION, the host runs its tools in that existing session and
+leaves the session's action and change functions, and its
+announcement, to whoever made it: a transport such as AG-UI that
+answers actions itself."
+  (let ((host (a2ui-tools--make-host :name name :deliver deliver)))
+    (if session
+        (setf (a2ui-tools-host-session host) session)
+      (setq session (a2ui-session-create
+                     :name name :directory directory
+                     :send-action-fn (lambda (message _metadata)
+                                       (a2ui-tools--outbound host message))))
+      (setf (a2ui-tools-host-session host) session
+            (a2ui-session-on-change-fn session)
+            (lambda (surface-id)
+              (unless (a2ui-session-surface session surface-id)
+                (a2ui-tools--closed host surface-id))))
+      (run-hook-with-args 'a2ui-tools-host-functions session))
     host))
 
 (defun a2ui-tools--error-text (error)
@@ -148,13 +187,42 @@ a2ui_await_action is waiting for it."
           (gethash "sourceComponentId" action)
           (a2ui-json-encode (or (gethash "context" action) (a2ui-obj)))))
 
+(defun a2ui-tools--late-error (host error)
+  "Note ERROR, which came after HOST's tool call on its surface returned.
+A Diagram, for one, is drawn after its render_a2ui returned.  The
+error joins the surface's failed renders, so a2ui_await_action on it
+returns at once with the errors, and a pending one is answered now.
+It is not given to the host's DELIVER function, so the user's chat
+is not interrupted."
+  (let ((surface-id (gethash "surfaceId" error))
+        (text (a2ui-tools--error-text error)))
+    (message "a2ui: %s" text)
+    (when (and (stringp surface-id) (not (string-empty-p surface-id))
+               (a2ui-session-surface (a2ui-tools-host-session host) surface-id))
+      (let ((errors (alist-get surface-id (a2ui-tools-host-failed host) nil nil #'equal)))
+        (unless (member text errors)
+          (setf (alist-get surface-id (a2ui-tools-host-failed host) nil nil #'equal)
+                (append errors (list text)))))
+      (dolist (waiter (a2ui-tools-host-waiters host))
+        (when (equal (car waiter) surface-id)
+          (a2ui-tools--set-waiters host (delq waiter (a2ui-tools-host-waiters host)))
+          (funcall (nth 1 waiter)
+                   (a2ui-tools--failed-result host surface-id)))))))
+
+(defun a2ui-tools--failed-result (host surface-id)
+  "Return the a2ui_await_action result for HOST's failed SURFACE-ID."
+  (a2ui-tools--result "invalid" "surfaceId" surface-id
+                      "errors" (vconcat (alist-get surface-id (a2ui-tools-host-failed host)
+                                                   nil nil #'equal))
+                      "hint" "The last render of this surface failed; fix it before waiting."))
+
 (defun a2ui-tools--outbound (host message)
   "Handle MESSAGE, an outbound A2UI envelope of HOST."
   (cond
    ((gethash "error" message)
     (if (listp a2ui-tools--errors)
         (push (a2ui-tools--error-text (gethash "error" message)) a2ui-tools--errors)
-      (message "a2ui: %s" (a2ui-tools--error-text (gethash "error" message)))))
+      (a2ui-tools--late-error host (gethash "error" message))))
    ((gethash "action" message)
     (a2ui-tools--deliver host (gethash "surfaceId" (gethash "action" message))
                          (a2ui-tools-action-text (gethash "action" message))))))
@@ -173,7 +241,7 @@ A waiting a2ui_await_action for that surface (or any surface) gets it
 first, then the host's DELIVER function; otherwise it is queued.
 Waiters whose caller has gone are dropped."
   (a2ui-tools--set-waiters
-   host (seq-filter (pcase-lambda (`(,_ ,_ ,live-p)) (or (null live-p) (funcall live-p)))
+   host (seq-filter (pcase-lambda (`(,_ ,_ ,live-p . ,_)) (or (null live-p) (funcall live-p)))
                     (a2ui-tools-host-waiters host)))
   (if-let* ((waiter (seq-find (lambda (w) (or (null (car w)) (equal (car w) surface-id)))
                               (a2ui-tools-host-waiters host))))
@@ -187,7 +255,7 @@ Waiters whose caller has gone are dropped."
 ;;;; Tool definitions
 
 (defconst a2ui-tools--render-description
-  "Show the user an interactive surface in their Emacs: forms, tables, diffs, pickers and more, instead of asking in prose.  components is a flat array of A2UI v0.9 components {\"id\", \"component\": Type, ...props}; one has id \"root\"; containers name children by id; a Button's child is a Text id.  Bind values to data with {\"path\": \"/x\"}, in props and action contexts alike.  Rendering a surfaceId again replaces it; use update_a2ui for small changes.  Call a2ui_catalog first for the components.  When the user presses a button you receive \"User performed action ...\" with the resolved context."
+  "Show the user an interactive surface in their Emacs: forms, tables, charts, diffs, pickers and more, instead of asking in prose.  components is a flat array of A2UI v0.9 components {\"id\", \"component\": Type, ...props}; one has id \"root\"; containers name children by id; a Button's child is a Text id.  Bind values to data with {\"path\": \"/x\"}, in props and action contexts alike.  Rendering a surfaceId again replaces it; use update_a2ui for small changes.  Call a2ui_catalog first for the components.  When the user presses a button you receive \"User performed action ...\" with the resolved context."
   "Description of render_a2ui.")
 
 (defun a2ui-tools--schema (properties required)
@@ -409,16 +477,14 @@ at once instead of waiting for a press that cannot come."
       (funcall callback (a2ui-tools--result "invalid" "errors"
                                             (vector (format "No surface %s; show it with render_a2ui first" surface-id)))))
      ((and surface-id (alist-get surface-id (a2ui-tools-host-failed host) nil nil #'equal))
-      (funcall callback (a2ui-tools--result "invalid" "surfaceId" surface-id
-                                            "errors" (vconcat (alist-get surface-id (a2ui-tools-host-failed host)
-                                                                         nil nil #'equal))
-                                            "hint" "The last render of this surface failed; fix it before waiting.")))
+      (funcall callback (a2ui-tools--failed-result host surface-id)))
      (t
       (let* ((done nil)
              (waiter (list surface-id
                            (lambda (text)
                              (unless done (setq done t) (funcall callback text)))
-                           a2ui-tools-caller-live-p))
+                           a2ui-tools-caller-live-p
+                           (float-time)))
              (timeout (min 600 (or (a2ui-number (gethash "timeoutSeconds" args))
                                    a2ui-tools-await-timeout))))
         (a2ui-tools--set-waiters host (cons waiter (a2ui-tools-host-waiters host)))

@@ -204,6 +204,8 @@ These reuse A2UI's component and binding model; only the types are new. Each one
 
 The catalog is a JSON Schema file (with matching `$id` and `catalogId`) shipped in the package, so agents can be prompted with it, and the core's validator uses it too.
 
+Chart and Diagram join this catalog as specified in [Charts, diagrams, schema interrupts, shared state and AG-UI tools](#charts-diagrams-schema-interrupts-shared-state-and-ag-ui-tools).
+
 ## Transport layer (a2ui-agui.el)
 
 The AG-UI adapter is an SSE client plus an event reducer: it POSTs a `RunAgentInput`, folds the event stream into a thread, and forwards any A2UI payload it finds to the core. Actions go back as the input of the next run.
@@ -234,7 +236,7 @@ The AG-UI adapter is an SSE client plus an event reducer: it POSTs a `RunAgentIn
 | `TEXT_MESSAGE_*` | Accumulated into `messages`; optionally echoed to a host transcript via hook |
 | `TOOL_CALL_START` / `ARGS` / `END` | Args deltas concatenated; on END, if the tool is `render_a2ui`, the args are applied to the core |
 | `TOOL_CALL_RESULT` | Scanned for an A2UI payload (see below) |
-| `STATE_SNAPSHOT` / `STATE_DELTA` | Stored; deltas applied with a small RFC 6902 implementation |
+| `STATE_SNAPSHOT` / `STATE_DELTA` | Stored; deltas applied with a small RFC 6902 implementation. Mirrored into the agent's surfaces and shown by `a2ui-agui-show-state`; see [Shared state](#4-shared-state) |
 | `MESSAGES_SNAPSHOT` | Replaces `messages` |
 | `ACTIVITY_*`, `CUSTOM` | Checked for A2UI payloads; else ignored |
 | everything else | Logged, ignored |
@@ -252,7 +254,7 @@ The session's `send-action-fn` starts a new run. For path 1, the action JSON bec
 
 **Interrupts**
 
-If `RUN_FINISHED` carries an interrupt outcome, v0.1 renders each interrupt as a simple A2UI surface (its message plus approve / reject buttons) and resumes with the `resume` array. That reuses the renderer instead of inventing separate approval UI.
+If `RUN_FINISHED` carries an interrupt outcome, v0.1 renders each interrupt as a simple A2UI surface (its message plus approve / reject buttons) and resumes with the `resume` array. That reuses the renderer instead of inventing separate approval UI. Interrupts with a `responseSchema` get a generated form; see [Schema interrupts](#3-schema-interrupts).
 
 ## Host integration and public API
 
@@ -445,7 +447,824 @@ Completing the design (after host integrations):
   - A Table column's `display` draws a number as a bar (`min`..`max`, 0..1 by default) or an array as a sparkline. The agent sends numbers, not glyphs.
   - Any component takes `visible`, usually bound. A hidden component renders as nil, and containers drop nil children, so it takes no room. A2UI v0.9 has no such property: `visible` and `tone` are in the Emacs catalog's schema only, and a basic-catalog renderer would ignore them.
 - **Diff hunks and Ediff.** With a `selection` binding, each hunk gets a toggle and the chosen indices are written there, unset meaning all; hunks left out are dimmed. When `file` exists, `[Ediff]` compares it with the selected hunks applied, using a small applier that finds moved lines nearby as `patch` does. Neither buffer is the file, which is never changed. When Ediff quits, an edit to the proposed copy is written to the `edited` binding as a unified diff from `diff -u`, and the Diff shows it. The agent reads both bindings through its Accept action's context, like any other value.
-- **Knowing when an agent waits.** A host's waiters change only through `a2ui-tools--set-waiters`, which keeps a list of waiting hosts and runs `a2ui-waiting-change-hook`; a new wait also runs `a2ui-waiting-functions`. `a2ui.el` uses them for a mode line construct in `global-mode-string` and a message, or a desktop notification, when the surface isn't visible. A wait whose client has gone (MCP) isn't counted. AG-UI interrupts don't go through `a2ui_await_action`, so they don't show as waiting.
+- **Knowing when an agent waits.** A host's waiters change only through `a2ui-tools--set-waiters`, which keeps a list of waiting hosts and runs `a2ui-waiting-change-hook`; a new wait also runs `a2ui-waiting-functions`. `a2ui.el` uses them for a mode line construct in `global-mode-string` and a message, or a desktop notification, when the surface isn't visible. A wait whose client has gone (MCP) isn't counted. AG-UI interrupts don't go through `a2ui_await_action`; since the schema-interrupts story they are counted through `a2ui-waiting-add` (see [Schema interrupts](#3-schema-interrupts)).
 - **Recall with data.** `recall_a2ui` takes `data`, whose top-level keys replace the saved ones, so recalling and filling in a saved UI is one call. The saved file is not changed.
 - **Still open:** MELPA submission, once the repository is public.
 
+
+## Charts, diagrams, schema interrupts, shared state and AG-UI tools
+
+Nov 15, 2026 · spec for the next stories. Schema interrupts (part 3) and the external waits of the groundwork are built; see [Built](#schema-interrupts-built). So are the AG-UI frontend tools (part 5); see [Built](#ag-ui-frontend-tools-built). So is the Chart (part 1), with the validators, `EXTRA` and JSON helpers of the groundwork; see [Built](#chart-built). So is the Diagram (part 2), with the late errors of the groundwork; see [Built](#diagram-built). So is the shared state (part 4), with the reserved paths of the groundwork; see [Built](#shared-state-built). All five parts are built.
+
+This section specifies five additions. Later stories implement exactly what it says. Each part gives the JSON shapes, what is supported and what is refused, the error the agent receives, and the limits and fallbacks. Where it disagrees with an earlier section, this section wins.
+
+1. **Chart** (`a2ui-chart.el`): a Vega-Lite subset drawn as SVG in Lisp.
+2. **Diagram** (`a2ui-diagram.el`): Graphviz `dot` source drawn by a sandboxed `dot` process.
+3. **Schema interrupts** (`a2ui-agui.el`): an interrupt's `responseSchema` becomes a form.
+4. **Shared state** (`a2ui-agui.el`): a state viewer, and the state mirrored read-only into surfaces.
+5. **AG-UI frontend tools** (`a2ui-agui.el`): update, save, list and recall over AG-UI.
+
+### Groundwork
+
+Several parts need the same small additions. Each lands with the first story that uses it.
+
+| Addition | File | Behaviour |
+| --- | --- | --- |
+| `(a2ui-define-validator CATALOG TYPE (COMPONENT PATH) BODY...)` | `a2ui-core.el` | Registers a check for one component type in a new `validators` slot of `a2ui-catalog`, found through the catalog's ancestors as functions are. `a2ui--validate-component` calls it after its generic checks, with the component and its path (`/components/N`). BODY returns a list of `(PATH . MESSAGE)`. As today, a component with errors is not stored, and each error is sent as `VALIDATION_FAILED`. |
+| `(a2ui-dispatch-action SURFACE COMPONENT &optional SCOPE EXTRA)` | `a2ui-core.el` | EXTRA, an object, is merged into the resolved context after resolution, and its keys win. It is never resolved, so a datum holding a `"path"` key stays data. |
+| `a2ui-json-equal`, `a2ui-json-copy` | `a2ui-core.el` | Moved from `a2ui-agui--json-equal` and `a2ui-agui--json-copy`, which stay as aliases. |
+| `reserved-paths` slot of `a2ui-session`, and `a2ui-change-path` | `a2ui-core.el` | Data paths the agent and the user may not write. See [Shared state](#4-shared-state). |
+| `(a2ui-waiting-add KEY SESSION SURFACE-ID)`, `(a2ui-waiting-remove KEY)` | `a2ui-tools.el` | Waits that are not `a2ui_await_action`. See [Schema interrupts](#3-schema-interrupts). |
+| Late errors | `a2ui-tools.el`, `a2ui-agui.el` | Errors reported after a tool call has returned. See [Diagram](#2-diagram). |
+
+**Images with hotspots.** Chart and Diagram both show an SVG image with clickable areas, built the same way so the areas line up on Emacs 29 and later:
+
+- The image is created with `:scale 1` and no `:width`, `:height`, `:max-width` or `:max-height`. The SVG itself carries the wanted size in device pixels: the logical size times `(image-compute-scaling-factor image-scaling-factor)`. Emacs 30 recomputes `:map` from `:original-map` only by the ratio of the shown size to the unscaled size. Here that ratio is 1, so the map stays as given, and Emacs 29 uses it as given. Map coordinates are therefore the SVG's own pixels.
+- Every area of a Chart has the hotspot id `a2ui-chart`, and every area of a Diagram `a2ui-diagram`. Each area's plist holds `help-echo` (its tooltip text) and `pointer hand`. The image string's keymap binds `[a2ui-chart mouse-1]` (or `[a2ui-diagram mouse-1]`). The command hit-tests `(posn-object-x-y (event-start EVENT))` against the cached geometry, topmost area first, to find what was clicked. One binding per image, rather than one per hotspot, keeps the keymap small at 5,000 marks.
+- The image is the label of a `vui-button` with `:no-decoration t`, so TAB reaches it and its `:keymap` carries the keys given below. The label text is `[chart TITLE HASH]` (or `[diagram HASH]`) with the image as its `display` property, as Image does, so vui redraws it when the image changes.
+
+### 1. Chart
+
+A chart drawn from a subset of Vega-Lite, a grammar models already write well. It lives in the Emacs catalog, in a new file `a2ui-chart.el` that `a2ui-emacs.el` requires, so it renders wherever the catalog is offered. The SVG is built in Lisp with `svg.el` and shown with `create-image`. Nothing external runs, nothing is fetched, and nothing in the spec is evaluated.
+
+**Properties**
+
+| Prop | Schema | Meaning |
+| --- | --- | --- |
+| `spec` (required) | `{"type": "object"}`, a literal only | The Vega-Lite subset below. |
+| `data` | `DynamicValue` | An array of row objects, usually `{"path": ...}`. When it resolves to an array, even an empty one, it wins over `spec.data.values`. |
+| `width` | `DynamicNumber` | Pixels, clamped to 100–2000. By default, the width of the window showing the surface. |
+| `height` | `DynamicNumber` | Pixels, clamped to 80–1500. By default, half the width, clamped to 160–400. |
+| `title` | `DynamicString` | Shown above the plot. It wins over `spec.title`. |
+| `action` | `Action` | Sent when a mark is clicked or RET is pressed on it. See [Interaction](#chart-interaction). |
+
+`spec` is literal for two reasons. The core treats an object in a `Dynamic*` prop as a binding or a function call, so a spec object cannot be dynamic. A literal spec can also be checked in full when it arrives. To change it, the agent sends the component again with `update_a2ui`. What moves is the data.
+
+The default width is the body width in pixels of the window showing the surface's buffer: `get-buffer-window` in the selected frame, else the selected window. It is less the indent and two columns, and at most 1200. When no window shows the surface (batch, or before display), it is `(a2ui-vui-width - indent) × frame-char-width`. The width is computed on every render, so `g` after a resize refits the chart.
+
+```json
+{"id": "latency", "component": "Chart", "title": "p95 latency",
+ "data": {"path": "/latency"},
+ "spec": {"mark": {"type": "line", "point": true},
+          "encoding": {"x": {"field": "t", "type": "temporal", "title": "Time"},
+                       "y": {"field": "ms", "type": "quantitative", "title": "ms"},
+                       "color": {"field": "pod", "type": "nominal"}}},
+ "action": {"event": {"name": "inspect", "context": {"service": {"path": "/service"}}}}}
+```
+
+**Spec keys.** A spec has `mark` or `layer`, never both, as in Vega-Lite.
+
+| Key | Accepted |
+| --- | --- |
+| `mark` | A mark name, or `{"type": name, ...}` with the mark properties below |
+| `encoding` | The channels below |
+| `layer` | 1 to 4 unit specs, each `{mark, encoding?, transform?}`. They share the chart's data and scales. There is no nesting. |
+| `data` | `{"values": [row objects]}` only. The `data` prop wins over it. |
+| `transform` | An array of `{"filter": predicate}` |
+| `title` | A string, or `{"text": string}` |
+| `width`, `height` | A number, or `"container"` (the default size). The props win. |
+| `$schema`, `description`, `name` | Accepted and not used, since they do not change the drawing |
+
+In a layered spec, the top-level `encoding` is shared: each layer's channels are merged over it, channel by channel, as in Vega-Lite. The top-level `transform` runs first, then the layer's.
+
+**Marks.** `bar`, `line`, `area`, `point`, `rect` (heatmap cells) and `rule`. Mark properties:
+
+| Property | Marks | Meaning |
+| --- | --- | --- |
+| `type` | all | The mark name |
+| `color` | all | A theme colour name: `success`, `warning`, `error`, `muted`, or `category1` to `category8` |
+| `opacity` | all | 0 to 1. Defaults: area 0.7, point 0.8, the rest 1. |
+| `filled` | point | Fill the circle. Default false, an outline. |
+| `size` | point | Area in px². Default 30. |
+| `strokeWidth` | line, rule, point | Pixels. Default 2 for line, 1 for rule and point. |
+| `point` | line, area | `true` draws a point at each vertex |
+| `tooltip` | all | `true` puts every field of the datum in its tooltip, not just the encoded ones |
+
+**Channels.** `x` and `y` (all marks), `x2` and `y2` (rule and rect only), `color`, `size` (point only), and `tooltip` (a field definition or an array of them). A channel definition may hold these properties:
+
+| Property | Accepted |
+| --- | --- |
+| `field` | A string. Dots reach into nested objects, as in Vega-Lite, and `\.` is a literal dot. Not needed with `aggregate: "count"`. |
+| `type` | `quantitative`, `temporal`, `ordinal`, `nominal`. When omitted, the Vega-Lite defaults apply: quantitative with `aggregate` or `bin`, temporal with `timeUnit`, otherwise nominal. |
+| `aggregate` | `count`, `sum`, `mean` (and its alias `average`), `min`, `max`. The layer's rows are grouped by every non-aggregated field in it, tooltip fields included, as in Vega-Lite. |
+| `bin` | `true` (at most 10 bins) or `{"maxbins": N}` with N from 2 to 100. Bin edges are steps of 1, 2 or 5 × 10ᵏ. |
+| `timeUnit` | `year`, `yearmonth`, `yearmonthdate`, `yearmonthdatehours`, `month`, `date`, `day`, `hours`, each also with a `utc` prefix |
+| `title` | The axis or legend title. `axis.title` and `legend.title` win over it. |
+| `scale` | `{"domain", "zero", "type"}`, described below |
+| `axis` | `{"title": string or null}`, or `null` for no axis |
+| `legend` | `{"title": string or null}`, or `null` for no legend |
+| `sort` | Band (ordinal or nominal) `x` and `y` only: `"ascending"`, `"descending"`, `null` (data order), an array of values in order, or `"x"`, `"-x"`, `"y"`, `"-y"` to sort by the other channel's value |
+| `stack` | On the quantitative channel of `bar` and `area`: `"zero"` (the default when `color` splits the marks) or `null`/`false`, meaning overlaid areas and overlapping bars |
+| `datum` | On `x`, `y`, `x2` and `y2` of a `rule` only: a constant number, or an ISO 8601 date for a temporal axis. Use it for thresholds. |
+| `value` | On `color` only: a theme colour name, as for the mark's `color` |
+
+`timeUnit` is cheap, so it is in. It truncates with `decode-time` and `encode-time` in `a2ui-time-zone` (nil means local time), or in UTC with the `utc` prefix. `month`, `date`, `day` and `hours` are cyclic and draw as an ordinal axis: Jan–Dec, 1–31, Sun–Sat and 0–23. The others draw as a time axis.
+
+`scale` takes three keys:
+
+- `domain`: `[min, max]` for a quantitative or temporal scale (dates as ISO strings or epoch milliseconds), or the array of values for a band, in order.
+- `zero`: as in Vega-Lite, true by default for an unbinned quantitative `x` or `y` with no `domain`, and false otherwise. A log scale ignores it.
+- `type`: `linear` or `log` for quantitative, `time` for temporal, and `band` for ordinal and nominal, or for the categories of a quantitative `x` or `y` of a bar or rect. A type that does not suit the field's type is an error.
+
+**Mark rules.**
+
+- Bars are vertical when `x` is the band and horizontal when `y` is, as in Vega-Lite. A bar on two continuous axes is `max(2, min(20, plot width / (2 × distinct x)))` pixels wide, centred on its value.
+- A `rect` needs `x` and `y` as bands (ordinal, nominal, a cyclic `timeUnit`, or binned quantitative), or continuous extents through `x2` and `y2`.
+- A `rule` takes `x` alone (a vertical line across the plot), `y` alone (a horizontal line), `x`, `y` and `x2` (a horizontal segment), `x`, `y` and `y2` (a vertical one), or all four.
+- Lines break at invalid values. An area fills down to zero, or to the series below it when stacked.
+- When `color` is a quantitative field, it uses the sequential ramp described below and has a gradient legend.
+
+**Transforms.** Only `{"filter": P}`, where P is one field predicate, or `{"and": [P...]}`, `{"or": [P...]}` or `{"not": P}` built from them. A field predicate is `{"field": F}` plus exactly one of these:
+
+- `equal`: JSON equality, comparing times when the field is temporal.
+- `lt`, `lte`, `gt`, `gte`: numbers by value, ISO dates as times, other strings lexicographically.
+- `range`: `[lo, hi]`, inclusive, either end `null`.
+- `oneOf`: an array of values.
+- `valid`: `true` keeps rows whose field is neither null nor NaN.
+
+A string predicate is a Vega expression, and expressions are never evaluated.
+
+**Data.**
+
+- Rows are objects. Values a channel cannot use are skipped, row by row:
+  - a missing or null field;
+  - a non-number on a quantitative channel;
+  - a value that does not parse as a time (ISO 8601 or epoch milliseconds) on a temporal channel;
+  - a value of 0 or less on a log scale.
+
+  A caption under the chart says so ("4 rows without valid values not drawn"). This is not an error, as in Vega-Lite.
+- Which rows are drawn: the `data` prop's when it resolves to an array, even an empty one, so the bound path wins. While it resolves to nil (the data has not arrived), the rows are `spec.data.values`, which an agent can use as initial data. With neither, the chart shows "Waiting for data…" in `shadow`. This is progressive rendering, not an error. A `data` that resolves to anything else (a string, an object) is a render-time error: `Chart data must be an array of row objects`.
+
+**What the action sends.**
+
+- The datum of a mark is its row, unchanged, when the layer has no aggregation.
+- An aggregated mark's datum holds its group-by fields plus the results, named `op_field` as in Vega-Lite (`sum_bytes`, `mean_ms`), with `count` for a count.
+- A binned field gives `field` (the bin start) and `field_end`.
+- A field with a `timeUnit` gives the truncated time as an ISO 8601 string.
+
+#### Chart validation
+
+A literal spec is checked when the component arrives, through `a2ui-define-validator`, so the agent gets every error in the same reply as its render. Anything outside the subset is an error naming what is supported, and nothing is silently ignored. Paths continue the component's path, for example `/components/3/spec/encoding/x/aggregate`. The messages:
+
+| Case | Message |
+| --- | --- |
+| Unknown top-level key | `Chart spec key "facet" is not supported; use mark or layer, encoding, data, transform, title, width, height` |
+| Both `mark` and `layer`, or neither | `A chart spec has either mark or layer` |
+| `layer` too long, nested or malformed | `layer holds 1 to 4 specs, each {mark, encoding, transform}; nested layers, facet, concat and repeat are not supported` |
+| A layer with its own `data` | `Layers share the chart's data; move data to the top level or the data prop` |
+| Unknown mark | `Mark "arc" is not supported; use bar, line, area, point, rect or rule` |
+| Unknown mark property | `Mark property "interpolate" is not supported; use type, color, opacity, filled, size, strokeWidth, point or tooltip` |
+| Unknown channel | `Encoding channel "theta" is not supported; use x, y, x2, y2, color, size or tooltip` |
+| Channel on the wrong mark | `size works only with point marks`; `x2 and y2 work only with rule and rect marks`; `datum works only on the position channels of a rule` |
+| Missing position channel | `A bar needs x and y` (and so on for each mark; a rule needs x or y) |
+| Unknown channel property | `Encoding property "format" is not supported; use field, type, aggregate, bin, timeUnit, title, scale, axis, legend, sort, stack, datum or value` |
+| A `field` missing where needed | `x needs a field (or aggregate "count")` |
+| Unknown `type` | `type "geojson" is not supported; use quantitative, temporal, ordinal or nominal` |
+| Unknown `aggregate` | `aggregate "median" is not supported; use count, sum, mean, min or max` |
+| Bad `bin` | `bin takes true or {"maxbins": N} with N from 2 to 100` |
+| Unknown `timeUnit` | `timeUnit "week" is not supported; use year, yearmonth, yearmonthdate, yearmonthdatehours, month, date, day or hours, optionally with a utc prefix` |
+| Unknown `scale` key | `scale "range" is not supported; scale takes domain, zero and type, and colours come from the user's theme` |
+| Unknown scale `type` | `scale type "sqrt" is not supported; use linear, log, time or band` |
+| Scale type against field type | `scale type "time" needs a temporal field` |
+| Unknown `axis` or `legend` key | `axis takes only title (or null for no axis)` |
+| Bad `sort` or `stack` | `sort takes "ascending", "descending", null, an array of values, or "x", "-x", "y", "-y"`; `stack takes "zero" or null` |
+| A CSS colour | `Colour "#ff0000" is not supported: colours come from the user's theme; use a tone (success, warning, error, muted) or category1 to category8` |
+| `data.url` or `data.name` | `data.url is not supported: charts never fetch; put rows in data.values or bind the data prop to a path` |
+| Another transform | `transform "calculate" is not supported; use filter with a field predicate, e.g. {"filter": {"field": "status", "equal": "failed"}}` |
+| A string filter | `Filter expressions are not evaluated; use a field predicate, e.g. {"field": "ms", "gt": 100}` |
+| Bad predicate | `A filter predicate is {"field"} plus one of equal, lt, lte, gt, gte, range, oneOf, valid; or and, or, not of predicates` |
+| `params`, `selection` | `"params" is not supported: charts have no selections; clicking a mark sends the action with context.datum` |
+| `config`, `autosize`, `padding`, `background`, `projection`, `resolve` | `"config" is not supported: layout and colours come from Emacs and the user's theme` |
+| `spec.data.values` rows that are not objects | `Chart data rows must be objects; row 3 is a number` |
+| `spec.data.values` over the row limit | `Chart data has 80000 rows; at most 50000; aggregate or filter on your side` |
+
+Errors that depend on bound data are found at render time. They are reported once each, through `a2ui-report-validation-error` at `/components/ID/data`, and the chart's place shows the message in `a2ui-error`:
+
+- `Chart data must be an array of row objects`
+- `Chart data rows must be objects; row 3 is a number`
+- `Chart data has 80000 rows; at most 50000; aggregate or filter on your side`
+- `Field "latency" is in none of the 120 rows; their fields are t, ms, pod`
+- `Chart would draw 12000 marks; at most 5000; aggregate (aggregate, bin or timeUnit) or filter first`
+
+**Limits.**
+
+| Limit | Default | Beyond it |
+| --- | --- | --- |
+| `a2ui-chart-max-rows` | 50,000 | An error (above) |
+| `a2ui-chart-max-marks` | 5,000 | Line and area series are downsampled. Every other mark type is an error. |
+| Colour categories | 8 palette colours | Colours repeat cyclically, as with Vega-Lite's category10. The legend shows at most 20 entries, then `+N more`. |
+| Band categories on an axis | none | Labels are cut to the band's width with `…`, and every n-th label is shown when they would overlap |
+
+Marks are counted after transforms and aggregation, across layers: a bar segment, point, cell or rule counts 1, and a line or area counts its points. A line or area series with more points than twice the plot width in pixels is downsampled per pixel column. The first, minimum, maximum and last point of each column are kept, in order, so the shape survives. Hotspots go on the kept points, and a caption says `downsampled from N points`.
+
+#### Chart rendering
+
+**Theme colours.** `a2ui-chart-theme` returns a plist `(:fg :bg :axis :grid :focus :tones :categories :ramp)` of hex colours, derived as follows:
+
+1. `fg` and `bg` are the `default` face's `:foreground` and `:background`, from `(face-attribute FACE ATTR nil t)`. Unspecified values fall back to black on white. Colours become RGB with `color-name-to-rgb`, or `color-values` where that fails.
+2. The theme is light when `bg`'s WCAG relative luminance is above 0.5.
+3. `axis` is the `shadow` face's foreground when it resolves and has a contrast of at least 2 against `bg`. Otherwise it is `fg` mixed 55% with `bg`.
+4. `grid` is `fg` mixed 12% with `bg`.
+5. `focus` is the `cursor` face's background, or `fg` without one.
+6. `tones` maps `success`, `warning`, `error` and `muted` to the foregrounds of `a2ui-tone-success`, `a2ui-tone-warning`, `a2ui-tone-error` and `a2ui-tone-muted`.
+7. `categories` takes the foregrounds of these faces, in this order: `font-lock-keyword-face`, `font-lock-string-face`, `font-lock-function-name-face`, `font-lock-type-face`, `font-lock-constant-face`, `font-lock-variable-name-face`, `font-lock-builtin-face`, `a2ui-tone-success`, `a2ui-tone-warning`, `a2ui-tone-error`, `font-lock-preprocessor-face`, `font-lock-comment-face`. A colour is kept when all of these hold, and selection stops at 8:
+   - it resolves (inheritance followed);
+   - its WCAG contrast against `bg` is at least 2.0;
+   - its CIEDE2000 difference (`color-cie-de2000` on `color-srgb-to-lab`) from `fg` is at least 10, so it does not read as body text;
+   - its difference from every colour already kept is at least 12.
+8. With fewer than 8, colours are added from a fixed list under the same contrast and distance tests. On a light theme the list is `#0072B2 #D55E00 #009E73 #CC79A7 #E69F00 #56B4E9 #8B6D2F #6A5ACD`, and on a dark one `#56B4E9 #E69F00 #4FD1A5 #F28C6B #E3A6CF #9DB2FF #F0E442 #C9A27E`. Both are Okabe–Ito based. If 8 still aren't found, the distance test is dropped and the list repeats.
+9. `ramp`, used for quantitative colour, is 9 steps interpolated in CIE Lab from `category1` mixed 15% with `bg`, up to `category1`.
+
+A mark with no `color` channel uses `category1`. Text uses `fg` and the `default` face's family. The font size is `round(0.8 × default-font-height × scaling factor)` pixels. Text widths are estimated as characters × 0.6 × font size, for layout only. Axis lines and ticks use `axis`, and gridlines use `grid`. Nothing fills the background, so the buffer's background shows. Themes are cached, keyed by the colours they were made from. `enable-theme-functions` and `disable-theme-functions` clear the cache and refresh (`a2ui-vui-refresh`) every live surface showing a Chart or a Diagram, so a theme switch redraws them.
+
+**Layout.**
+
+- There is 8 px of padding all round. The title takes a row when present.
+- Y tick labels are right-aligned, and the y axis title is rotated −90° at the left. X tick labels and the x title go below the plot.
+- Legends go on the right, at most 30% of the width, or below the plot when the chart is narrower than 360 px.
+- Quantitative axes:
+  - They have about one tick per 40 px, at least 2, with steps of 1, 2 or 5 × 10ᵏ.
+  - The domain extends to the nearest ticks unless `scale.domain` fixes it.
+  - Labels of 10,000 or more use `k`, `M` and `G` (`12k`, `1.5M`). Smaller labels show the step's decimals.
+  - A log axis puts its ticks at powers of 10.
+- Time ticks take their unit from the span:
+
+  | Span | Unit | Label format |
+  | --- | --- | --- |
+  | under 2 hours | minutes | `%H:%M` |
+  | under 2 days | hours | `%H:%M` |
+  | under 60 days | days | `%b %d` |
+  | under 2 years | months | `%b %Y` |
+  | longer | years | `%Y` |
+
+- Bands have 10% padding. A quantitative `y` draws horizontal gridlines.
+
+**Tooltips.**
+
+- The fields shown are those of `encoding.tooltip` when it is given. Otherwise they are every encoded field (`x`, `y`, `color`, `size`, `x2`, `y2`). With `mark.tooltip: true`, they are every field of the datum.
+- Each field shows as `Title: value`.
+- Numbers show at most 4 decimals, and times as `%Y-%m-%d %H:%M` in `a2ui-time-zone`.
+- In `help-echo` the pairs are joined by newlines, and in the echo area by `, `.
+
+**Hotspots.**
+
+| Mark | Hotspot |
+| --- | --- |
+| bar segment | its rectangle |
+| rect | its cell |
+| point | a circle of its radius plus 2 px, at least 5 px |
+| line or area | a 5 px circle on each vertex that is kept |
+| rule | none (rules are reference lines) |
+
+At most `a2ui-chart-max-marks` hotspots are made.
+
+**Live data.**
+
+- The renderer keeps, per surface and component key, the last input drawn: a deep copy (`a2ui-json-copy`) of the spec, rows, size, theme and focus. With it, it keeps the image, the scene geometry and the time it was built.
+- A render whose input is `a2ui-json-equal` to that reuses the image.
+- A different input builds a new image, unless the last build was less than `1 / a2ui-chart-max-redraws-per-second` seconds ago (default 4 a second, so 0.25 s). In that case the old image is shown, and one timer (never more than one per chart) calls `a2ui-vui-refresh` on the surface when the interval is up. The last update is therefore always drawn.
+- The render reads `data` through `a2ui-get`. The renderer's read tracking therefore re-renders the surface when the bound path changes, and a TextField edit elsewhere does not.
+- The clock is `a2ui-chart--now`, a variable, so tests can drive it.
+
+#### Chart interaction
+
+| Key or event | Effect |
+| --- | --- |
+| `mouse-1` on a hotspot | Focus that datum, then send `action` with it |
+| `RET` | Send `action` with the focused datum. With none focused, focus the first datum and show its tooltip, and send nothing. |
+| `n`, `<right>` | Focus the next datum and show its tooltip in the echo area |
+| `p`, `<left>` | Focus the previous datum |
+| `<down>`, `<up>` | The datum nearest in x in the next or previous series (by colour), for lines, areas, stacked bars and points. Elsewhere, the same as `n` and `p`. |
+| `<home>`, `<end>` | The first or last datum |
+| `?` | Show the focused datum's tooltip again |
+
+- **Datum order.** Layers come in order. Within a layer, data go by series in legend order, then by screen x, then by screen y. Rules are not data points.
+- **Focus.** It is renderer-local view state (`a2ui-vui-local`, keyed by the component key), so moving it sends nothing. It is drawn as a 2 px outline in the theme's `focus` colour around the mark, or as a ring around a line's vertex. Moving focus re-encodes the SVG from the cached scene, without the redraw throttle. When new data leave the focused index past the end, focus is cleared.
+- **Sending.** The action goes through `(a2ui-dispatch-action SURFACE CHART SCOPE (a2ui-obj "datum" DATUM))`, so the agent receives `context.datum` beside its own context keys. The datum goes under its own key rather than at the top level, so its fields cannot collide with the agent's context keys.
+- **No action.** Without an `action`, a click or RET only focuses and shows the tooltip.
+
+#### Chart fallback
+
+A frame that cannot show SVG gets text instead. The test is `(not (and (display-images-p) (image-type-available-p 'svg)))`, which is true in batch Emacs and on terminals. The text is:
+
+1. the title in bold;
+2. a Sparkline, when the chart has one layer whose mark is `line` or `area`, with no `color` channel and a quantitative `y`. Its values are `y` in `x` order, and its label is the `y` title;
+3. a table (`vui-table`) of the data as the chart would draw it, after transforms and aggregation. Its columns are the encoded fields in the order `x`, `y`, `color`, `size`, `x2`, `y2`, then the tooltip fields, titled as on the axes. It shows the first `a2ui-chart-fallback-rows` (20) rows in drawing order, then `… and N more rows`. When the chart has an `action`, each row's first cell is a button that sends it with that row's datum.
+
+Errors are reported the same way in both forms. The golden snapshot tests exercise the fallback. The SVG scene builder is tested directly, since `svg.el` works in batch.
+
+**Customization.** These are the defaults:
+
+| Option | Default |
+| --- | --- |
+| `a2ui-chart-max-redraws-per-second` | 4 |
+| `a2ui-chart-max-marks` | 5000 |
+| `a2ui-chart-max-rows` | 50000 |
+| `a2ui-chart-fallback-rows` | 20 |
+
+#### Chart: built
+
+Nov 15, 2026. Built as specified above. The renderer is `a2ui-chart.el`; the component is in `a2ui-emacs.el` (section "Chart"), so `a2ui-chart.el` still touches no buffers or windows. Where the spec left a choice open, or the code differs:
+
+- **Groundwork.** `a2ui-define-validator` and `a2ui-catalog-validator` are in `a2ui-core.el`. A validator runs after the generic checks of a known type, and also for any type in a catalog without a schema. `a2ui-dispatch-action` takes `EXTRA`. `a2ui-json-equal` and `a2ui-json-copy` are in the core, and `a2ui-agui--json-equal` and `a2ui-agui--json-copy` are aliases of them.
+- **Validation.** The Chart validator reports `a2ui-chart-validate-spec`'s problems under `/components/N/spec`. When the spec is valid and `data` is a literal array, the data checks (row shapes, the row limit, fields in none of the rows) run on arrival too, at `/components/N/data`. Bound data is checked when it is drawn and reported at `/components/ID/data`, as specified.
+- **Renderer additions.** Each hotspot also carries `:cells` (its formatted values by channel, and by title for tooltip fields) and `:vals` (its raw channel values). A scene also carries `:columns`, the text table's `(KEY . TITLE)` columns, and `:sparkline`, `(LABEL . VALUES)` when the chart is one uncoloured line or area with a quantitative `y`. `a2ui-chart-hit` hit-tests hotspots, topmost first. `a2ui-chart--now` is a variable holding a function (default `float-time`). `a2ui-chart-max-redraws-per-second` and `a2ui-chart-fallback-rows` are in `a2ui-chart.el`.
+- **Images.** `create-image` gets `:original-map` equal to `:map` as well. Otherwise Emacs 30 computes it with `image-size`, which needs a graphical frame. The button has the `default` face and no `help-echo` of its own, so the areas' tooltips show.
+- **Clicks.** `[mouse-1]` and `[a2ui-chart mouse-1]` both run the hit-test, and the matching `down-mouse-1` events are ignored, so `mouse-1-click-follows-link` cannot turn a click between marks into a button press. A click between marks does nothing. RET, and anything else that activates the button, is the button's `on-click`.
+- **`<down>` and `<up>`** go to the nearest datum in x in the adjacent series of the same layer. When there is none, as in a chart with one series, they act as `n` and `p`. `p` with nothing focused focuses the last datum.
+- **Throttle.** The state is kept per surface (weakly) and component key, in `a2ui-emacs--charts`. The input is the spec, rows, size, font size and family, title, theme and whether the frame is graphical. Data errors are cached like scenes, so bad data is not checked again within the interval either. The timer is made through `a2ui-emacs--chart-schedule`, which tests replace.
+- **Default width.** This is the window showing the buffer being rendered (`get-buffer-window`, selected frame). Without one, it is the `a2ui-vui-width` formula; the selected window is not used, since it may be unrelated to the surface. A chart using the default width adds a buffer-local `window-size-change-functions` hook. It refreshes the buffer's charted surfaces when a window's body width changes, and not on a change of height.
+- **Fallback.** The text comes from a scene laid out at 800 × 400 pixels. The sparkline is labelled with `y`'s axis title. Captions (rows not drawn, downsampling) follow the table in `shadow`. A chart with no rows shows "No data to draw". An empty first cell in a row with an action shows `·`, so the button can be reached.
+- **Themes.** `enable-theme-functions` and `disable-theme-functions` clear the palette cache and refresh every surface that has drawn a chart.
+- **Example.** `examples/live-chart.el` is a scripted load test. It appends one row per pod per sample to two Charts, and answers `inspect` with what it knows about the datum.
+- **Tests.** `test/a2ui-emacs-test.el` covers: spec and literal-data errors returned by `render_a2ui`; bound-data errors reported once; the throttle with a fake clock and timer, through a burst of 50 `updateDataModel` appends; a write elsewhere not rebuilding; the image, its map and a click sending `context.datum`; keyboard focus and RET; focus cleared by shorter data; hit-testing; the fallback with `display-images-p` or `image-type-available-p` stubbed, and the row limit; resizing; and the catalog and digest. `test/a2ui-core-test.el` covers validators, `EXTRA` and the JSON helpers. `test/fixtures/catalog/Chart.jsonl` is a golden snapshot of the fallback, and `test/a2ui-examples-test.el` drives the example. The digest grew by about 125 tokens, to about 1,300.
+
+### 2. Diagram
+
+A graph written in Graphviz's DOT language and drawn by `dot`, in the Emacs catalog, from a new file `a2ui-diagram.el` that `a2ui-emacs.el` requires.
+
+**Properties**
+
+| Prop | Schema | Meaning |
+| --- | --- | --- |
+| `source` (required) | `DynamicString` | The graph, e.g. `digraph { build -> test -> deploy }` |
+| `language` | `{"type": "string", "enum": ["dot"], "default": "dot"}` | Only `dot` for now |
+| `width` | `DynamicNumber` | Pixels, clamped to 50–2000. By default, the graph's natural size, shrunk to fit the window like a Chart's default width. |
+| `action` | `Action` | Sent when a node is clicked or RET is pressed on it, with `context.nodeId` |
+
+**Validation.** Static when `source` is a literal, and at render time, reported once, when it is bound.
+
+| Case | Message |
+| --- | --- |
+| `language` other than `dot` | `language "d2" is not supported yet; use "dot" (Graphviz)` |
+| Source over `a2ui-diagram-max-source` (100,000 characters) | `Diagram source is 182000 characters; at most 100000` |
+| An attribute that reads files: `image`, `imagepath`, `shapefile`, `fontpath`, `stylesheet` | `Graphviz attribute "image" is not allowed: it reads files; draw with labels, shapes and colours instead` |
+| `shape=epsf` or `shape=custom`, which read a `shapefile` | `Graphviz shape "epsf" is not allowed: it reads a file` |
+| `<IMG>` in an HTML-like label | `<IMG> in HTML labels is not allowed: it reads files` |
+| A link attribute: `URL`, `href`, `target`, and their `edge`, `head`, `tail` and `label` forms (`edgeURL`, `headhref`, `labeltarget`, ...) | `Graphviz attribute "URL" is not allowed: links are not followed; clicking a node sends the action with context.nodeId` |
+| `dpi`, `resolution`, `rotate`, `landscape`, or a non-numeric `orientation` | `Graphviz attribute "dpi" is not allowed: the client sets the size and orientation` |
+
+D2 is a later extension. It would add `"d2"` to the enum and run the `d2` binary with the same process rules. Until then `"d2"` is refused as above.
+
+The attribute check scans DOT's tokens, not raw text, so a label that merely mentions `image` passes:
+
+- `//` and `/* */` comments, and lines starting with `#`, are skipped.
+- Double-quoted strings are unescaped (`\"`) and joined across `+`.
+- HTML strings `<...>` nest.
+- An ID (bare, numeral or quoted) followed by `=` is an attribute name.
+
+Names are compared case-insensitively, which is stricter than Graphviz. An HTML string matching `<\s*img\b` (case-insensitive) is refused. Each message gives the source line.
+
+The forbidden attributes come from Graphviz's attribute list:
+
+- `image` and `shapefile` load files through `safefile`.
+- `imagepath` and `fontpath` set where files are looked for.
+- `stylesheet` makes the SVG refer to a file.
+- The link attributes would put URLs in the output.
+- `dpi`, `resolution` and the rotations change the coordinates the image map relies on.
+
+**Running dot.**
+
+- `a2ui-diagram-dot-program` (`"dot"`) is found with `executable-find`. It runs through `make-process` with a `:command` list, so no shell is involved, using `:connection-type 'pipe`, `:noquery t` and stderr to its own buffer.
+- `default-directory` is a fresh directory from `(make-temp-file "a2ui-dot-" t)`. The source is written there as `input.dot`, and the outputs are `out.svg` and `out.map`. The directory is deleted when the process ends or is killed.
+- The arguments, with the theme as defaults that the source's own attributes override:
+
+  ```
+  -Gdpi=72 -NURL=\N -Gbgcolor=transparent
+  -Gfontname=FAMILY -Nfontname=FAMILY -Efontname=FAMILY
+  -Gfontsize=PT -Nfontsize=PT -Efontsize=PT
+  -Gfontcolor=FG -Nfontcolor=FG -Efontcolor=FG
+  -Ncolor=FG -Ecolor=EDGE -Gcolor=AXIS
+  -Tsvg -o out.svg -Tcmapx -o out.map input.dot
+  ```
+
+  These values come from `a2ui-chart-theme`:
+  - FAMILY is the `default` face's family, and PT is its `:height` / 10.
+  - FG and AXIS are the theme's `fg` and `axis`.
+  - EDGE is `fg` mixed 70% with `bg`.
+  - `-Gcolor` colours cluster borders.
+
+  `-NURL=\N` is needed because `-Tcmapx` writes an area only for an object with a URL or tooltip. It gives every node an area whose `href` is the node's name. Agents cannot set `URL` themselves, so it is never overridden. `-Gdpi=72` makes the map's pixels equal the SVG's viewBox units. Checked against Graphviz 15.0.0: a two-node graph of 62 × 188 pt gives areas within 0–62 × 0–188, and a test pins this.
+- **The environment is `process-environment` plus `SERVER_NAME=a2ui.el`, with `GV_FILE_PATH` removed.** This departs from the plan, which was to point `GV_FILE_PATH` at an empty directory, because Graphviz's sources and changelog show it would break every diagram:
+  - Graphviz 6.0.1 removed the `$GV_FILE_PATH` sandbox.
+  - Since then `dot` refuses to run when the variable is set. `lib/common/input.c` prints `$GV_FILE_PATH environment variable set; exiting` / `This sandboxing mechanism is no longer supported` and exits 1. This was checked against 15.0.0.
+  - `SERVER_NAME` alone does the job. With it set, `safefile` in `lib/common/utils.c` refuses every image and shapefile load ("file loading is disabled because the environment contains SERVER_NAME=…"). It does so in current Graphviz, and in versions before 6.0.1 when `GV_FILE_PATH` is unset.
+  - `--filepath=` (Graphviz 11+) would allow loads from a directory again, so it is never passed.
+
+  The attribute refusal above is a second, independent layer, and the one that tells the agent what went wrong.
+- **Limits.**
+  - `dot` is killed after `a2ui-diagram-timeout` (10 s), with the error `dot took longer than 10 seconds; simplify the graph`.
+  - An `out.svg` over `a2ui-diagram-max-output` (5 MB) is an error.
+  - At most 2 `dot` processes run at once, and the rest queue in order.
+  - One process runs per cache key.
+- **Cache.**
+  - The key is the SHA-1 of the source and the theme arguments. Width is not in the key, since it changes only how the SVG is shown.
+  - Entries hold the SVG text, the areas and the natural size, or the error.
+  - The cache is LRU, with 50 entries.
+  - Errors are cached as well, so re-rendering a broken graph does not run `dot` again until the source or the theme changes.
+
+**Showing it.**
+
+- While `dot` runs, the Diagram shows `Drawing diagram…` in `shadow`. When `dot` finishes, the cache is filled and the surface is refreshed.
+- The natural size is the SVG's viewBox in pixels (× 4/3).
+- The shown width is `width` when given, else the natural width shrunk to fit the window. It is never enlarged by default. The height keeps the aspect ratio.
+- The SVG root's `width` and `height` attributes are rewritten to the shown size × scaling factor, so the image needs no transform (see [Images with hotspots](#groundwork)).
+
+**The image map.**
+
+- Areas are read from `out.map` with a regexp over `<area shape="poly|rect|circle" ... href="..." title="..." coords="..."/>`. `href` and `title` are XML-unescaped.
+- Coordinates are scaled by shown width / viewBox width into Emacs's `(rect . ((X0 . Y0) . (X1 . Y1)))`, `(circle . ((X . Y) . R))` and `(poly . [X0 Y0 ...])` forms.
+- `href` is the node id, and `title` (the node's tooltip, by default its label) is the `help-echo`.
+- Edges and clusters have no areas.
+
+**Keys.**
+
+| Key or event | Effect |
+| --- | --- |
+| `mouse-1` on a node | Send `action` with that node |
+| `RET` | Send `action` with the focused node |
+| `n`, `<right>` | Focus the next node, in `dot`'s map order, and echo its title |
+| `p`, `<left>` | Focus the previous node |
+
+The focused node is outlined by appending a 2 px `<polygon>` in the theme's `focus` colour to a copy of the SVG. The action is `(a2ui-dispatch-action SURFACE DIAGRAM SCOPE (a2ui-obj "nodeId" ID))`.
+
+**Fallback.** In a frame without SVG, `dot` still runs, for the map. The Diagram shows the source in a Code block, followed by `Nodes:` and one button per node, which sends the action when there is one, or plain node names when there isn't.
+
+**Errors.** Each error shows in place and reaches the agent as a `VALIDATION_FAILED` error at `/components/ID/source`:
+
+| Case | In place | Message to the agent |
+| --- | --- | --- |
+| `dot` not found (checked with `executable-find`, cached for 60 s) | "Graphviz `dot` is not installed, so this diagram cannot be drawn." in `a2ui-error`, then the source in a Code block | `Diagram cannot be drawn: Graphviz is not installed on the user's machine; show the structure another way (Table, List or Code)` |
+| `dot` exits non-zero | "dot failed:" and the first 20 lines of its stderr in `a2ui-error`, then the source in a Code block | `dot failed: STDERR`, where STDERR is the first 500 characters of stderr with whitespace collapsed |
+| Timeout or oversized output | The message, then the source in a Code block | The same message |
+
+Warnings on a zero exit are ignored.
+
+**Late errors.** `dot` finishes after the render that started it. Its errors come too late for that tool call's result, so each transport routes them:
+
+- **Tool hosts** (`a2ui-tools.el`): an error envelope that arrives while no tool call is collecting errors is added to the host's `failed` entry for its surface. Then `a2ui_await_action` on that surface returns `{"status": "invalid", ...}` at once, and a pending one is answered with it. `save_a2ui` also refuses that surface. These errors are not passed to DELIVER, so the user's chat isn't interrupted.
+- **AG-UI** (`a2ui-agui.el`): such an error is attributed to the latest `render_a2ui` (or `update_a2ui`) call that touched its surface. If that call is unanswered, the error goes into its `{"status": "failed", ...}` answer. If the run has already finished and retries remain (`a2ui-agui-render-retries`), the follow-up run starts at once, as after a failed render.
+
+#### Diagram: built
+
+Nov 15, 2026. Built as specified above, with the late errors of the groundwork. The engine is `a2ui-diagram.el`: validation, the `dot` runner with its queue and cache, map parsing and SVG sizing. The component is in `a2ui-emacs.el` (section "Diagram"), as Chart's is. Where the spec left a choice open, or the code differs:
+
+- **Validation.**
+  - Each message starts with its line: `line 3: Graphviz attribute "image" is not allowed: ...`. The name is quoted as the source writes it.
+  - `href`, `url` or `target` followed by `=` inside an HTML string is refused as a link too, with the link message. An HTML table cell's `HREF` would otherwise give the map an area whose `href` is not a node.
+  - `a2ui-diagram-get` runs the same check before it starts `dot`. A caller that skips the component's check still cannot run a refused source.
+  - The validator reports `language` at `/components/N/language` and source problems at `/components/N/source`. A bound source that fails the check shows the messages in `a2ui-error` above the source, and `dot` does not run.
+- **The process.**
+  - `dot` writes its outputs to files, so its process buffer holds only stderr. There is no separate `:stderr` pipe, whose output can arrive after the process's sentinel has run.
+  - `GV_FILE_PATH` is unset by a bare `"GV_FILE_PATH"` entry in `process-environment`, Emacs's notation for an unset variable. Any `SERVER_NAME` already there is replaced.
+  - A `make-process` failure is cached as `dot could not run: ...`. Too much SVG is `dot's SVG is N bytes; at most M; simplify the graph`.
+  - `a2ui-diagram-max-processes` (2) and `a2ui-diagram-cache-size` (50) are options. A job keeps one callback per waiter; the component's waiter is its surface, so two Diagrams of the same graph refresh it once.
+  - A missing `dot` is not cached with the drawings. Only the `executable-find` result is kept, for 60 s, keyed by `a2ui-diagram-dot-program`.
+  - PT is `:height` / 10 only when the `default` face's height is an integer of at least 50. Batch Emacs has none, so `dot` keeps its own size there.
+- **The map.** Areas are kept when they have an `href`. Only nodes have one, since agents cannot set links and `-NURL=\N` sets one per node. Areas are not filtered by their `id`, which a node's own `id` attribute changes. A focused `rect` is outlined as a four-point polygon and a `circle` as a 24-point one. The 2 px stroke is converted to viewBox units.
+- **Showing it.** The default width is the natural width, at most `a2ui-emacs--chart-default-width`. Such a Diagram is redrawn when its window's width changes, as a Chart is. Images are kept by SVG, size and focus, so moving focus back does not make a new one. A theme change refreshes surfaces that have shown a Diagram. Their theme arguments change, so `dot` runs again.
+- **Fallback.** While `dot` runs, the source shows with `Drawing diagram…` below it. Nodes are listed by name (the area's `href`), with the tooltip as `help-echo`.
+- **Errors reported again.** `a2ui--report-error` reports each error once per surface, for good. A Diagram reports each of its errors once per component object. When the agent sends the same broken Diagram again, the error is cleared from the surface's list and reported again, so the new render fails as well.
+- **Late errors, tool hosts.** `a2ui-tools--late-error` adds the error to the surface's `failed` entry and answers awaits on that surface with `a2ui-tools--failed-result`, the result `a2ui_await_action` gives for a failed surface. The error is still echoed. An error about no surface, or about an unknown one, is only echoed. A new render or update of the surface clears its `failed` entry as before.
+- **Late errors, AG-UI.** The agent's `surface-calls` slot maps each surface to the latest `render_a2ui` call that touched it, or `update_a2ui` call naming it. A late error is added once to that call's `:errors` when the call is unanswered. When the run has finished, `a2ui-agui--late-retry` counts a retry and starts the follow-up run, or sets `continue` if the stream is still open. When the run is still going, `RUN_FINISHED` sends it as for any failed render. An answered call, such as an `update_a2ui` run in Emacs, gets the error in the status line only.
+- **Tests.**
+  - `test/a2ui-diagram-test.el` covers:
+    - every refused attribute, shape and `<IMG>`, the language and the size limit;
+    - tokenizer edge cases: comments, `#` lines, quoted and joined names, escaped quotes, HTML labels, and line numbers;
+    - the command line and environment, and the theme arguments;
+    - map parsing and scaling, and SVG sizing with the focus outline;
+    - fake `dot` scripts for the sandbox (the directory, `SERVER_NAME`, no `GV_FILE_PATH`, the directory deleted), failure, timeout, oversized output, the cache and its LRU, and the queue;
+    - a missing binary;
+    - live runs of the real `dot`: two nodes whose areas lie within the viewBox, and a golden SVG and map (`test/golden/diagram/pipeline.svg`), compared only against Graphviz 15.0.0.
+  - `test/a2ui-emacs-test.el` covers:
+    - refusal through `render_a2ui` and of a bound source, before `dot` runs;
+    - the image, its map and a node click;
+    - the keys;
+    - the fallback, with and without an action, and while `dot` runs;
+    - a missing `dot`;
+    - a `dot` failure reported late, once, and again for a resent component;
+    - the digest.
+  - `test/a2ui-hosts-test.el` and `test/a2ui-agui-test.el` cover late errors in each transport.
+  - Diagram has no `fixtures/catalog/` snapshot, since what it shows depends on an asynchronous `dot`.
+
+### 3. Schema interrupts
+
+AG-UI interrupts arrive in `RUN_FINISHED` as `outcome: {"type": "interrupt", "interrupts": [...]}`. Each interrupt is `{id, reason, message?, toolCallId?, responseSchema?, expiresAt?, metadata?, subagentRunId?}`. Each one still gets its own surface, `a2ui-agui-interrupt-ID`. The surface now uses the agent's default catalog (`a2ui-agui--default-catalog-id`, the Emacs catalog when it is loaded) rather than the basic one.
+
+**Without a `responseSchema`**, the surface keeps its Approve and Reject buttons. Approve resumes with `{"interruptId": ID, "status": "resolved", "payload": {"approved": true}}`, and Reject with the same but `false`.
+
+This departs from the plan, which was to send Reject as a cancellation. The AG-UI spec says a denial is not a separate status, and is expressed in the payload, e.g. `{approved: false}`. `cancelled` means the user abandoned the request without meaningful input. Closing the surface sends that (below).
+
+**With a `responseSchema`**, the surface is a form generated from the schema.
+
+```
+root: Column
+  title        Text h3   schema.title, or "AGENT needs your input"
+  message      Text      interrupt.message (Markdown), when present
+  reason       Text caption   "Reason: REASON"
+  expires      Text caption   "Answer by HH:MM", when expiresAt parses
+  about        Text caption   schema.description, when present
+  ...fields
+  errors       Text tone error, text {"path": "/errors"}, visible {"path": "/hasErrors"}
+  buttons      Row [submit (primary, event "submit"), cancel (event "cancel")]
+```
+
+Both buttons' context is `{"interruptId": ID}`. The fields' values live under `/form`, at the property's JSON Pointer: property `a.b` is `/form/a/b`, escaped per RFC 6901. Properties appear in the order the schema lists them, which is the order Emacs's JSON hash tables keep. A field's label is its `title`, or else its property name, followed by ` *` when it is required. Its `description` becomes a caption Text after it.
+
+| Schema | Component | Initial value | In the payload |
+| --- | --- | --- | --- |
+| `boolean` | CheckBox `{label, value}` | `default`, else false | true or false |
+| `enum` (of any scalar type), or `string` with `enum` | ChoicePicker `{label, variant: "mutuallyExclusive", options: [{label: V, value: V}], value}`, with V stringified | `[default]`, else `[]` | The enum member whose string matched, with its original JSON type. Omitted when none is chosen. |
+| `string` with `format` `date`, `date-time` or `time` | DateTimeInput with `enableDate`, both, or `enableTime` | `default`, else `""` | The string |
+| `string` | TextField `{label, value}`, `variant` `longText` when `maxLength` > 200 and `obscured` when `writeOnly` is true, else `shortText` | `default`, else `""` | The string. `""` is omitted when optional. |
+| `number` or `integer` with inclusive `minimum` and `maximum` | Slider `{label, min, max, value}` | `default`, else `minimum` | The number, rounded for `integer` |
+| `number` or `integer` otherwise | TextField `{label, value, variant: "number"}` | `default` as a string, else `""` | `string-to-number` of the text. `""` is omitted when optional. |
+| `array` whose `items` has `enum` | ChoicePicker `{variant: "multipleSelection", ...}` | `default`, else `[]` | The chosen members, in enum order |
+| `object` with `properties` | Section `{title, child}` around a Column of its fields. With only the basic catalog, a Card around a Column whose first child is an h4 title Text. | — | An object of its fields. Omitted when optional and nothing in it is set. |
+| A schema with `const` | Nothing is shown | — | The constant |
+| `readOnly: true` | Text `**Label**: default` | — | `default`, when given |
+| Anything else | TextField `{label: "Label (JSON)", variant: "longText"}` | `default` as JSON, else `""` | The parsed JSON. `""` is omitted when optional. |
+
+Some schema keywords need special handling:
+
+- **Nullable types.** A `type` of `[T, "null"]` is treated as T. When the field is empty, its value is `null` if the field is required, and omitted otherwise.
+- **Annotations are ignored**, as JSON Schema allows: `$schema`, `$id`, `$comment`, `examples`, `deprecated`, and unknown `format` values on strings.
+- **Unsupported keywords degrade.** A subschema using `oneOf`, `anyOf`, `allOf`, `not`, `if`/`then`/`else`, `$ref` or `$defs`, `prefixItems`, `patternProperties`, or `additionalProperties` without `properties`, gets the JSON TextField. So does an array whose items are objects or lack `enum`, and a schema with neither `type` nor `enum`. Only that subschema degrades, not the whole form.
+- **Size limits.** Sections nest at most 4 deep, and deeper subtrees become JSON fields. A form of more than 100 fields becomes a single JSON field for the whole payload.
+- **A root that is not an object** becomes a single field, and the payload is its bare value.
+
+**Checks.** Each field gets checks built from the basic catalog's functions. The Submit button gets all of them, so it is disabled until the form is valid, and a blocked press reveals every failure (existing behaviour). With P the field's path and L its label:
+
+| Schema | Check condition | Message |
+| --- | --- | --- |
+| required | `{"call": "required", "args": {"value": {"path": P}}}` | `L is required` |
+| `minLength` / `maxLength` | `{"call": "length", "args": {"value", "min", "max"}}` | `L must be N to M characters` (or `at least N`, `at most M`) |
+| `pattern` | `{"call": "regex", "args": {"value", "pattern"}}` (a search, as JSON Schema's `pattern` is) | `L must match PATTERN` |
+| `format: "email"` | `{"call": "email", ...}` | `L must be an email address` |
+| number TextField | `{"call": "numeric", "args": {"value", "min"?, "max"?}}` | `L must be a number` (`from A to B`) |
+| integer TextField | the numeric check, plus `regex` `^-?[0-9]+$` | `L must be a whole number` |
+| `minItems` / `maxItems` | `{"call": "length", ...}` over the value | `Choose N to M` |
+
+The check on an optional field is wrapped so that an empty field passes: `{"call": "or", "args": {"values": [{"call": "not", "args": {"value": {"call": "required", "args": {"value": {"path": P}}}}}, CHECK]}}`.
+
+**Submit.** The press is handled locally, as interrupt surfaces are today, by the surface-id prefix:
+
+1. The payload is built from `/form` as the table says.
+2. The payload is validated against the schema keywords listed above, plus:
+   - `exclusiveMinimum` and `exclusiveMaximum`;
+   - `multipleOf`;
+   - `enum` membership;
+   - JSON fields that do not parse.
+
+   Clients should validate before submitting, says AG-UI, and this catches what the checks can't.
+3. On failure, the messages are written, joined by newlines, to `/errors`, and `/hasErrors` is set to true. The surface stays and nothing is sent.
+4. On success the answer is recorded as `{"interruptId": ID, "status": "resolved", "payload": PAYLOAD}`.
+
+**Cancel**, and deleting an unanswered interrupt surface (`C-c C-k`, or `d` in `a2ui-list-surfaces`), records `{"interruptId": ID, "status": "cancelled"}`. As the spec asks, there is no payload. A deletion is noticed by an `on-change-fn` that `a2ui-agui-create` installs on the agent's session. The function sees an interrupt surface vanish while its interrupt has no answer.
+
+**Resuming.**
+
+- **All at once.** Once every interrupt from the `RUN_FINISHED` has an answer, the client starts one run with `resume`: the answers, in the interrupts' order, on the same `threadId`. This is how it works now. AG-UI does not allow partial resumes, so none is ever sent.
+- **Expiry.**
+  - When `expiresAt` parses, a timer fires at that moment. If the interrupt is still unanswered then, the client drops all of the agent's pending interrupts. A resume past `expiresAt` is forbidden, and a partial one is too.
+  - Their surfaces are deleted (this does not count as a cancel), the transcript says `[request ID expired]`, and the agent's status returns to `idle`.
+  - An `expiresAt` that does not parse is ignored.
+- **A new message while interrupts are pending.** AG-UI requires every run on the thread to resume them.
+  - `a2ui-agui-send` asks `Cancel N pending request(s) from AGENT and send?`. On yes, one run carries the message and a `resume` in which every unanswered interrupt is `cancelled` and answered ones keep their answers. On no, nothing is sent.
+  - The function `a2ui-agui-send-message` takes an optional CANCEL-PENDING argument to do the same. Without it, it signals `user-error`.
+- **An action on another surface while interrupts are pending.** It is not sent, and the echo area says `a2ui: answer AGENT's pending request first (M-x a2ui-goto-waiting)`.
+
+**Pending interrupts count as waiting.**
+
+- `a2ui-tools.el` gains `(a2ui-waiting-add KEY SESSION SURFACE-ID)` and `(a2ui-waiting-remove KEY)`. They keep an alist of external waits, KEY → `(SESSION SURFACE-ID START)`.
+- Adding a wait runs `a2ui-waiting-functions` with the session and surface id, then `a2ui-waiting-change-hook`. Removing one runs the change hook.
+- `a2ui-waiting` returns these together with the `a2ui_await_action` waits, newest first by start time. Waiters gain a start time as their fourth element for this.
+- So the mode line, the off-screen notice and `a2ui-goto-waiting` all see interrupts.
+- When an interrupt surface is shown, the client calls `(a2ui-waiting-add (list 'agui AGENT ID) SESSION SURFACE-ID)`.
+- The wait is removed when any of these happens:
+  - the interrupt is answered (Submit, Approve, Reject, Cancel, or closing the surface);
+  - it expires;
+  - it is cancelled by sending a new message;
+  - the run is aborted;
+  - a run starts on that agent without resuming it, or the run that resumes it ends.
+
+#### Schema interrupts: built
+
+Nov 15, 2026. Built as specified above, in `a2ui-agui.el` (section "Interrupts") and `a2ui-tools.el` (`a2ui-waiting-add`, `a2ui-waiting-remove`). Where the spec left a choice open, or the code differs:
+
+- **Field tree.** `a2ui-agui--form` turns the schema into a tree of plists (`:kind`, `:path`, `:id`, `:name`, `:label`, `:required`, `:nullable`, `:type`, `:schema`, `:children`). The agent keeps it per interrupt (`forms` slot) to build the payload on Submit. Kinds: `boolean`, `choice`, `multi`, `date`, `text`, `slider`, `number`, `json`, `object`, `const`, `readonly`.
+- **Ids.** A field's component id is `f` followed by its pointer below `/form` (`f/limits/cpu`). Its caption is `ID#about`. A Section's Column is `ID#col`, and with the basic catalog the Card's title is `ID#title`. A root that is not an object is the field `f` at `/form`, labelled `Answer`; so is the whole-payload JSON field of a form over 100 fields.
+- **Depth.** The root object is depth 0, and objects at depths 1 to 4 are sections. An object at depth 5 is a JSON field.
+- **Empty values.** An empty optional field is left out, including an optional multiple choice with nothing chosen (its `minItems` check passes while empty). An optional object is left out when every field in it is empty, a false CheckBox or nothing chosen. Constants and read-only fields don't count, and a Slider always counts as set. A required nullable field gets no `required` check, and is sent as `null` when empty.
+- **Optional objects.** Required checks of the fields inside an optional object are not put on Submit, so an untouched optional object doesn't block it. If the object is partly filled in, Submit's own validation reports them.
+- **Submit validation** reports, in field order: `L is required`, the length, pattern and email messages of the check table, `L must be at least A` / `at most B` / `A to B`, `L must be more than A` / `less than B` (exclusive bounds), `L must be a multiple of M`, `L must be one of ...`, `L must be a number`, `L must be a whole number`, `Choose N to M` and `L is not valid JSON`.
+- **Answering.** `a2ui-agui--answer` records the entry, removes the wait, deletes the surface and resumes once nothing is unanswered. Deleting the surface runs the agent session's `on-change-fn`, which finds the interrupt already answered. `a2ui-agui--drop-interrupts` clears the pending list before it deletes surfaces, so a drop is never taken for a cancel.
+- **Abort.** `a2ui-agui-abort` (now taking an optional AGENT) drops pending interrupts even when no run is in progress, since an interrupt ends its run. The agent's status returns to `idle`.
+- **Basic `length`.** It counts an array's items, so `minItems`/`maxItems` checks work on a multiple ChoicePicker.
+- **Waits.** `a2ui-waiting` sorts `a2ui_await_action` waits and external waits together by start time, newest first. An await's waiter list entry gained START as its fourth element.
+- **Tests** (`test/a2ui-agui-test.el`): the form for a schema using every row of the table, in the Emacs and basic catalogs; payload shapes; submit validation; a bare root; degrading to JSON, deep nesting and the 100-field limit; cancel and close; approve and reject; several interrupts; waiting with the mode line and `a2ui-goto-waiting`; held-back actions and cancel-and-send; expiry; and the recorded fixture `test/fixtures/agui/schema-interrupt.sse`.
+
+### 4. Shared state
+
+The agent's AG-UI state is kept up to date already: `STATE_SNAPSHOT` replaces it, and `STATE_DELTA` patches it with `a2ui-agui-json-patch`, all or nothing. It is sent back in each `RunAgentInput.state`. Two things are new: a viewer, and a read-only mirror inside the agent's surfaces. The client never changes the state, so the AG-UI concerns about conflicting writes from both sides don't arise.
+
+**The viewer.** `M-x a2ui-agui-show-state` shows the current agent's state. It is a read-only surface `a2ui-agui-state` in the agent's session, in the default catalog. With `a2ui-agui-auto-show-state` (default nil) set to t, it opens on an agent's first `STATE_SNAPSHOT` or `STATE_DELTA`. Its data model holds a display copy of the state at `/state`, and it is built like this:
+
+| Value at pointer P (key K) | Component, with id `s` + P (e.g. `s/plan/steps`) |
+| --- | --- |
+| The whole state | `root`: a Column of an h3 Text `AGENT state`, a caption `Updated HH:MM:SS`, and the top-level keys |
+| Object | Section `{title: "K {n}", child}`, with a Column of its keys as the child. Collapsed from depth 2 on. A Section has no binding, so its fold state is renderer-local and survives updates. |
+| Non-empty array whose elements are all objects | Section `"K [n]"` around a Table. The Table's `rows` are `{"path": P}`. Its columns are the union of the keys of the first 50 rows, in the order first seen, at most 8, each labelled with its key. Nested values become compact JSON cut to 40 characters in the display copy. At most 500 rows are shown, then a note. |
+| Array of 2 or more numbers | Sparkline `{label: K, values: {"path": P}, text: last value}` |
+| Other array | Text `**K**: [JSON]`, cut to 200 characters |
+| Scalar | Text `**K**: value`. A string is cut to 200 characters, or to its first line plus ` (N lines)`. |
+| Empty object or array | Text `**K**: {}` or `**K**: []` |
+
+- The viewer has at most 1000 components. Deeper parts become `… (N more keys; the state is too large to show in full)`.
+- Without the Emacs catalog, Sections become Cards and Tables become Text.
+- After each state event, the viewer, if it is open, is rebuilt at most once per `a2ui-agui-state-refresh-seconds` (0.5). The timer fires on the trailing edge, so the latest state is always shown.
+- A rebuild clears the components, then sends `updateComponents` and `updateDataModel "/"`, as a render replacement does.
+- The viewer has no inputs or buttons. Closing it only deletes it, and the command opens it again.
+
+**Mirroring the state into surfaces.**
+
+- Every surface in an AG-UI agent's session, except the viewer and the interrupt surfaces, has `/agui/state` in its data model: a deep copy (`a2ui-json-copy`) of the agent's state.
+- It is written after every `STATE_SNAPSHOT` and `STATE_DELTA`, to every such surface. It is also written after operations are applied to a surface: `createSurface`, any `updateDataModel`, `render_a2ui`, `update_a2ui` and `recall_a2ui`. A data update at `/` therefore cannot wipe it.
+- It is not throttled. Agents batch their state events, and Charts throttle their own redraws.
+- A Table, Chart, Sparkline or list template bound under `/agui/state` therefore follows the state live:
+
+```json
+{"id": "pods", "component": "Table", "rows": {"path": "/agui/state/deploy/pods"},
+ "columns": [{"label": "Pod", "key": "name"}, {"label": "Ready", "key": "ready"}]}
+{"id": "lat", "component": "Chart", "data": {"path": "/agui/state/deploy/latency"},
+ "spec": {"mark": "line", "encoding": {"x": {"field": "t", "type": "temporal"},
+                                       "y": {"field": "ms", "type": "quantitative"}}}}
+```
+
+**Reserved, both ways.** The session's new `reserved-paths` slot is set to `("/agui")` by `a2ui-agui-create`.
+
+- **The agent cannot write it.**
+  - A `updateDataModel` at `/agui` or below is refused with `VALIDATION_FAILED` at `/updateDataModel/path`: `"/agui" is reserved: the client mirrors your shared AG-UI state at /agui/state; change it with STATE_SNAPSHOT or STATE_DELTA`. The operation is skipped.
+  - A `value` at `/` holding an `agui` key, as `render_a2ui`'s `data` can, gets the same error at `/updateDataModel/value/agui`. That key is dropped, and the rest is applied.
+  - `recall_a2ui` data with an `agui` key is refused the same way.
+- **The user cannot write it.**
+  - `a2ui-set` refuses a path at or below a reserved path, and the echo area says `a2ui: /agui/state mirrors the agent's state and can't be edited`.
+  - `updateComponents` refuses, with `VALIDATION_FAILED`, any component whose two-way binding is an absolute path under `/agui`. Those bindings are the `value` of TextField, CheckBox, ChoicePicker, Slider, DateTimeInput and Picker, and every `DataBinding` prop (Table `selection`, Diff `selection` and `edited`). The message is `Inputs can't bind under /agui, which mirrors the agent's state; bind a path of your own`.
+  - A relative binding inside a template over `/agui/state` resolves only at render time. A write through it gets the echo-area refusal, not an error.
+- **Only the mirror writes it.** The mirror writes through an internal setter that bypasses the reservation.
+
+**Surfaces being edited.**
+
+- The mirror writes only `/agui/state`, so no other path, and no field the user is typing in, is touched.
+- While it notifies, the core binds the new variable `a2ui-change-path` to `"/agui/state"`. With it set, the renderer's change handler passes `(SURFACE "/agui/state" nil nil nil)` to the views as the write, as a field edit does. Views whose last render read nothing under `/agui` are then not rendered again (`a2ui-vui--unaffected-p`).
+- A view that does show the state re-renders like any agent data update, keeping field contents, which live in the data model.
+
+**Outbound.**
+
+- `a2uiClientDataModel` metadata drops the `agui` key, since the agent has its own state.
+- `save_a2ui` drops `agui` from the saved data.
+- The render guide sent as context gains one sentence (about 30 tokens): `Your shared state is mirrored read-only at /agui/state in every surface: bind Tables and Charts there for live views; never write /agui.`
+
+#### Shared state: built
+
+Nov 15, 2026. Built as specified above, in `a2ui-agui.el` (section "Shared state"), with the reserved paths in `a2ui-core.el` (section "Reserved paths") and the change path in `a2ui-vui.el`. Where the spec left a choice open, or the code differs:
+
+- **Reserved paths in the core.** The core knows nothing of AG-UI. `a2ui-reserved-path-messages` maps a reserved path to its three messages (`:agent`, `:input`, `:user`), and `a2ui-agui.el` adds the `/agui` entry with the spec's wording. The helpers are `a2ui-reserved-path` (the reserved path a path is at or below), `a2ui-data-without-reserved` (for metadata and `save_a2ui`), `a2ui-write-reserved` (the mirror's setter: no check, no notification) and `a2ui-notify-path` (notifies with `a2ui-change-path` bound). Relative paths are resolved before the check, so `keep/x` is `/keep/x`.
+- **Two-way bindings.** A DataBinding prop is found from the catalog schema: `a2ui--ref-shape` has a new shape, `binding`, for `$ref`s ending `/DataBinding`. Inputs' `value` is checked by type (`a2ui--input-types`). A component with ordinary validation errors reports only those.
+- **When the mirror is written.** A new core hook, `a2ui-apply-functions`, runs with the session and the changed surface ids after each message is applied and before the renderer is told. `a2ui-agui.el` finds the agent through a weak session-to-agent table and writes the mirror there, so a new surface or a data update at `/` is drawn once, with the state. `a2ui-library-recall` runs the hook too, since it puts the surface in place without a message.
+- **`recall_a2ui` data** naming `agui` fails the whole call with the agent message, rather than dropping the key: the call has no separate error channel.
+- **Rendering.** The renderer's change handler describes a notification under `a2ui-change-path` as the write `(SURFACE PATH nil nil nil)`, and passes it to modals and inline views as well. It never shows a surface that isn't shown: without that, a surface whose buffer was killed (not deleted) would pop up again on every delta.
+- **Viewer ids.** Helper components add a suffix starting with `~` to the value's id: `s/P~keys` (an object's Column), `s/P~table`, `s/P~rows` and `s/P~note` (a long table), `s/P~title` (a Card's title, basic catalog), and `ID~more` for a container's note. Escaped pointers only use `~0` and `~1`, so these never clash with a key. The root's note is `root~more`.
+- **Viewer layout.** Top-level keys are depth 1, so Sections are folded from their children on. Values are laid out breadth first, keeping room for one note per container with keys still to lay out, so the viewer never passes 1000 components and what is cut is the deepest part. A state that isn't an object is shown as one value named `state`; an empty one as the caption `The state is empty.`. Without the Emacs catalog, an object is a Card holding a Column whose first child is a Text `**K** {n}`, an array of objects is a Text `**K** [n]: JSON`, and numbers are a Text like other arrays.
+- **Display copy.** `/state` holds only what is bound: each Table's rows (the first 500, with only the shown columns, nested values as JSON cut to 40 characters) and each Sparkline's numbers. Everything else is in the Texts.
+- **Throttle.** A state event rebuilds an open viewer at once when the last build is at least `a2ui-agui-state-refresh-seconds` old. Otherwise one timer is set for the rest of the interval, and it builds from the state as it is then. `a2ui-agui--clock` and `a2ui-agui--schedule` let tests drive it.
+- **Opening and closing.** `a2ui-agui-show-state` (taking an optional AGENT) creates the surface if needed, builds it at once and, when the renderer is loaded, shows it with `a2ui-show-surface`. Its buffer gets a local `kill-buffer-hook` that deletes the surface, so killing the buffer closes it as `C-c C-k` does. `a2ui-agui-auto-show-state` opens it on an agent's first state event only; once closed, it stays closed.
+- **A failed patch** leaves the state, the mirror and the viewer as they were: `a2ui-agui-json-patch` is all or nothing, and the reducer reports the event as bad.
+- **Example.** `examples/agents/state_agent.py` draws a Chart and a Table bound under `/agui/state` and then only streams `STATE_DELTA` appends; `examples/agents/drive-state.el` plays it in batch Emacs. Checked live: the chart's 18 rows and the viewer arrived through deltas alone.
+- **Tests:** viewer components for a sample state in both catalogs, and the caps (rows, columns, cells, strings, 1000 components, breadth first) in `test/a2ui-agui-test.el`; a snapshot then deltas shown in the viewer, through to the buffer; the throttle on a fake clock; auto-show; the mirror after snapshot, delta, render and a data update at `/`; a Table and a Chart bound to the state following a delta, while a surface showing nothing of the state is not rendered again; reserved paths for the agent, the user and inputs, through the tools, `save_a2ui`, `recall_a2ui` and the metadata. The core's rules have their own tests in `test/a2ui-core-test.el`.
+
+### 5. AG-UI frontend tools
+
+**Declared.** `RunAgentInput.tools` holds, in order:
+
+1. `render_a2ui`, unchanged, with the AG-UI toolkits' schema;
+2. `update_a2ui`, `save_a2ui`, `list_a2ui` and `recall_a2ui`;
+3. `a2ui_catalog`, only when `a2ui-agui-catalog-detail` is nil.
+
+The definitions in item 2 come from `(a2ui-tools-specs HOST NAMES)`. They are the same names, descriptions and parameter schemas that gptel and MCP get, as `{name, description, parameters}`. `a2ui-agui-tools` (a list of names, default all four) lets a user trim them. They add about 1.8 KB, roughly 450 tokens, per run. `a2ui_await_action` is never declared, because over AG-UI a button press arrives as the next run.
+
+**Whether `a2ui_catalog` is exposed.** It is exposed only when `a2ui-agui-catalog-detail` is nil. With `digest` or `schema`, every run's context already carries the catalog, so the tool would spend its definition on every run to repeat it. With nil, only the catalog ids go out, and the tool is the model's one way to learn the components. Its result is then the digest, or the schemas of the components named, as with other hosts.
+
+**Executed locally.**
+
+- Each agent gets an `a2ui-tools-host` over its own session. `a2ui-tools-host-create` gains a `:session` argument. When it is given, the session's `send-action-fn` and `on-change-fn` are left to AG-UI. `a2ui-tools-host-functions` is not run again either, since the session was announced through `a2ui-agui-session-functions`.
+- `a2ui-agui--outbound` puts error envelopes into `a2ui-tools--errors` while a tool call is collecting them (`(listp a2ui-tools--errors)`), as `a2ui-tools--outbound` does. Otherwise it handles them as today.
+- On `TOOL_CALL_END` for one of these tools:
+  1. The client parses the arguments (empty is `{}`).
+  2. It runs `(a2ui-tools-call HOST NAME ARGS CALLBACK)`, which is synchronous for these tools.
+  3. It appends the result at once as `{"id", "role": "tool", "toolCallId", "content": RESULT}`.
+
+  The tool message follows the assistant message holding the call, as AG-UI requires.
+- The call is marked answered, and its result is kept. If a later `MESSAGES_SNAPSHOT` lacks the result, `a2ui-agui--answer-pending` adds it again before the next run.
+- Arguments that don't parse are answered `{"status": "error", "error": "update_a2ui arguments: ..."}`.
+
+**Results** are the strings other hosts receive:
+
+| Tool | Result |
+| --- | --- |
+| `update_a2ui`, `recall_a2ui` | `{"status": "shown", "surfaceId"}`, or `{"status": "invalid", "surfaceId", "errors": [...], "hint"}` |
+| `save_a2ui` | `{"status": "saved", "name", "file"}` |
+| `list_a2ui` | `{"status": "ok", "uis": [{name, description}...]}` |
+| `a2ui_catalog` | The digest text, or JSON of the named schemas |
+| any, on failure | `{"status": "error", "error": "..."}` |
+
+**Reserved surface ids.** Ids starting with `a2ui-agui-` belong to the client's interrupt and state surfaces. `render_a2ui`, `update_a2ui`, `save_a2ui` and `recall_a2ui` with such an id are answered `{"status": "error", "error": "Surface ids starting a2ui-agui- are reserved for the client"}`.
+
+**When the client starts another run.** After a `RUN_FINISHED` without interrupts, the client starts a follow-up run when either of these holds:
+
+- `list_a2ui` was called in the run, since the model asked for something it needs;
+- an `update_a2ui`, `save_a2ui` or `recall_a2ui` call failed (or a `render_a2ui`, as now), and retries remain under the shared `a2ui-agui-render-retries` count.
+
+Otherwise the client waits for the user, as it does after a render. Rendering, updating, saving and recalling are things the model does for the user, and the user's next action is what moves the thread on.
+
+Recalled surfaces belong to the agent's session, so their buttons start runs like any other surface's. The library directory is the session's directory, the `default-directory` when the agent was connected. The render guide gains: `update_a2ui changes part of a surface; save_a2ui, list_a2ui and recall_a2ui keep named UIs across conversations. They run in Emacs and answer at once.` README's sentence "AG-UI currently exposes only its existing render tool" changes with that story.
+
+#### AG-UI frontend tools: built
+
+Nov 15, 2026. Built as specified above, in `a2ui-agui.el` (`a2ui-agui--tools`, `a2ui-agui--run-tool`) and `a2ui-tools.el` (`a2ui-tools-host-create :session`). Where the spec left a choice open, or the code differs:
+
+- **Host.** The agent struct has a `host` slot, made in `a2ui-agui-create` over the agent's session. The session's directory is the `default-directory` at creation, so that is where the library is found.
+- **Order.** `a2ui-agui--local-tools` gives the names in the spec's order, those of `a2ui-agui-tools` and then `a2ui_catalog` when `a2ui-agui-catalog-detail` is nil. Each definition is `(a2ui-tools-specs HOST (list NAME))`, so `a2ui-tools-specs`' own order (catalog before save) doesn't leak. A call is run in Emacs only when its tool is declared now; any other name is left to the agent.
+- **Guide.** The sentence is appended to the render guide only while `a2ui-agui-tools` is non-nil.
+- **Results.** A call keeps its result as `:result` and is marked `:answered`. `a2ui-agui--answer-pending` answers any ended, unanswered call that has a `:result`, before a render's own answer. A MESSAGES_SNAPSHOT that holds the call but not its answer clears `:answered`, so the result is added again; one that drops the call too leaves it answered, so no orphan result is sent. Arguments that are JSON but not an object are an error too: `{"status": "error", "error": "NAME arguments: arguments must be an object"}`.
+- **Reserved ids.** A `render_a2ui` with a reserved `surfaceId` applies nothing and keeps the error as its `:result`, answered before the next run like any render. Operations in `a2ui_operations` or `messages` arguments are not checked.
+- **Follow-up runs.** The agent's `run-tools` slot lists `(NAME . FAILED)` for the calls run in Emacs during the current run; `a2ui-agui-run` clears it. A result is failed when its status is `invalid` or `error`. After `list_a2ui` the next run starts without counting a retry; after a failure it counts one, shared with renders. The status line reads `[sending errors back to the agent]` (it read `render errors`).
+- **Tests** (`test/a2ui-agui-test.el`): the declared tools per `a2ui-agui-catalog-detail` and `a2ui-agui-tools`, compared with `a2ui-tools-specs`; render, update, save and catalog in one run with their results in the next RunAgentInput; the follow-up after `list_a2ui`; recall into the agent's session; handler errors, unparsable arguments and reserved ids answered as errors, with the retry limit; a reserved render; and a snapshot that drops a result. Validation against the AG-UI 1.0 schema is not added.
+
+### Catalog digest
+
+`scripts/build-emacs-catalog.py` adds both components to `EMACS`, with these schemas and digest lines. The catalog `description` lists them after Sparkline. They add about 170 tokens to the Emacs digest, which becomes about 1,370 tokens, and the README's figure changes with them.
+
+- **Chart:**
+  - `spec` is `{"type": "object", "description": "A Vega-Lite subset: mark or layer, encoding, data.values, filter transforms, title."}`.
+  - `data` is `ref("DynamicValue", ...)`.
+  - `width` and `height` are `ref("DynamicNumber")`.
+  - `title` is `ref("DynamicString")`.
+  - `action` is `ref("Action")`.
+  - `spec` is required.
+- **Diagram:**
+  - `source` is `ref("DynamicString")`.
+  - `language` is `{"type": "string", "enum": ["dot"], "default": "dot"}`.
+  - `width` is `ref("DynamicNumber")`.
+  - `action` is `ref("Action")`.
+  - `source` is required.
+
+```
+Chart: spec:{mark|layer,encoding,data?,transform?,title?} data?:path|[objects] width?:num height?:num title?:str action?:action  (a chart drawn from a Vega-Lite subset: marks bar|line|area|point|rect|rule; channels x y x2 y2 color size tooltip with field, type, aggregate count|sum|mean|min|max, bin, timeUnit, scale{domain,zero,type}, axis/legend{title}; transform: filter by field only; colours come from the theme; bind data to a path for live updates; clicking a mark sends action with context.datum)
+Diagram: source:str language?:dot width?:num action?:action  (a Graphviz graph from dot source, e.g. "digraph{build->test->deploy}": flows, dependencies, state machines; no image, URL or file attributes; clicking a node sends action with context.nodeId)
+```
+
+### Stories
+
+Each story lands with its tests and keeps `eldev test`, `eldev lint` and byte-compilation clean:
+
+1. **Groundwork:**
+   - validators;
+   - `EXTRA` in `a2ui-dispatch-action`;
+   - JSON helpers;
+   - external waits.
+2. **Chart:**
+   - validator unit tests, one per error row;
+   - scene tests for aggregation, bins, `timeUnit`, stacking, layers, downsampling and the mark limit;
+   - theme derivation against fixed light and dark face sets;
+   - hit-testing and keyboard focus;
+   - the throttle on a fake clock;
+   - golden tests of the fallback;
+   - the digest lines.
+3. **Diagram:**
+   - attribute refusal, with tokenizer edge cases (comments, quoted names, `+` joins, HTML labels);
+   - the `dot` command line and environment (no `GV_FILE_PATH`, `SERVER_NAME` set);
+   - map parsing and scaling against a pinned two-node graph;
+   - a fake `dot` for failure, timeout and a missing binary;
+   - late errors in both transports;
+   - live tests skipped when `dot` is absent.
+4. **Schema interrupts:**
+   - the form generated for a schema covering every row of the table;
+   - payload building and submit validation;
+   - the exact resume shapes for submit, cancel, close, approve and reject;
+   - expiry;
+   - cancel-and-send;
+   - waiting, added and removed;
+   - a recorded SSE fixture of an interrupt with a `responseSchema`.
+5. **Shared state:**
+   - viewer components for a sample state;
+   - throttled rebuilds;
+   - the mirror after snapshot, delta and render;
+   - reserved-path refusals for agent and user;
+   - unaffected views not re-rendered.
+6. **Frontend tools:**
+   - `RunAgentInput.tools` per `a2ui-agui-catalog-detail`;
+   - tool results in the history;
+   - the follow-up run rules;
+   - reserved ids;
+   - a RunAgentInput validated against the AG-UI 1.0 schema, as in milestone 3.

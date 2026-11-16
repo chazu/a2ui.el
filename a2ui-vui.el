@@ -1178,24 +1178,38 @@ SCOPE is the item path C renders in."
 (defvar a2ui-vui--extra-views (make-hash-table :test 'eq :weakness 'key)
   "Session -> list of (SURFACE-ID . BUMP-FN) of open modals and inline views.")
 
-(defun a2ui-vui--bump-extra (session surface-id)
+(defun a2ui-vui--bump-extra (session surface-id &optional write)
   "Re-render the modals and inline views of SURFACE-ID in SESSION.
+WRITE is the edit being announced, as in `a2ui-vui--writing'.
 Return non-nil if there were any."
   (let (found)
     (dolist (view (gethash session a2ui-vui--extra-views))
       (when (equal (car view) surface-id)
         (setq found t)
-        (funcall (cdr view) a2ui-vui--writing)))
+        (funcall (cdr view) write)))
     found))
+
+(defun a2ui-vui--change (session surface-id)
+  "Return the write being announced about SURFACE-ID of SESSION, or nil.
+A field edit is `a2ui-vui--writing'.  A write the core confines to
+`a2ui-change-path', such as the AG-UI state mirror, is described the
+same way, with no field: views showing nothing under it are left."
+  (or a2ui-vui--writing
+      (when-let* ((path a2ui-change-path)
+                  (surface (a2ui-session-surface session surface-id)))
+        (list surface (a2ui-vui--canonical path) nil nil nil))))
 
 (defun a2ui-vui--on-change (session surface-id)
   "Re-render the views of SURFACE-ID in SESSION, showing new surfaces.
 A new surface goes to the session's `display-fn' when it has one, and
-to a buffer of its own otherwise."
-  (let ((elsewhere (a2ui-vui--bump-extra session surface-id)))
+to a buffer of its own otherwise.  A write confined to
+`a2ui-change-path' shows no surface that is not shown already."
+  (let* ((write (a2ui-vui--change session surface-id))
+         (elsewhere (a2ui-vui--bump-extra session surface-id write)))
     (if-let* ((view (a2ui-vui--view session surface-id)))
-        (funcall (cdr view) a2ui-vui--writing)
-      (when (and a2ui-vui-auto-show (not elsewhere) (a2ui-session-surface session surface-id))
+        (funcall (cdr view) write)
+      (when (and a2ui-vui-auto-show (not elsewhere) (not a2ui-change-path)
+                 (a2ui-session-surface session surface-id))
         (if-let* ((display (a2ui-session-display-fn session)))
             (funcall display surface-id)
           (a2ui-show-surface session surface-id))))))

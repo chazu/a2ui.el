@@ -263,6 +263,459 @@
   (should (eq (a2ui-emacs--file-mode "a.py") 'python-mode))
   (should-not (a2ui-emacs--file-mode "a.unknown-extension")))
 
+;;;; Chart
+
+(defconst a2ui-emacs-test--chart
+  "[{\"id\":\"root\",\"component\":\"Chart\",\"data\":{\"path\":\"/rows\"},\"spec\":{\"mark\":\"point\",\"encoding\":{\"x\":{\"field\":\"a\",\"type\":\"quantitative\"},\"y\":{\"field\":\"b\",\"type\":\"quantitative\"},\"color\":{\"field\":\"pod\",\"type\":\"nominal\"}}},\"action\":{\"event\":{\"name\":\"inspect\",\"context\":{\"service\":{\"path\":\"/service\"}}}}}]"
+  "Components of a surface with one Chart of points bound to /rows.")
+
+(defconst a2ui-emacs-test--chart-data
+  "{\"service\":\"search\",\"rows\":[{\"a\":1,\"b\":10,\"pod\":\"x\"},{\"a\":2,\"b\":20,\"pod\":\"x\"},{\"a\":3,\"b\":15,\"pod\":\"y\"}]}"
+  "The data model of `a2ui-emacs-test--chart'.")
+
+(defmacro a2ui-emacs-test--with-chart (spec &rest body)
+  "Run BODY with the test Chart shown, in a frame that shows SVG.
+SPEC is (SESSION BUFFER SURFACE); see `a2ui-vui-test--with-surface'."
+  (declare (indent 1))
+  `(cl-letf (((symbol-function 'a2ui-emacs-chart-graphical-p) #'always)
+             ;; Redraw on every change; the throttle has its own test.
+             (a2ui-chart-max-redraws-per-second 1e9))
+     (a2ui-vui-test--with-surface (,(nth 0 spec) ,(nth 1 spec)
+                                   (a2ui-vui-test--surface-messages
+                                    a2ui-emacs-test--chart a2ui-emacs-test--chart-data a2ui-emacs-catalog-id))
+       (let ((,(nth 2 spec) (a2ui-session-surface ,(nth 0 spec) "s")))
+         ,@body))))
+
+(defun a2ui-emacs-test--chart-scene (surface)
+  "Return the scene SURFACE's Chart \"root\" shows."
+  (plist-get (a2ui-emacs--chart-result (a2ui-emacs--chart-state surface "root@")) :scene))
+
+(ert-deftest a2ui-emacs-chart-validation-is-reported ()
+  ;; Through the tools, as an agent sees it: the render is refused and
+  ;; every spec error comes back with its path.
+  (let* ((a2ui-tools-host-functions nil)
+         (host (a2ui-tools-host-create :name "test"))
+         (result nil))
+    (a2ui-tools-call host "render_a2ui"
+                     (a2ui-json-parse "{\"surfaceId\":\"c\",\"components\":[{\"id\":\"root\",\"component\":\"Chart\",\"spec\":{\"mark\":\"arc\",\"encoding\":{\"x\":{\"field\":\"a\",\"aggregate\":\"median\"}},\"facet\":{}}}]}")
+                     (lambda (r) (setq result (a2ui-json-parse r))))
+    (should (equal (gethash "status" result) "invalid"))
+    (let ((errors (append (gethash "errors" result) nil)))
+      (should (seq-find (lambda (e) (string-match-p "/components/0/spec/facet: Chart spec key \"facet\" is not supported" e))
+                        errors))
+      (should (seq-find (lambda (e) (string-match-p "/components/0/spec/mark: Mark \"arc\" is not supported" e)) errors))
+      (should (seq-find (lambda (e) (string-match-p "/components/0/spec/encoding/x/aggregate: aggregate \"median\"" e))
+                        errors)))
+    (should-not (a2ui-surface-component (a2ui-session-surface (a2ui-tools-host-session host) "c") "root"))
+    ;; Literal rows are checked on arrival too.
+    (a2ui-tools-call host "render_a2ui"
+                     (a2ui-json-parse "{\"surfaceId\":\"c\",\"components\":[{\"id\":\"root\",\"component\":\"Chart\",\"data\":[{\"a\":1},3],\"spec\":{\"mark\":\"point\",\"encoding\":{\"x\":{\"field\":\"a\",\"type\":\"quantitative\"},\"y\":{\"field\":\"a\",\"type\":\"quantitative\"}}}}]}")
+                     (lambda (r) (setq result (a2ui-json-parse r))))
+    (should (equal (gethash "status" result) "invalid"))
+    (should (string-match-p "/components/0/data: Chart data rows must be objects; row 1 is a number"
+                            (aref (gethash "errors" result) 0)))))
+
+(ert-deftest a2ui-emacs-chart-bound-data-errors ()
+  ;; Errors in bound data are found when they come, and reported once.
+  (a2ui-vui-test--with-surface (session buffer (a2ui-vui-test--surface-messages
+                                                a2ui-emacs-test--chart "{\"rows\":\"nope\"}" a2ui-emacs-catalog-id))
+    (should (string-search "Chart data must be an array of row objects" (a2ui-vui-test--text buffer)))
+    (let ((surface (a2ui-session-surface session "s")))
+      (a2ui-set surface "/rows" (a2ui-json-parse "[{\"a\":1,\"b\":2,\"pod\":\"x\"},7]"))
+      (a2ui-vui-test--settle buffer)
+      (a2ui-vui-test--settle buffer))
+    (should (string-search "row 1 is a number" (a2ui-vui-test--text buffer)))
+    (should (equal (mapcar (lambda (e) (list (gethash "path" e) (gethash "message" e))) (a2ui-vui-test--errors))
+                   '(("/components/root/data" "Chart data must be an array of row objects")
+                     ("/components/root/data" "Chart data rows must be objects; row 1 is a number"))))))
+
+(ert-deftest a2ui-emacs-chart-redraw-is-throttled ()
+  (let* ((clock 100.0)
+         (a2ui-chart--now (lambda () clock))
+         (a2ui-chart-max-redraws-per-second 4)
+         (a2ui-chart-fallback-rows 100)
+         (a2ui-emacs--chart-builds 0)
+         (timers nil))
+    (cl-letf (((symbol-function 'a2ui-emacs--chart-schedule)
+               (lambda (seconds fn) (push (cons seconds fn) timers) 'timer)))
+      (a2ui-vui-test--with-surface (session buffer (a2ui-vui-test--surface-messages
+                                                    a2ui-emacs-test--chart a2ui-emacs-test--chart-data
+                                                    a2ui-emacs-catalog-id))
+        (let ((surface (a2ui-session-surface session "s"))
+              (builds a2ui-emacs--chart-builds))
+          (should (string-match-p "^3 +15 +y$" (a2ui-vui-test--text buffer)))
+          ;; Rendering again with the same data reuses what was drawn.
+          (a2ui-vui-refresh surface)
+          (a2ui-vui-test--settle buffer)
+          (should (= a2ui-emacs--chart-builds builds))
+          ;; A burst of appends within the interval draws nothing new and
+          ;; leaves one timer, however many renders it causes.
+          (dotimes (i 50)
+            (a2ui-apply-message
+             session (format "{\"version\":\"v0.9\",\"updateDataModel\":{\"surfaceId\":\"s\",\"path\":\"/rows/%d\",\"value\":{\"a\":%d,\"b\":%d,\"pod\":\"z\"}}}"
+                             (+ 3 i) (+ 4 i) i))
+            (a2ui-vui-test--settle buffer))
+          (should (= a2ui-emacs--chart-builds builds))
+          (should (= (length timers) 1))
+          (should (< (abs (- (caar timers) 0.25)) 1e-9))
+          (should-not (string-match-p "^53 +49 +z$" (a2ui-vui-test--text buffer)))
+          ;; When the interval is up the timer draws the last update.
+          (setq clock 100.3)
+          (funcall (cdar timers))
+          (a2ui-vui-test--settle buffer)
+          (should (= a2ui-emacs--chart-builds (1+ builds)))
+          (should (string-match-p "^53 +49 +z$" (a2ui-vui-test--text buffer)))
+          ;; Past the interval, a change is drawn at once.
+          (setq clock 101.0)
+          (a2ui-set surface "/rows/0/b" 11)
+          (a2ui-vui-test--settle buffer)
+          (should (= a2ui-emacs--chart-builds (+ 2 builds)))
+          (should (= (length timers) 1)))))))
+
+(ert-deftest a2ui-emacs-chart-other-edits-do-not-redraw ()
+  ;; The chart reads its data through the data model, so a write
+  ;; elsewhere leaves its input, and its image, as they were.
+  (let ((a2ui-emacs--chart-builds 0))
+    (a2ui-emacs-test--with-chart (session buffer surface)
+      (let ((builds a2ui-emacs--chart-builds))
+        (a2ui-set surface "/service" "billing")
+        (a2ui-vui-test--settle buffer)
+        (should (= a2ui-emacs--chart-builds builds))))))
+
+(ert-deftest a2ui-emacs-chart-image-and-click ()
+  (a2ui-emacs-test--with-chart (session buffer surface)
+    (should (vui-goto-key "root@"))
+    (let* ((image (get-text-property (point) 'display))
+           (scene (a2ui-emacs-test--chart-scene surface))
+           (spots (plist-get scene :hotspots))
+           (spot (nth 2 spots))
+           (map (get-text-property (point) 'keymap)))
+      (should (eq (car-safe image) 'image))
+      (should (eq (plist-get (cdr image) :type) 'svg))
+      (should (equal (plist-get (cdr image) :scale) 1))
+      (should-not (plist-get (cdr image) :width))
+      (should (= (length (plist-get (cdr image) :map)) 3))
+      (should (eq (nth 1 (car (plist-get (cdr image) :map))) 'a2ui-chart))
+      ;; A click on a mark hit-tests the image and sends the datum.
+      (let ((event `(mouse-1 (,(selected-window) ,(point) (0 . 0) 0 nil ,(point) (0 . 0) nil
+                              (,(plist-get spot :x) . ,(plist-get spot :y)) (10 . 10)))))
+        (funcall (lookup-key map [a2ui-chart mouse-1]) event)
+        ;; A click between marks does nothing.
+        (funcall (lookup-key map [mouse-1])
+                 `(mouse-1 (,(selected-window) ,(point) (0 . 0) 0 nil ,(point) (0 . 0) nil (0 . 0) (10 . 10)))))
+      (let ((actions (a2ui-vui-test--actions)))
+        (should (= (length actions) 1))
+        (let ((context (gethash "context" (car actions))))
+          (should (equal (gethash "name" (car actions)) "inspect"))
+          (should (equal (gethash "service" context) "search"))
+          (should (equal (a2ui-json-encode (gethash "datum" context)) "{\"a\":3,\"b\":15,\"pod\":\"y\"}"))))
+      ;; The clicked datum is focused and outlined.
+      (should (eql (a2ui-vui-local surface "root@/focus" nil) 2)))))
+
+(ert-deftest a2ui-emacs-chart-keyboard ()
+  (a2ui-emacs-test--with-chart (session buffer surface)
+    (cl-flet ((key (k)
+                (a2ui-vui-test--settle buffer)
+                (should (vui-goto-key "root@"))
+                (let ((messages nil))
+                  (cl-letf (((symbol-function 'message)
+                             (lambda (fmt &rest args) (push (apply #'format-message fmt args) messages))))
+                    (call-interactively (lookup-key (get-text-property (point) 'keymap) (kbd k))))
+                  (car messages)))
+              (focus () (a2ui-vui-local surface "root@/focus" nil)))
+      ;; RET with nothing focused focuses the first datum and sends nothing.
+      (a2ui-vui-test--press "root@")
+      (should (eql (focus) 0))
+      (should-not (a2ui-vui-test--actions))
+      (should (equal (key "n") "a: 2, b: 20, pod: x"))
+      (should (eql (focus) 1))
+      ;; Down goes to the nearest datum in the next series.
+      (key "<down>")
+      (should (eql (focus) 2))
+      (key "<up>")
+      (should (eql (focus) 1))
+      (key "<end>")
+      (should (eql (focus) 2))
+      (key "<right>")
+      (should (eql (focus) 2))
+      (key "<home>")
+      (should (eql (focus) 0))
+      (should (equal (key "?") "a: 1, b: 10, pod: x"))
+      (a2ui-vui-test--settle buffer)
+      (a2ui-vui-test--press "root@")
+      (should (equal (a2ui-json-encode (gethash "datum" (gethash "context" (car (a2ui-vui-test--actions)))))
+                     "{\"a\":1,\"b\":10,\"pod\":\"x\"}"))
+      ;; Focus past the end of new data is cleared.
+      (key "<end>")
+      (a2ui-set surface "/rows" (a2ui-json-parse "[{\"a\":1,\"b\":10,\"pod\":\"x\"}]"))
+      (a2ui-vui-test--settle buffer)
+      (should-not (focus)))))
+
+(ert-deftest a2ui-emacs-chart-hit ()
+  (let ((spots (list (list :shape '(rect (0 . 0) . (10 . 10)))
+                     (list :shape '(circle (8 . 8) . 3)))))
+    (should (= (a2ui-chart-hit spots 2 2) 0))
+    ;; The later hotspot is on top.
+    (should (= (a2ui-chart-hit spots 8 9) 1))
+    (should-not (a2ui-chart-hit spots 20 20))))
+
+(ert-deftest a2ui-emacs-chart-fallback ()
+  ;; A frame that cannot show SVG gets a table, and a sparkline for one
+  ;; uncoloured line.
+  (dolist (stubs (list (list #'ignore #'always) (list #'always #'ignore)))
+    (cl-letf (((symbol-function 'display-images-p) (car stubs))
+              ((symbol-function 'image-type-available-p) (cadr stubs)))
+      (should-not (a2ui-emacs-chart-graphical-p))
+      (a2ui-vui-test--with-surface (session buffer (a2ui-vui-test--catalog "Chart"))
+        (let ((text (a2ui-vui-test--text buffer)))
+          (should (string-search "p95 latency\nms ▁▁▁▅█\nMinute ms\n1      120" text))
+          (should-not (get-text-property (point-min) 'display)))
+        ;; A row's first cell sends the action with the row's datum.
+        (a2ui-vui-test--press "builds@/row/4")
+        (let ((context (gethash "context" (car (a2ui-vui-test--actions)))))
+          (should (equal (gethash "view" context) "builds"))
+          (should (equal (a2ui-json-encode (gethash "datum" context))
+                         "{\"stage\":\"deploy\",\"status\":\"ok\",\"sum_n\":5}"))))))
+  ;; Past `a2ui-chart-fallback-rows' the rest are counted.
+  (let ((a2ui-chart-fallback-rows 2))
+    (a2ui-vui-test--with-surface (session buffer (a2ui-vui-test--surface-messages
+                                                  a2ui-emacs-test--chart a2ui-emacs-test--chart-data
+                                                  a2ui-emacs-catalog-id))
+      (should (string-search "… and 1 more rows" (a2ui-vui-test--text buffer))))))
+
+(ert-deftest a2ui-emacs-chart-resize ()
+  ;; A chart as wide as its window is drawn again when the width changes.
+  (let ((refreshed nil))
+    (with-temp-buffer
+      (cl-letf (((symbol-function 'a2ui-vui-refresh) (lambda (s) (push s refreshed))))
+        (a2ui-emacs--chart-watch-width 'surface)
+        (should (memq #'a2ui-emacs--chart-resized window-size-change-functions))
+        (setq a2ui-emacs--chart-window-width -1)
+        (a2ui-emacs--chart-resized (selected-window))
+        (should (equal refreshed '(surface)))
+        ;; A change of height alone leaves the charts alone.
+        (a2ui-emacs--chart-resized (selected-window))
+        (should (equal refreshed '(surface)))))))
+
+;;;; Diagram
+
+(defconst a2ui-emacs-test--diagram-svg
+  "<svg width=\"62pt\" height=\"116pt\"\n viewBox=\"0.00 0.00 62.00 116.00\" xmlns=\"http://www.w3.org/2000/svg\">\n<g/>\n</svg>\n"
+  "The SVG of the canned two-node diagram.")
+
+(defconst a2ui-emacs-test--diagram-map
+  "<map id=\"%1\" name=\"%1\">\n<area shape=\"rect\" id=\"node1\" href=\"build\" title=\"Build it\" alt=\"\" coords=\"0,0,62,36\"/>\n<area shape=\"rect\" id=\"node2\" href=\"test\" title=\"test\" alt=\"\" coords=\"0,80,62,116\"/>\n</map>\n"
+  "The image map of the canned two-node diagram.")
+
+(defun a2ui-emacs-test--diagram-components (source &optional extra)
+  "Return components of a surface with one Diagram of SOURCE (JSON).
+EXTRA, JSON text, is added to the Diagram's props."
+  (format "[{\"id\":\"root\",\"component\":\"Diagram\",\"source\":%s,\"action\":{\"event\":{\"name\":\"open\",\"context\":{\"view\":\"pipeline\"}}}%s}]"
+          source (if extra (concat "," extra) "")))
+
+(defmacro a2ui-emacs-test--with-diagram (spec &rest body)
+  "Run BODY with a fresh diagram cache holding the canned drawing.
+SPEC is (SOURCE): the canned drawing is SOURCE drawn with the current
+theme.  dot is never run: `a2ui-diagram--start' fails the test."
+  (declare (indent 1))
+  `(let ((a2ui-diagram--cache (make-hash-table :test 'equal))
+         (a2ui-diagram--lru nil)
+         (a2ui-diagram--jobs (make-hash-table :test 'equal))
+         (a2ui-diagram--queue nil)
+         (a2ui-diagram--running 0)
+         (a2ui-diagram-runs 0)
+         (a2ui-emacs--diagram-images (make-hash-table :test 'equal)))
+     (cl-letf (((symbol-function 'a2ui-diagram-program) (lambda () "/fake/dot"))
+               ((symbol-function 'a2ui-diagram--start)
+                (lambda (&rest _) (ert-fail "dot must not run"))))
+       (when ,(car spec)
+         (a2ui-diagram--remember (a2ui-diagram-key ,(car spec) (a2ui-emacs--diagram-args))
+                                 (list :svg a2ui-emacs-test--diagram-svg :width 62.0 :height 116.0
+                                       :areas (a2ui-diagram-parse-map a2ui-emacs-test--diagram-map))))
+       ,@body)))
+
+(defun a2ui-emacs-test--area-point (area)
+  "Return (X . Y) inside the image map AREA, a rect."
+  (pcase-let ((`((rect (,x0 . ,y0) . (,x1 . ,y1)) . ,_) area))
+    (cons (/ (+ x0 x1) 2) (/ (+ y0 y1) 2))))
+
+(ert-deftest a2ui-emacs-diagram-validation ()
+  ;; A literal source is checked when it arrives: a local file read by
+  ;; an attribute is refused before dot could run.
+  (a2ui-emacs-test--with-diagram (nil)
+    (let* ((a2ui-tools-host-functions nil)
+           (host (a2ui-tools-host-create :name "test"))
+           (result nil))
+      (a2ui-tools-call host "render_a2ui"
+                       (a2ui-json-parse "{\"surfaceId\":\"d\",\"components\":[{\"id\":\"root\",\"component\":\"Diagram\",\"language\":\"d2\",\"source\":\"digraph {\\n a [image=\\\"/etc/passwd\\\"]; b [shape=epsf, shapefile=\\\"/etc/hosts\\\"] }\"}]}")
+                       (lambda (r) (setq result (a2ui-json-parse r))))
+      (should (equal (gethash "status" result) "invalid"))
+      (should (equal (append (gethash "errors" result) nil)
+                     '("VALIDATION_FAILED /components/0/language: language \"d2\" is not supported yet; use \"dot\" (Graphviz)"
+                       "VALIDATION_FAILED /components/0/source: line 2: Graphviz attribute \"image\" is not allowed: it reads files; draw with labels, shapes and colours instead"
+                       "VALIDATION_FAILED /components/0/source: line 2: Graphviz shape \"epsf\" is not allowed: it reads a file"
+                       "VALIDATION_FAILED /components/0/source: line 2: Graphviz attribute \"shapefile\" is not allowed: it reads files; draw with labels, shapes and colours instead")))
+      (should-not (a2ui-surface-component (a2ui-session-surface (a2ui-tools-host-session host) "d") "root"))
+      (should (= a2ui-diagram-runs 0)))))
+
+(ert-deftest a2ui-emacs-diagram-bound-source-refused ()
+  ;; A bound source is checked when it is drawn, and dot never sees it.
+  (a2ui-emacs-test--with-diagram (nil)
+    (a2ui-vui-test--with-surface (session buffer (a2ui-vui-test--surface-messages
+                                                  (a2ui-emacs-test--diagram-components "{\"path\":\"/g\"}")
+                                                  "{\"g\":\"digraph { a [label=\\\"image\\\", image=\\\"/etc/passwd\\\"] }\"}"
+                                                  a2ui-emacs-catalog-id))
+      (let ((text (a2ui-vui-test--text buffer)))
+        (should (string-search "line 1: Graphviz attribute \"image\" is not allowed: it reads files" text))
+        (should (string-search "digraph { a [label=\"image\", image=\"/etc/passwd\"] }" text)))
+      (should (equal (mapcar (lambda (e) (gethash "path" e)) (a2ui-vui-test--errors))
+                     '("/components/root/source")))
+      (should (= a2ui-diagram-runs 0)))))
+
+(ert-deftest a2ui-emacs-diagram-image-and-click ()
+  (a2ui-emacs-test--with-diagram ("digraph { build -> test }")
+    (cl-letf (((symbol-function 'a2ui-emacs-chart-graphical-p) #'always))
+      (a2ui-vui-test--with-surface (session buffer (a2ui-vui-test--surface-messages
+                                                    (a2ui-emacs-test--diagram-components
+                                                     "\"digraph { build -> test }\"" "\"width\":124")
+                                                    nil a2ui-emacs-catalog-id))
+        (let ((surface (a2ui-session-surface session "s")))
+          (should (vui-goto-key "root@"))
+          (let* ((image (get-text-property (point) 'display))
+                 (props (cdr image))
+                 (map (plist-get props :map))
+                 (keymap (get-text-property (point) 'keymap))
+                 (scale (image-compute-scaling-factor image-scaling-factor)))
+            (should (eq (plist-get props :type) 'svg))
+            (should (equal (plist-get props :scale) 1))
+            (should (equal (plist-get props :original-map) map))
+            (should (= (length map) 2))
+            (should (equal (cdr (car map)) '(a2ui-diagram (help-echo "Build it" pointer hand))))
+            ;; 124 pixels wide: the map is scaled from the viewBox's 62.
+            (should (equal (car (nth 1 map))
+                           (a2ui-diagram-scale-shape '(rect (0 . 80) . (62 . 116)) (/ (round (* 124 scale)) 62.0))))
+            (should (string-search (format "width=\"%d\"" (round (* 124 scale))) (plist-get props :data)))
+            ;; A click on a node sends its id.
+            (let ((xy (a2ui-emacs-test--area-point (nth 1 map))))
+              (funcall (lookup-key keymap [a2ui-diagram mouse-1])
+                       `(mouse-1 (,(selected-window) ,(point) (0 . 0) 0 nil ,(point) (0 . 0) nil ,xy (10 . 10)))))
+            ;; A click between nodes does nothing.
+            (funcall (lookup-key keymap [mouse-1])
+                     `(mouse-1 (,(selected-window) ,(point) (0 . 0) 0 nil ,(point) (0 . 0) nil (1 . 1000) (10 . 10))))
+            (let ((actions (a2ui-vui-test--actions)))
+              (should (= (length actions) 1))
+              (should (equal (gethash "name" (car actions)) "open"))
+              (should (equal (a2ui-json-encode (gethash "context" (car actions)))
+                             "{\"view\":\"pipeline\",\"nodeId\":\"test\"}")))
+            (should (eql (a2ui-vui-local surface "root@/focus" nil) 1))
+            ;; The focused node is outlined.
+            (a2ui-vui-test--settle buffer)
+            (should (vui-goto-key "root@"))
+            (should (string-search "<polygon fill=\"none\" stroke="
+                                   (plist-get (cdr (get-text-property (point) 'display)) :data)))))))))
+
+(ert-deftest a2ui-emacs-diagram-keyboard ()
+  (a2ui-emacs-test--with-diagram ("digraph { build -> test }")
+    (cl-letf (((symbol-function 'a2ui-emacs-chart-graphical-p) #'always))
+      (a2ui-vui-test--with-surface (session buffer (a2ui-vui-test--surface-messages
+                                                    (a2ui-emacs-test--diagram-components "\"digraph { build -> test }\"")
+                                                    nil a2ui-emacs-catalog-id))
+        (let ((surface (a2ui-session-surface session "s")))
+          (cl-flet ((key (k)
+                      (a2ui-vui-test--settle buffer)
+                      (should (vui-goto-key "root@"))
+                      (let ((messages nil))
+                        (cl-letf (((symbol-function 'message)
+                                   (lambda (fmt &rest args) (push (apply #'format-message fmt args) messages))))
+                          (call-interactively (lookup-key (get-text-property (point) 'keymap) (kbd k))))
+                        (car messages)))
+                    (focus () (a2ui-vui-local surface "root@/focus" nil)))
+            ;; RET with nothing focused focuses the first node.
+            (a2ui-vui-test--press "root@")
+            (should (eql (focus) 0))
+            (should-not (a2ui-vui-test--actions))
+            (should (equal (key "n") "test"))
+            (should (eql (focus) 1))
+            (key "<right>")
+            (should (eql (focus) 1))
+            (should (equal (key "p") "Build it"))
+            (key "<left>")
+            (should (eql (focus) 0))
+            (a2ui-vui-test--settle buffer)
+            (a2ui-vui-test--press "root@")
+            (should (equal (gethash "nodeId" (gethash "context" (car (a2ui-vui-test--actions))))
+                           "build"))))))))
+
+(ert-deftest a2ui-emacs-diagram-fallback ()
+  ;; Without SVG: the source as Code, then a button per node.
+  (a2ui-emacs-test--with-diagram ("digraph { build -> test }")
+    (cl-letf (((symbol-function 'a2ui-emacs-chart-graphical-p) #'ignore))
+      (a2ui-vui-test--with-surface (session buffer (a2ui-vui-test--surface-messages
+                                                    (a2ui-emacs-test--diagram-components "\"digraph { build -> test }\"")
+                                                    nil a2ui-emacs-catalog-id))
+        (should (string-search "digraph { build -> test }\nNodes:\nbuild\ntest" (a2ui-vui-test--text buffer)))
+        (should-not (get-text-property (point-min) 'display))
+        (a2ui-vui-test--press "root@/node/1")
+        (should (equal (gethash "nodeId" (gethash "context" (car (a2ui-vui-test--actions)))) "test"))
+        (should-not (a2ui-vui-test--errors)))))
+  ;; Without an action the nodes are plain names; while dot runs, the
+  ;; source shows with a note.
+  (a2ui-emacs-test--with-diagram (nil)
+    (cl-letf (((symbol-function 'a2ui-emacs-chart-graphical-p) #'ignore)
+              ((symbol-function 'a2ui-diagram--start) #'ignore))
+      (a2ui-vui-test--with-surface (session buffer (a2ui-vui-test--surface-messages
+                                                    "[{\"id\":\"root\",\"component\":\"Diagram\",\"source\":\"digraph { x }\"}]"
+                                                    nil a2ui-emacs-catalog-id))
+        (should (string-search "digraph { x }\nDrawing diagram…" (a2ui-vui-test--text buffer)))))))
+
+(ert-deftest a2ui-emacs-diagram-missing-dot ()
+  (let ((a2ui-diagram--found nil)
+        (a2ui-diagram-dot-program "a2ui-no-such-dot-program"))
+    (a2ui-vui-test--with-surface (session buffer (a2ui-vui-test--surface-messages
+                                                  (a2ui-emacs-test--diagram-components "\"digraph { a -> b }\"")
+                                                  nil a2ui-emacs-catalog-id))
+      (should (string-search (concat a2ui-diagram-missing-text "\ndigraph { a -> b }")
+                             (a2ui-vui-test--text buffer)))
+      (should (a2ui-emacs-test--face-at "Graphviz" 'a2ui-error))
+      (should (equal (mapcar (lambda (e) (list (gethash "path" e) (gethash "message" e))) (a2ui-vui-test--errors))
+                     (list (list "/components/root/source" a2ui-diagram-missing-message)))))))
+
+(ert-deftest a2ui-emacs-diagram-dot-fails-late ()
+  ;; dot fails after the render: the error shows in place and goes to
+  ;; the agent once; the same Diagram sent again reports it again.
+  (let* ((script (make-temp-file "a2ui-fake-dot-" nil ".sh"
+                                 "#!/bin/sh\necho 'Error: syntax error in line 1 near }' >&2\nexit 1\n"))
+         (a2ui-diagram-dot-program script)
+         (a2ui-diagram--found nil)
+         (a2ui-diagram--cache (make-hash-table :test 'equal))
+         (a2ui-diagram--lru nil)
+         (a2ui-diagram--jobs (make-hash-table :test 'equal))
+         (a2ui-diagram--queue nil)
+         (a2ui-diagram--running 0)
+         (components (a2ui-emacs-test--diagram-components "\"digraph { a -> }\"")))
+    (set-file-modes script #o755)
+    (unwind-protect
+        (a2ui-vui-test--with-surface (session buffer (a2ui-vui-test--surface-messages
+                                                      components nil a2ui-emacs-catalog-id))
+          (let ((deadline (+ (float-time) 10)))
+            (while (and (> (hash-table-count a2ui-diagram--jobs) 0) (< (float-time) deadline))
+              (accept-process-output nil 0.02)))
+          (a2ui-vui-test--settle buffer)
+          (should (string-search "dot failed:\nError: syntax error in line 1 near }\ndigraph { a -> }"
+                                 (a2ui-vui-test--text buffer)))
+          (let ((expected '(("/components/root/source" "dot failed: Error: syntax error in line 1 near }")))
+                (errors (lambda () (mapcar (lambda (e) (list (gethash "path" e) (gethash "message" e)))
+                                           (a2ui-vui-test--errors)))))
+            (should (equal (funcall errors) expected))
+            (a2ui-surface-refresh)
+            (a2ui-vui-test--settle buffer)
+            (should (equal (funcall errors) expected))
+            (a2ui-apply-message session (format "{\"version\":\"v0.9\",\"updateComponents\":{\"surfaceId\":\"s\",\"components\":%s}}"
+                                                components))
+            (a2ui-vui-test--settle buffer)
+            (should (equal (funcall errors) (append expected expected)))))
+      (delete-file script))))
+
 ;;;; Catalog
 
 (ert-deftest a2ui-emacs-catalog-is-a-superset ()
@@ -290,6 +743,19 @@
     (should (string-match-p "^Tabs: tabs:\\[{title:str child:id}]  (only the selected" emacs))
     (should (string-match-p "^Modal: trigger:id content:id  (" emacs))
     (should (string-match-p "^Functions: required(value:any)" emacs))
+    (should (string-match-p (concat "^" (regexp-quote "Chart: spec:{mark|layer,encoding,data?,transform?,title?} data?:path|[objects] ")) emacs))
+    (should (string-match-p "clicking a mark sends action with context.datum)$" emacs))
+    (should (string-match-p "Sparkline, Chart and Diagram" emacs))
+    (should (string-match-p (concat "^" (regexp-quote "Diagram: source:str language?:dot width?:num action?:action  (a Graphviz graph")) emacs))
+    (should (string-match-p "clicking a node sends action with context.nodeId)$" emacs))
+    (let ((diagram (gethash "Diagram" (gethash "components" (a2ui-catalog-schema (a2ui-catalog 'emacs))))))
+      (should diagram)
+      (should (equal (gethash "required" (car (last (append (gethash "allOf" diagram) nil))))
+                     ["component" "source"])))
+    (let ((chart (gethash "Chart" (gethash "components" (a2ui-catalog-schema (a2ui-catalog 'emacs))))))
+      (should chart)
+      (should (equal (gethash "required" (car (last (append (gethash "allOf" chart) nil))))
+                     ["component" "spec"])))
     ;; A digest is several times smaller than the schema it describes.
     (dolist (c '(basic emacs))
       (should (< (* 5 (length (a2ui-catalog-digest (a2ui-catalog c))))

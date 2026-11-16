@@ -71,6 +71,19 @@ This is a2ui.el's own release form:
 
 The form is also saved, with its data cleared, as [`.a2ui/release.json`](../.a2ui/release.json). An agent working in this repository finds it with `list_a2ui`. Ask it to *"bring back the release checklist"*, and it recalls the form and fills it in from `git log`, as the GIF shows. Passing `data` to `recall_a2ui` does both in one call. `scripts/save-release-ui.el` rebuilds the saved file from the example.
 
+## A live chart
+
+```elisp
+(load "/path/to/a2ui.el/examples/live-chart.el")
+M-x a2ui-example-live-chart
+```
+
+A scripted agent runs a simulated load test against three pods and charts it as it goes. It sends its components once: a Chart of p95 latency by pod, with the latency objective drawn as a rule, and a bar Chart of errors summed by pod. Both are bound to the data model. After that it only appends rows, one `updateDataModel` per pod twice a second, and the charts redraw as the data arrives. However fast the rows come, a chart redraws at most `a2ui-chart-max-redraws-per-second` times a second, and always ends on the latest data. Partway through, pod-b's cache fills and its latency climbs past the objective.
+
+Click a point, or move to it with `n` and `p` (`<up>` and `<down>` change pod) and press RET. The chart sends `inspect` with that point's row as `context.datum`, and the agent answers below the chart. In a terminal, where SVG can't show, each chart is a table (with a sparkline for a single line), and RET on a row's first cell does the same.
+
+There is no GIF: the recorder runs in batch Emacs, which draws the text form.
+
 ## A code review
 
 ![An agent's review surface: a blocked Merge, a folded section, a picker, then the action sent](../docs/demo.gif)
@@ -86,6 +99,20 @@ A review surface built from the Emacs catalog's Section, Table, Diff, Code, Pick
 ## Agents
 
 `agents/` has AG-UI test agents and the `drive-*.el` scripts that play the user against live agents. See [Connecting an agent](../README.md#connecting-an-agent).
+
+### A chart that follows the agent's state
+
+```sh
+uv run examples/agents/state_agent.py          # http://127.0.0.1:8771/
+```
+
+```
+M-x a2ui-agui-connect RET http://127.0.0.1:8771/ RET
+M-x a2ui-agui-send RET watch the load test RET
+M-x a2ui-agui-show-state
+```
+
+A scripted AG-UI agent draws one surface: a Chart of p95 latency by pod and a Table of pods, both bound under `/agui/state`, where the client mirrors the agent's shared state. It never sends a data update. It sends a `STATE_SNAPSHOT`, then a `STATE_DELTA` every half second that appends a sample per pod to `/latency` and replaces the pods' rows, and the chart and the table follow. Halfway through, pod-b's latency climbs past the objective. `a2ui-agui-show-state` shows the raw state as it streams. `examples/agents/drive-state.el` plays it in batch Emacs.
 
 ## Recording the GIFs
 

@@ -342,6 +342,43 @@
     (should (equal (gethash "fixed" context) "x"))
     (should (eq (car (car (a2ui-test--sent (a2ui-surface-session s)))) msg))))
 
+(ert-deftest a2ui-core-dispatch-extra ()
+  ;; EXTRA is merged after resolution: its keys win and it stays data.
+  (let* ((s (a2ui-test--surface nil "{\"env\":\"prod\"}"))
+         (button (a2ui-test--json "{\"id\":\"c\",\"action\":{\"event\":{\"name\":\"pick\",\"context\":{\"env\":{\"path\":\"/env\"},\"datum\":\"mine\"}}}}"))
+         (extra (a2ui-obj "datum" (a2ui-test--json "{\"path\":\"/env\",\"n\":1}")))
+         (context (gethash "context" (gethash "action" (a2ui-dispatch-action s button nil extra)))))
+    (should (equal (gethash "env" context) "prod"))
+    (should (equal (a2ui-json-encode (gethash "datum" context)) "{\"path\":\"/env\",\"n\":1}"))))
+
+(ert-deftest a2ui-core-define-validator ()
+  (let ((validators (a2ui-catalog-validators (a2ui-catalog 'basic))))
+    (unwind-protect
+        (progn
+          (a2ui-define-validator basic "Text" (component path)
+            (unless (stringp (gethash "text" component))
+              (list (cons (concat path "/text") "This test wants literal text"))))
+          (let* ((s (a2ui-test--surface "[{\"id\":\"a\",\"component\":\"Text\",\"text\":\"ok\"},{\"id\":\"b\",\"component\":\"Text\",\"text\":{\"path\":\"/t\"}}]"))
+                 (errors (a2ui-test--errors (a2ui-surface-session s))))
+            ;; A component with errors is not stored.
+            (should (a2ui-surface-component s "a"))
+            (should-not (a2ui-surface-component s "b"))
+            (should (equal (mapcar (lambda (e) (list (gethash "path" e) (gethash "message" e))) errors)
+                           '(("/components/1/text" "This test wants literal text"))))
+            ;; A catalog that extends basic inherits its validators.
+            (should (a2ui-catalog-validator (a2ui-catalog 'emacs) "Text"))))
+      (remhash "Text" validators))))
+
+(ert-deftest a2ui-core-json-equal-and-copy ()
+  (let* ((a (a2ui-test--json "{\"x\":[1,{\"y\":null}],\"z\":false}"))
+         (b (a2ui-test--json "{\"z\":false,\"x\":[1.0,{\"y\":null}]}"))
+         (copy (a2ui-json-copy a)))
+    (should (a2ui-json-equal a b))
+    (should (a2ui-json-equal a copy))
+    (puthash "y" 2 (aref (gethash "x" copy) 1))
+    (should-not (a2ui-json-equal a copy))
+    (should-not (gethash "y" (aref (gethash "x" a) 1)))))
+
 (ert-deftest a2ui-core-dispatch-sends-data-model ()
   (let ((session (a2ui-test--session)))
     (a2ui-apply-message session (format "{\"version\":\"v0.9\",\"createSurface\":{\"surfaceId\":\"s\",\"catalogId\":%S,\"sendDataModel\":true}}"
@@ -390,6 +427,93 @@
         (should (eq (gethash "isNewsletterSubscribed" context) t))))
     (let ((session (a2ui-test--replay file)))
       (should-not (a2ui-session-surface session "contact_form_1")))))
+
+;;;; Reserved paths
+
+(defun a2ui-test--reserved-session ()
+  "Return a basic-catalog session reserving /keep, with surface \"s\"."
+  (let ((session (a2ui-test--session)))
+    (setf (a2ui-session-reserved-paths session) '("/keep"))
+    (a2ui-apply-message session (format "{\"version\":\"v0.9\",\"createSurface\":{\"surfaceId\":\"s\",\"catalogId\":%S,\"sendDataModel\":true}}"
+                                        a2ui-basic-catalog-id))
+    (a2ui-write-reserved (a2ui-session-surface session "s") "/keep/state" (a2ui-obj "n" 1))
+    session))
+
+(ert-deftest a2ui-reserved-paths-refuse-the-agent ()
+  (let* ((a2ui-reserved-path-messages '(("/keep" :agent "the client keeps it")))
+         (session (a2ui-test--reserved-session))
+         (surface (a2ui-session-surface session "s")))
+    ;; At or below the path: refused and skipped.
+    (dolist (path '("/keep" "/keep/state/n" "keep/state"))
+      (a2ui-apply-message session (a2ui-obj "version" "v0.9"
+                                            "updateDataModel" (a2ui-obj "surfaceId" "s" "path" path "value" 2))))
+    (should (= (a2ui-get surface "/keep/state/n") 1))
+    (should (equal (mapcar (lambda (e) (list (gethash "code" e) (gethash "path" e) (gethash "message" e)))
+                           (a2ui-test--errors session))
+                   (make-list 3 '("VALIDATION_FAILED" "/updateDataModel/path"
+                                  "\"/keep\" is reserved: the client keeps it"))))
+    ;; A value at / holding it: that key is dropped, the rest applied.
+    (let ((value (a2ui-json-parse "{\"keep\":{\"x\":1},\"name\":\"Ann\"}")))
+      (a2ui-apply-message session (a2ui-obj "version" "v0.9"
+                                            "updateDataModel" (a2ui-obj "surfaceId" "s" "path" "/" "value" value)))
+      ;; The agent's message is left as it was.
+      (should (gethash "keep" value)))
+    (should (equal (a2ui-get surface "/name") "Ann"))
+    (should-not (a2ui-get surface "/keep"))
+    (should (equal (gethash "path" (car (last (a2ui-test--errors session)))) "/updateDataModel/value/keep"))
+    ;; Other paths are untouched by the rule.
+    (a2ui-apply-message session (a2ui-obj "version" "v0.9"
+                                          "updateDataModel" (a2ui-obj "surfaceId" "s" "path" "/keeper" "value" 3)))
+    (should (= (a2ui-get surface "/keeper") 3))
+    (should (= (length (a2ui-test--errors session)) 4))))
+
+(ert-deftest a2ui-reserved-paths-refuse-the-user ()
+  (let* ((a2ui-reserved-path-messages '(("/keep" :user "/keep is mine")))
+         (session (a2ui-test--reserved-session))
+         (surface (a2ui-session-surface session "s"))
+         (changed 0)
+         (shown nil))
+    (setf (a2ui-session-on-change-fn session) (lambda (_id) (cl-incf changed)))
+    (cl-letf (((symbol-function 'message) (lambda (fmt &rest args) (setq shown (apply #'format fmt args)))))
+      (should-not (a2ui-set surface "/keep/state/n" 5))
+      ;; A relative path in a template's scope is resolved first.
+      (should-not (a2ui-set surface "n" 6 "/keep/state")))
+    (should (equal shown "a2ui: /keep is mine"))
+    (should (= (a2ui-get surface "/keep/state/n") 1))
+    (should (= changed 0))
+    (a2ui-set surface "/mine" 1)
+    (should (= changed 1))
+    ;; Only the client's own setter writes there.
+    (a2ui-write-reserved surface "/keep/state/n" 7)
+    (should (= (a2ui-get surface "/keep/state/n") 7))))
+
+(ert-deftest a2ui-reserved-paths-refuse-input-bindings ()
+  (let* ((session (a2ui-test--reserved-session)))
+    (a2ui-apply-message
+     session (a2ui-obj "version" "v0.9"
+                       "updateComponents"
+                       (a2ui-obj "surfaceId" "s"
+                                 "components"
+                                 (a2ui-json-parse "[{\"id\":\"root\",\"component\":\"Column\",\"children\":[\"f\",\"g\",\"t\"]},{\"id\":\"f\",\"component\":\"TextField\",\"label\":\"F\",\"value\":{\"path\":\"/keep/state/n\"}},{\"id\":\"g\",\"component\":\"TextField\",\"label\":\"G\",\"value\":{\"path\":\"n\"}},{\"id\":\"t\",\"component\":\"Text\",\"text\":{\"path\":\"/keep/state/n\"}}]"))))
+    (let ((surface (a2ui-session-surface session "s")))
+      ;; An input bound under it is refused; reading it is fine, and a
+      ;; relative binding is only known at render time.
+      (should-not (a2ui-surface-component surface "f"))
+      (should (a2ui-surface-component surface "g"))
+      (should (a2ui-surface-component surface "t"))
+      (should (equal (mapcar (lambda (e) (list (gethash "path" e) (gethash "message" e)))
+                             (a2ui-test--errors session))
+                     '(("/components/1/value" "Inputs can't bind under /keep, which the client keeps; bind a path of your own")))))))
+
+(ert-deftest a2ui-reserved-paths-are-not-sent ()
+  (let* ((session (a2ui-test--reserved-session))
+         (surface (a2ui-session-surface session "s")))
+    (a2ui-set surface "/name" "Ann")
+    (let* ((metadata (a2ui--metadata surface))
+           (data (gethash "s" (gethash "surfaces" (gethash "a2uiClientDataModel" metadata)))))
+      (should (equal (hash-table-keys data) '("name")))
+      ;; The surface keeps it.
+      (should (a2ui-get surface "/keep/state")))))
 
 (provide 'a2ui-core-test)
 ;;; a2ui-core-test.el ends here
