@@ -508,7 +508,7 @@ eldev -p emacs --batch -l scripts/example-gifs.el -f a2ui-example-gifs && python
 eldev -p emacs --batch -l scripts/save-release-ui.el -f a2ui-save-release-ui   # .a2ui/release.json from the example
 ```
 
-`benchmarks/a2ui-bench.el` times rendering and typing into large surfaces. The `examples/agents/drive-*.el` files play the user against live agents in batch Emacs. `drive-gptel.el` takes `A2UI_GPTEL_BACKEND` (`ollama` or `openrouter`), `A2UI_GPTEL_MODEL` and `A2UI_GPTEL_CHAT`; `drive-agent-shell.el` takes `A2UI_PROMPT`.
+`benchmarks/a2ui-bench.el` times rendering and typing into large surfaces. After `make canvas-module`, `eldev emacs --batch -l benchmarks/a2ui-canvas-bench.el` times the canvas renderer's layout and paint, and `M-x a2ui-canvas-surface-bench` in `examples/canvas-surface.el` times it on a GUI frame (see DESIGN.md). The `examples/agents/drive-*.el` files play the user against live agents in batch Emacs. `drive-gptel.el` takes `A2UI_GPTEL_BACKEND` (`ollama` or `openrouter`), `A2UI_GPTEL_MODEL` and `A2UI_GPTEL_CHAT`; `drive-agent-shell.el` takes `A2UI_PROMPT`.
 
 ## License
 

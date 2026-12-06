@@ -221,6 +221,54 @@ Text inside a canvas surface is pixels. isearch, `occur`, the region and screen 
 
 `test/a2ui-renderer-test.el` covers the choice, the old names, vui when the canvas is unavailable, and, with `a2ui-canvas-unavailable-reason` stubbed to nil: `a2ui-show-surface` mounting the canvas, a new surface shown on the canvas through vui's listener, inline strips with their properties and keys, inline updates, focus, field editing and clicks, a deleted surface, removed text, and switching both ways, in a buffer and inline, with the data model kept. On an Emacs 32 NS frame with the module, a script outside the tests checked the same paths with real canvases on Dec 5, 2026: every strip painted, and both switches worked.
 
+### Canvas renderer: benchmarks
+
+Dec 5, 2026. Two scripts repeat the measurements of the design's prototype (sections 1.1 and 1.2 of the canvas renderer design) against the real layout and module. Each prints a table in the format of its section.
+
+- `benchmarks/a2ui-canvas-bench.el` times the batch cases. Run `make canvas-module`, then `eldev emacs --batch -l benchmarks/a2ui-canvas-bench.el`. Without the module, it says so and exits with status 1. Its surface is the prototype's scene in the basic catalog, laid out at 800 px. The scene has 50 components, 55 draw ops and 36 text runs, and is 646 px tall.
+- `M-x a2ui-canvas-surface-bench` in `examples/canvas-surface.el` times the GUI cases on the demo surface, at 1x and 2x. With `A2UI_CANVAS_BENCH` set to a directory, it writes `bench.txt` there and exits. The commentary gives the shell command. The demo surface is 840 by 830 px in 7 strips.
+
+Both scripts byte-compile the a2ui functions in memory first, so the numbers are for byte code, as the prototype's were. The machine is the prototype's: Emacs 32.0.50 (emacs-plus@32, NS, Apple Silicon, `frame-scale-factor` 2.0). The prose font in batch is "Sans Serif 13px". This check did not find out whether this Emacs build has the NS canvas patch. So the GUI table compares with the prototype's stock column. Over four batch runs and two GUI runs, most numbers stayed within 5%. The batch cases that lay out again varied by up to 20%: the warm layout took 0.26 to 0.32 ms.
+
+**Batch (section 1.1), this machine against the prototype**
+
+| Step | Prototype 1x | Here 1x (800x646) | Prototype 2x | Here 2x (1600x1292) |
+| --- | --- | --- | --- | --- |
+| Layout, cold measure cache | 1.1 to 1.4 ms (29 calls) | 0.5 ms (46 calls) | same | same |
+| Layout, warm cache | 0.06 ms | 0.32 ms | same | same |
+| Measure all runs, one call each | 0.22 ms (35 runs) | 0.22 ms (36 runs) | same | same |
+| Measure all runs, one batched call | 0.21 ms | not in the module | same | same |
+| C: full paint, text included | 0.59 ms | 0.63 ms | 0.89 ms | 0.88 ms |
+| C: hover (relayout, ops in the damage rect, clipped paint) | 0.09 ms | 0.29 ms | 0.09 ms | 0.30 ms |
+| C: hover, the renderer's way (strip ops, paint one 128 px strip) | none | 0.45 ms | none | 0.52 ms |
+| C: keystroke in a field (relayout, clipped paint) | 0.07 ms | 0.36 ms | 0.08 ms | 0.38 ms |
+
+**On the real frame (section 1.2), this machine against the prototype's stock column**
+
+Each time covers the work, `canvas-refresh` and `(redisplay t)`. The prototype's whole-surface figures are for one 1600x1442 canvas. The renderer has no whole-surface canvas, so its rows about one are left out.
+
+| Step | Prototype, stock 2x | Here 1x (840x830 device) | Here 2x (1680x1660 device) |
+| --- | --- | --- | --- |
+| Full paint: lay out, paint and refresh every strip | 36 ms (one canvas, no layout) | 16.6 ms | 36.2 ms |
+| Refresh only, every strip | 34 ms (13.5 ms at 1x, 800x721) | 14.5 ms | 32.8 ms |
+| Refresh only, one strip | none | 3.1 ms | 5.7 ms |
+| Redisplay, nothing changed | 0.05 ms | 0.05 ms | 0.02 ms |
+| Hover: repaint and refresh the strip of one Button | 7.3 ms | 2.7 ms | 5.9 ms |
+| Data change: lay out, repaint and refresh one strip | none | 4.6 ms | 8.0 ms |
+| Keystroke in a field: edit, repaint and refresh its strip | 34 ms (one canvas) | 5.0 ms | 8.5 ms |
+| Scroll one line through the strips | 0.4 ms | 1.5 ms | 1.6 ms |
+| A 30 Hz timer, full repaint per tick, 60 ticks | 2.09 s | 1.99 s | 2.17 s |
+| A 30 Hz timer, one data change per tick, 60 ticks | none | 1.97 s | 1.98 s |
+
+**What got slower than the prototype, and why**
+
+- A warm layout takes 0.32 ms against 0.06 ms. The prototype walked a ready tree of plists with literal strings. The real layout builds its node tree from the A2UI components on every layout. It resolves each prop and binding, parses the Markdown of each Text into spans, and finds labels, check failures and keys through `a2ui-render`. Timed alone, the build is about 60% of a warm layout, placing 25% and emitting the draw list 15%. The scene also has 50 components against 40. The batch hover and keystroke cases lay out again, so they are slower by the same 0.25 ms. Their clipped paints take 0.01 to 0.02 ms, as in the prototype. In the renderer, a hover does not lay out again: it repaints the strip from the last layout.
+- Scrolling one line takes 1.5 ms against 0.4 ms. That is mostly a difference in the measurement. The prototype called `scroll-up` ten times on a short buffer and ignored the errors, so some runs did nothing. Here, the prototype's method scrolls in 6 of 10 runs. The prototype also had no mode line, no cursor and no hot-spot maps. With all of that copied, this surface scrolls in 0.46 ms. The example scrolls in every run, alternately up and down, and that costs 1.2 ms a run in the same conditions. This check did not find why a run that scrolls back up costs more.
+- The 30 Hz timer with a full repaint per tick takes 2.17 s at 2x against 2.09 s. The canvases here have 21% more device pixels, and each tick lays the surface out. Per device pixel, the refresh is faster than in the prototype: about 12 ns against 14.5 ns at 2x, and 21 ns against 23 ns at 1x.
+- A keystroke in a field costs 8.5 ms at 2x. That is faster than the prototype's keystroke on one whole-surface canvas (34 ms), but above the design's estimate of about 7 ms with strips. The hover row shows the strip itself costs 5.9 ms. The other 2.6 ms is Lisp: the command loop and the hidden field buffer, the write to the data model and its checks, a layout of the 41-component demo surface, and the strip ops of all 7 strips, compared with `equal`.
+
+Everything else is as fast as in the prototype, or faster. The cold layout is about twice as fast as the prototype's. Both modules cache font descriptions, and this check did not find the cause. The full paint and the measurements are the same within noise. The conclusions of the design stand: the NS refresh, not the paint or the layout, is most of each frame, and strips keep a hover or a keystroke under 9 ms at 2x.
+
 ## Catalogs
 
 v0.1 ships two catalogs: most of the A2UI basic catalog, so existing agents work unchanged, and a small Emacs catalog that is the reason to use this library over a web renderer. The client advertises both in `supportedCatalogIds`.
