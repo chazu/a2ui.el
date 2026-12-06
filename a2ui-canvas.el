@@ -26,9 +26,25 @@
 ;;; Commentary:
 
 ;; The canvas renderer draws a whole A2UI surface as pixels into
-;; Emacs 32 canvas images (docs/canvas-renderer.md).  For now this
-;; file holds only its loader: the native module that measures text
-;; with Pango and paints a draw list with Cairo.
+;; Emacs 32 canvas images (docs/canvas-renderer.md).  This file holds
+;; the loader of the native module that measures text with Pango and
+;; paints a draw list with Cairo, and the view: the surface buffer,
+;; its strips, the theme from faces and the render loop.
+;;
+;; The view (sections 2, 6, 7 and 8 of the design):
+;;
+;; - `a2ui-canvas-show-surface' shows a surface in a buffer named
+;;   *a2ui: ID*, in `a2ui-canvas-mode' with `a2ui-surface-mode' on.
+;; - The surface is a stack of canvas images, one per buffer line,
+;;   each `a2ui-canvas-strip-height' logical pixels tall.  Emacs
+;;   scrolls them like lines.
+;; - The session's `on-change-fn' marks the view dirty and schedules
+;;   one render on a zero-delay timer.  The render lays the surface
+;;   out again (`a2ui-canvas-layout-surface'), cuts the draw list
+;;   into strips, and repaints and refreshes only the strips whose
+;;   ops changed.
+;; - Colours and fonts come from the user's faces.  A theme change or
+;;   a text scale change repaints every strip.
 ;;
 ;; The module's source is module/a2ui-canvas-module.c.  Build it with
 ;; `make canvas-module' in a checkout, or with
@@ -62,7 +78,14 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'seq)
+(require 'subr-x)
+(require 'color)
+(require 'face-remap)
+(require 'a2ui-core)
 (require 'a2ui-raster)
+(require 'a2ui-canvas-layout)
+(require 'a2ui-vui)
 
 (defgroup a2ui-canvas nil
   "The canvas renderer of A2UI surfaces."
@@ -241,6 +264,477 @@ until Emacs restarts."
                     (if (a2ui-canvas-module-canvas-supported) ""
                       " (canvases need Emacs 32 and its emacs-module.h)"))))
     output))
+
+;;;; The view
+
+(declare-function canvas-refresh "image.c" (image &optional reload-data))
+(declare-function frame-scale-factor "frame.c" (&optional frame))
+
+(defcustom a2ui-canvas-strip-height 128
+  "The height of one canvas strip of a surface, in logical pixels.
+A surface is a stack of strips, one per buffer line.  A change
+repaints only the strips it touches, so smaller strips repaint less
+on each change, and more strips cost more lines."
+  :type 'natnum
+  :group 'a2ui-canvas)
+
+(defcustom a2ui-canvas-hidpi 'auto
+  "Whether canvas surfaces paint at the frame's device scale.
+When on, a strip is painted at `frame-scale-factor' and shown with
+`:scale' set to its inverse, so text is sharp on a HiDPI (Retina)
+screen.  When off, a strip is painted at 1x with `:scale' 1.
+
+The value `auto' turns it on for Cairo builds (GTK, pgtk), and off
+on NS (macOS): the NS port drops `:scale' on every canvas refresh,
+so a 2x strip shows at double size, clipped.  Set it to t on an NS
+Emacs that has the fix."
+  :type '(choice (const :tag "On for Cairo builds, off on NS" auto)
+                 (const :tag "Always" t)
+                 (const :tag "Never" nil))
+  :group 'a2ui-canvas)
+
+(defvar a2ui-canvas-measure-function #'a2ui-canvas-layout-module-measure
+  "The text measurer of canvas views.
+It is called as (FN TEXT FONT WIDTH) and returns [W H BASELINE
+LINES].  The default measures with the module, through a cache keyed
+by (TEXT FONT WIDTH).  Tests bind it to
+`a2ui-canvas-layout-fixed-measurer'.")
+
+(cl-defstruct (a2ui-canvas-view (:constructor a2ui-canvas-view--make) (:copier nil))
+  "The canvas view of one surface in its buffer.
+STRIPS is a vector of (SPEC Y0 OPS): the canvas image spec of a
+strip, its top in surface pixels, and the ops last painted into it.
+WIDTH is the surface width in logical pixels, and SCALE the device
+pixels per logical pixel the strips are painted at.  LAYOUT is the
+last result of `a2ui-canvas-layout-surface'.  THEME and FONTS are
+cached from the faces until the next rebuild."
+  session surface-id buffer width scale strips layout
+  focus hover timer theme fonts)
+
+(defvar a2ui-canvas--views (make-hash-table :test 'eq :weakness 'key)
+  "Canvas views by session: a table from surface id to view.")
+
+(defvar-local a2ui-canvas--view nil
+  "The canvas view of the surface in this buffer.")
+(put 'a2ui-canvas--view 'permanent-local t)
+
+(defun a2ui-canvas-view (session surface-id)
+  "Return the live canvas view of SESSION's SURFACE-ID, or nil."
+  (when-let* ((views (gethash session a2ui-canvas--views))
+              (view (gethash surface-id views)))
+    (if (buffer-live-p (a2ui-canvas-view-buffer view))
+        view
+      (remhash surface-id views)
+      nil)))
+
+;;;;; Theme
+
+(defun a2ui-canvas--colour (spec &optional frame)
+  "Return colour SPEC as an opaque ARGB fixnum, or nil.
+SPEC is a colour name or a colour spec such as \"#rrggbb\".  It is
+parsed with `color-values-from-color-spec' first, which needs no
+frame, and with `color-values' on FRAME after that."
+  (when (and (stringp spec) (not (string-prefix-p "unspecified" spec)))
+    (when-let* ((rgb (or (color-values-from-color-spec spec)
+                         (ignore-errors (color-values spec frame)))))
+      (logior #xFF000000
+              (ash (ash (nth 0 rgb) -8) 16)
+              (ash (ash (nth 1 rgb) -8) 8)
+              (ash (nth 2 rgb) -8)))))
+
+(defun a2ui-canvas--face-colour (face attribute &optional frame)
+  "Return the ARGB colour of FACE's ATTRIBUTE on FRAME, or nil.
+The value is read with inheritance."
+  (a2ui-canvas--colour (face-attribute face attribute frame t) frame))
+
+(defun a2ui-canvas--mix (from to fraction)
+  "Return ARGB colour FROM moved towards TO by FRACTION, opaque."
+  (let ((result #xFF000000))
+    (dolist (shift '(16 8 0) result)
+      (let ((a (logand (ash from (- shift)) 255))
+            (b (logand (ash to (- shift)) 255)))
+        (setq result (logior result
+                             (ash (round (+ a (* fraction (- b a)))) shift)))))))
+
+(defun a2ui-canvas-theme (&optional frame)
+  "Return the theme plist of canvas surfaces from the faces on FRAME.
+The keys are those of `a2ui-canvas-layout-default-theme', plus
+:hover, :region and :cursor.  A colour that a face leaves
+unspecified comes from that default theme."
+  (let* ((default a2ui-canvas-layout-default-theme)
+         (bg (or (a2ui-canvas--face-colour 'default :background frame)
+                 (plist-get default :background)))
+         (fg (or (a2ui-canvas--face-colour 'default :foreground frame)
+                 (plist-get default :foreground)))
+         (theme (list :background bg :foreground fg
+                      :surface (a2ui-canvas--mix bg fg 0.035)
+                      :border (a2ui-canvas--mix bg fg 0.18)
+                      :on-accent bg)))
+    (pcase-dolist (`(,key ,face ,attribute ,fallback)
+                   `((:accent link :foreground ,(plist-get default :accent))
+                     (:shadow shadow :foreground ,(plist-get default :shadow))
+                     (:error error :foreground ,(plist-get default :error))
+                     (:success success :foreground ,(plist-get default :success))
+                     (:warning warning :foreground ,(plist-get default :warning))
+                     (:hover highlight :background ,(a2ui-canvas--mix bg fg 0.08))
+                     (:region region :background ,(a2ui-canvas--mix bg fg 0.2))
+                     (:cursor cursor :background ,fg)))
+      (setq theme (plist-put theme key (or (a2ui-canvas--face-colour face attribute frame)
+                                           fallback))))
+    theme))
+
+(defun a2ui-canvas--fonts (&optional frame)
+  "Return the fonts plist of the current buffer's surface on FRAME.
+The fonts are those of `a2ui-canvas-layout-default-fonts', scaled by
+the buffer's `text-scale-mode-amount'."
+  (let ((fonts (a2ui-canvas-layout-default-fonts frame))
+        (factor (if (and (bound-and-true-p text-scale-mode)
+                         (/= text-scale-mode-amount 0))
+                    (expt text-scale-mode-step text-scale-mode-amount)
+                  1)))
+    (if (eql factor 1)
+        fonts
+      (cl-loop for (key spec) on fonts by #'cddr
+               append (list key (append (butlast spec)
+                                        (list (max 1 (round (* factor (nth 3 spec)))))))))))
+
+;;;;; Geometry
+
+(defun a2ui-canvas--window (buffer)
+  "Return the window whose width BUFFER's surface takes, or nil.
+That is the selected window when it shows BUFFER, else another
+window on a graphic frame that shows it.  Windows on text frames do
+not count: there the buffer shows the strips' placeholder text."
+  (let ((windows (seq-filter (lambda (w) (display-graphic-p (window-frame w)))
+                             (get-buffer-window-list buffer nil t))))
+    (if (memq (selected-window) windows) (selected-window) (car windows))))
+
+(defun a2ui-canvas--width (view window)
+  "Return the logical width VIEW's surface takes in WINDOW.
+It is WINDOW's body width, at most `a2ui-canvas-max-width'.  Without
+a window, it is VIEW's last width, or else that maximum."
+  (max 1 (min a2ui-canvas-max-width
+              (if window
+                  (window-body-width window t)
+                (or (a2ui-canvas-view-width view) a2ui-canvas-max-width)))))
+
+(defun a2ui-canvas--hidpi-p (frame)
+  "Return non-nil when strips on FRAME paint at the device scale.
+See `a2ui-canvas-hidpi'."
+  (and (display-graphic-p frame)
+       (pcase a2ui-canvas-hidpi
+         ('auto (and (featurep 'cairo) (not (eq (window-system frame) 'ns))))
+         ('nil nil)
+         (_ t))))
+
+(defun a2ui-canvas--scale (frame)
+  "Return the device pixels per logical pixel strips on FRAME paint at."
+  (if (and (a2ui-canvas--hidpi-p frame) (fboundp 'frame-scale-factor))
+      (let ((factor (frame-scale-factor frame)))
+        (if (and (numberp factor) (> factor 0)) factor 1))
+    1))
+
+;;;;; Strips
+
+(defun a2ui-canvas--spec (width height scale)
+  "Return a fresh canvas spec for a strip of WIDTH by HEIGHT at SCALE.
+WIDTH and HEIGHT are logical pixels.  The canvas has WIDTH times
+SCALE by HEIGHT times SCALE device pixels, and shows at the logical
+size.  Its :id is a new uninterned symbol, so the spec is never
+`equal' to another one, and Emacs gives it a canvas of its own."
+  (list 'image :type 'canvas
+        :id (make-symbol "a2ui-strip")
+        :data-width (ceiling (* width scale))
+        :data-height (ceiling (* height scale))
+        :scale (if (eql scale 1) 1 (/ 1.0 scale))
+        :ascent 'center))
+
+(defun a2ui-canvas--strip-ops (ops y0 width height background)
+  "Return the ops of the strip from Y0 to Y0 + HEIGHT, a vector.
+OPS is the layout's vector of (BOX . OP).  The strip's ops are an
+opaque BACKGROUND rect of WIDTH by HEIGHT, then every op whose box
+meets the strip, moved up by Y0."
+  (let ((end (+ y0 height))
+        (out (list `[translate 0 ,(- y0)]
+                   `[rect 0 0 ,width ,height ,background])))
+    (seq-doseq (entry ops)
+      (let* ((box (car entry))
+             (top (aref box 1))
+             (bottom (+ top (max 1 (aref box 3)))))
+        (when (and (< top end) (> bottom y0))
+          (push (cdr entry) out))))
+    (push [untranslate] out)
+    (vconcat (nreverse out))))
+
+(defun a2ui-canvas--placeholder (view index count)
+  "Return the text under strip INDEX of COUNT strips of VIEW.
+A text frame shows it in place of the strip's image."
+  (if (= index 0)
+      (format "[A2UI surface %s: it needs a graphic frame (part 1 of %d)]"
+              (a2ui-canvas-view-surface-id view) count)
+    (format "[part %d of %d]" (1+ index) count)))
+
+(defun a2ui-canvas--insert-strips (view)
+  "Fill VIEW's buffer with one line per strip, keeping point's line.
+A surface without strips shows a waiting message."
+  (let* ((strips (a2ui-canvas-view-strips view))
+         (count (length strips))
+         (inhibit-read-only t)
+         (line (line-number-at-pos))
+         (windows (mapcar (lambda (w) (cons w (with-current-buffer (window-buffer w)
+                                                 (line-number-at-pos (window-start w)))))
+                          (get-buffer-window-list (current-buffer) nil t))))
+    (erase-buffer)
+    (if (= count 0)
+        (insert (propertize "Waiting for agent…" 'face 'shadow))
+      (dotimes (i count)
+        (unless (= i 0) (insert "\n"))
+        (insert (propertize (a2ui-canvas--placeholder view i count)
+                            'display (car (aref strips i))
+                            'a2ui-canvas-strip i
+                            'rear-nonsticky t))))
+    (goto-char (point-min))
+    (forward-line (1- line))
+    (pcase-dolist (`(,window . ,start) windows)
+      (set-window-start window (save-excursion (goto-char (point-min))
+                                               (forward-line (1- start))
+                                               (point))
+                        t))))
+
+(defun a2ui-canvas--strips (view width height scale)
+  "Return the strips of VIEW's surface of WIDTH by HEIGHT at SCALE.
+A strip keeps its spec when the width, the scale and its own height
+stay the same.  Otherwise it gets a new spec, whose ops are nil, so
+that it is painted."
+  (let* ((old (a2ui-canvas-view-strips view))
+         (same (and (eql width (a2ui-canvas-view-width view))
+                    (eql scale (a2ui-canvas-view-scale view))))
+         (step (max 1 a2ui-canvas-strip-height))
+         (count (if (> height 0) (ceiling height step) 0))
+         (strips (make-vector count nil)))
+    (dotimes (i count)
+      (let* ((y0 (* i step))
+             (h (min step (- height y0)))
+             (strip (and same old (< i (length old)) (aref old i))))
+        (aset strips i
+              (if (and strip
+                       (eql (plist-get (cdar strip) :data-height) (ceiling (* h scale))))
+                  strip
+                (list (a2ui-canvas--spec width h scale) y0 nil)))))
+    strips))
+
+;;;;; Rendering
+
+(defun a2ui-canvas--paint-strip (strip ops width height scale)
+  "Paint OPS into STRIP, of WIDTH by HEIGHT logical pixels at SCALE.
+Then refresh it on screen, and remember OPS as STRIP's ops.  If the
+paint fails, STRIP's ops become nil, so that a later render paints
+it again, and no error is signalled.  A strip whose canvas is not
+displayed yet fails silently.  Other errors show a message."
+  (let ((spec (car strip)))
+    (condition-case err
+        (progn
+          ;; On Emacs 32 (NS GUI and batch, checked 2026-12-05),
+          ;; `canvas_data' makes the canvas for a spec that was never
+          ;; displayed, and its pixels stay when Emacs first shows it.
+          ;; So this paint does not need the display.  The module
+          ;; still signals "Not a canvas, or not displayed yet" when
+          ;; `canvas_data' gives NULL, as section 1.4 of the design
+          ;; says older builds do, and the handler below catches that.
+          (a2ui-canvas-paint spec (ceiling (* width scale)) (ceiling (* height scale))
+                             scale ops)
+          (canvas-refresh spec)
+          (setf (nth 2 strip) ops))
+      (error
+       (setf (nth 2 strip) nil)
+       (unless (string-match-p "not displayed" (error-message-string err))
+         (message "A2UI canvas: cannot paint a strip: %s"
+                  (error-message-string err)))))))
+
+(defun a2ui-canvas-render (view)
+  "Render VIEW now: lay its surface out and repaint its changed strips.
+When the surface was deleted, kill VIEW's buffer instead.
+
+Each strip's ops are compared with `equal' to those last painted
+into it, and only strips whose ops differ are painted and
+refreshed.  New strips are put in the buffer and, when a window
+shows it, displayed before they are painted, for builds that make a
+canvas's pixels only when they first show it.  A strip whose paint
+fails keeps nil ops, and the next render paints it."
+  (when-let* ((timer (a2ui-canvas-view-timer view)))
+    (cancel-timer timer)
+    (setf (a2ui-canvas-view-timer view) nil))
+  (let ((buffer (a2ui-canvas-view-buffer view)))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (if-let* ((surface (a2ui-session-surface (a2ui-canvas-view-session view)
+                                                 (a2ui-canvas-view-surface-id view))))
+            (a2ui-canvas--render-surface view surface)
+          (kill-buffer buffer))))))
+
+(defun a2ui-canvas--render-surface (view surface)
+  "Lay SURFACE out in VIEW, in its buffer, and repaint changed strips."
+  (let* ((window (a2ui-canvas--window (current-buffer)))
+         (frame (if window (window-frame window) (selected-frame)))
+         (scale (a2ui-canvas--scale frame))
+         (theme (or (a2ui-canvas-view-theme view)
+                    (setf (a2ui-canvas-view-theme view) (a2ui-canvas-theme frame))))
+         (fonts (or (a2ui-canvas-view-fonts view)
+                    (setf (a2ui-canvas-view-fonts view) (a2ui-canvas--fonts frame))))
+         (layout (a2ui-canvas-layout-surface surface (a2ui-canvas--width view window)
+                                             :measure a2ui-canvas-measure-function
+                                             :theme theme :fonts fonts))
+         (width (plist-get layout :width))
+         (height (plist-get layout :height))
+         (old (a2ui-canvas-view-strips view))
+         (strips (a2ui-canvas--strips view width height scale))
+         (background (plist-get theme :background))
+         (ops (plist-get layout :ops)))
+    (setf (a2ui-canvas-view-width view) width
+          (a2ui-canvas-view-scale view) scale
+          (a2ui-canvas-view-layout view) layout
+          (a2ui-canvas-view-strips view) strips)
+    (unless (and old (= (length old) (length strips))
+                 (cl-every #'eq old strips))
+      (a2ui-canvas--insert-strips view)
+      ;; Display the new strips before painting them.  Force it, so
+      ;; pending input does not skip the redisplay.
+      (when (and window (seq-some (lambda (s) (null (nth 2 s))) strips))
+        (redisplay t)))
+    (seq-doseq (strip strips)
+      (let* ((y0 (nth 1 strip))
+             (h (min (max 1 a2ui-canvas-strip-height) (- height y0)))
+             (strip-ops (a2ui-canvas--strip-ops ops y0 width h background)))
+        (unless (equal strip-ops (nth 2 strip))
+          (a2ui-canvas--paint-strip strip strip-ops width h scale))))))
+
+(defun a2ui-canvas-schedule (view)
+  "Render VIEW once, on a zero-delay timer.
+More calls before the timer runs give no more renders."
+  (unless (a2ui-canvas-view-timer view)
+    (setf (a2ui-canvas-view-timer view)
+          (run-at-time 0 nil #'a2ui-canvas-render view))))
+
+(defun a2ui-canvas-rebuild (view)
+  "Read VIEW's theme and fonts again, and repaint all its strips."
+  (setf (a2ui-canvas-view-theme view) nil
+        (a2ui-canvas-view-fonts view) nil)
+  (seq-doseq (strip (a2ui-canvas-view-strips view))
+    (setf (nth 2 strip) nil))
+  (a2ui-canvas-schedule view))
+
+(defun a2ui-canvas--all-views ()
+  "Return every live canvas view."
+  (let (views)
+    (dolist (buffer (buffer-list) (nreverse views))
+      (when-let* ((view (buffer-local-value 'a2ui-canvas--view buffer)))
+        (push view views)))))
+
+(defun a2ui-canvas-rebuild-all (&rest _)
+  "Rebuild every canvas view, as after a theme change.
+The cache of text measurements is cleared too."
+  (a2ui-canvas-layout-clear-cache)
+  (mapc #'a2ui-canvas-rebuild (a2ui-canvas--all-views)))
+
+(defun a2ui-canvas--text-scale-changed ()
+  "Rebuild the current buffer's canvas view after a text scale change."
+  (when a2ui-canvas--view
+    (a2ui-canvas-rebuild a2ui-canvas--view)))
+
+(defun a2ui-canvas--window-changed (window)
+  "Render the surface in WINDOW again if it needs it.
+That is when its width or scale changed, or when a strip is not
+painted, as after a paint that failed while the buffer was hidden."
+  (when-let* ((view (buffer-local-value 'a2ui-canvas--view (window-buffer window)))
+              (shown (a2ui-canvas--window (a2ui-canvas-view-buffer view))))
+    (unless (and (eql (a2ui-canvas--width view shown) (a2ui-canvas-view-width view))
+                 (eql (a2ui-canvas--scale (window-frame shown))
+                      (a2ui-canvas-view-scale view))
+                 (not (seq-some (lambda (strip) (null (nth 2 strip)))
+                                (a2ui-canvas-view-strips view))))
+      (a2ui-canvas-schedule view))))
+
+;;;;; Mounting
+
+(defun a2ui-canvas--on-change (session surface-id)
+  "Schedule a render of SESSION's SURFACE-ID, when a canvas view shows it.
+A surface no canvas view shows is left to other renderers."
+  (when-let* ((view (a2ui-canvas-view session surface-id)))
+    (a2ui-canvas-schedule view)))
+
+(defun a2ui-canvas-attach (session)
+  "Make the canvas renderer a change listener of SESSION.
+An existing `on-change-fn' keeps being called."
+  (unless (gethash session a2ui-canvas--views)
+    (puthash session (make-hash-table :test 'equal) a2ui-canvas--views)
+    (let ((previous (a2ui-session-on-change-fn session)))
+      (setf (a2ui-session-on-change-fn session)
+            (lambda (surface-id)
+              (when previous (funcall previous surface-id))
+              (a2ui-canvas--on-change session surface-id)))))
+  session)
+
+(defun a2ui-canvas--teardown ()
+  "Forget the current buffer's view, when the buffer is killed."
+  (when-let* ((view a2ui-canvas--view))
+    (when-let* ((timer (a2ui-canvas-view-timer view)))
+      (cancel-timer timer)
+      (setf (a2ui-canvas-view-timer view) nil))
+    (when-let* ((views (gethash (a2ui-canvas-view-session view) a2ui-canvas--views)))
+      (when (eq (gethash (a2ui-canvas-view-surface-id view) views) view)
+        (remhash (a2ui-canvas-view-surface-id view) views)))))
+
+(defun a2ui-canvas-refresh (&rest _)
+  "Render the surface in the current buffer again, repainting every strip."
+  (interactive)
+  (when a2ui-canvas--view
+    (a2ui-canvas-rebuild a2ui-canvas--view)))
+
+(define-derived-mode a2ui-canvas-mode special-mode "A2UI Canvas"
+  "Major mode of buffers that show an A2UI surface on canvas strips.
+Each buffer line is one strip of the surface.  \\`g' repaints it."
+  (setq-local line-spacing 0
+              truncate-lines t
+              cursor-type nil
+              cursor-in-non-selected-windows nil
+              show-trailing-whitespace nil
+              revert-buffer-function #'a2ui-canvas-refresh)
+  (add-hook 'window-size-change-functions #'a2ui-canvas--window-changed nil t)
+  (add-hook 'window-buffer-change-functions #'a2ui-canvas--window-changed nil t)
+  (add-hook 'kill-buffer-hook #'a2ui-canvas--teardown nil t))
+
+(defun a2ui-canvas-mount (session surface-id)
+  "Mount SESSION's SURFACE-ID in a canvas buffer, and return the buffer.
+A surface that has a canvas view keeps its buffer.  The buffer is
+not displayed, and its first render is scheduled."
+  (a2ui-canvas-attach session)
+  (add-hook 'enable-theme-functions #'a2ui-canvas-rebuild-all)
+  (add-hook 'disable-theme-functions #'a2ui-canvas-rebuild-all)
+  (add-hook 'text-scale-mode-hook #'a2ui-canvas--text-scale-changed)
+  (if-let* ((view (a2ui-canvas-view session surface-id)))
+      (a2ui-canvas-view-buffer view)
+    (let* ((buffer (get-buffer-create (a2ui-vui--buffer-name surface-id)))
+           (view (a2ui-canvas-view--make :session session :surface-id surface-id
+                                         :buffer buffer)))
+      (with-current-buffer buffer
+        (a2ui-canvas-mode)
+        (setq a2ui-canvas--view view
+              a2ui-vui-session session
+              a2ui-vui-surface-id surface-id)
+        (a2ui-surface-mode 1)
+        (setq-local revert-buffer-function #'a2ui-canvas-refresh))
+      (puthash surface-id view (gethash session a2ui-canvas--views))
+      (a2ui-canvas-schedule view)
+      buffer)))
+
+(defun a2ui-canvas-show-surface (session surface-id)
+  "Display SURFACE-ID of SESSION on canvas strips, and return its buffer.
+The buffer is mounted when needed, displayed with
+`a2ui-vui-display-action', and rendered at once at its window's width."
+  (let ((buffer (a2ui-canvas-mount session surface-id)))
+    (display-buffer buffer a2ui-vui-display-action)
+    (a2ui-canvas-render (buffer-local-value 'a2ui-canvas--view buffer))
+    buffer))
 
 (provide 'a2ui-canvas)
 ;;; a2ui-canvas.el ends here
