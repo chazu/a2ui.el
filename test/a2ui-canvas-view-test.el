@@ -220,6 +220,58 @@ killed afterwards."
           (with-current-buffer (a2ui-canvas-view-buffer view)
             (should (= (count-lines (point-min) (point-max)) (length shrunk)))))))))
 
+(ert-deftest a2ui-canvas-view-paint-failure-is-retried ()
+  (a2ui-canvas-view-test--with-stubs
+    (let* ((session (a2ui-canvas-view-test--session 8))
+           (view (a2ui-canvas-view-test--mount session))
+           (buffer (a2ui-canvas-view-buffer view))
+           (specs (a2ui-canvas-view-test--specs view))
+           (paint (symbol-function 'a2ui-canvas-paint))
+           (failed nil))
+      ;; Two more Texts give 9 strips: strips 6, 7 and 8 are new.
+      (a2ui-apply-message
+       session (a2ui-canvas-view-test--message
+                "updateComponents"
+                "\"components\":[{\"id\":\"root\",\"component\":\"Column\",\"children\":[\"t1\",\"t2\",\"t3\",\"t4\",\"t5\",\"t6\",\"t7\",\"t8\",\"t9\",\"t10\"]},{\"id\":\"t9\",\"component\":\"Text\",\"text\":\"nine\"},{\"id\":\"t10\",\"component\":\"Text\",\"text\":\"ten\"}]"))
+      (a2ui-canvas-view-test--reset)
+      ;; The first paint of a new strip fails, as the module's paint
+      ;; of a canvas that is not displayed does.  No error escapes.
+      (cl-letf (((symbol-function 'a2ui-canvas-paint)
+                 (lambda (spec &rest args)
+                   (if (or failed (memq spec specs))
+                       (apply paint spec args)
+                     (setq failed spec)
+                     (error "Not a canvas, or not displayed yet")))))
+        (a2ui-canvas-render view))
+      (let ((strips (a2ui-canvas-view-strips view)))
+        (should (= (length strips) 9))
+        (should (eq failed (car (aref strips 6))))
+        (should-not (nth 2 (aref strips 6)))
+        (should-not (memq failed a2ui-canvas-view-test--refreshed))
+        ;; The strips after the failing one are painted.
+        (dolist (i '(7 8))
+          (should (nth 2 (aref strips i)))
+          (should (memq (car (aref strips i)) a2ui-canvas-view-test--refreshed)))
+        ;; When a window shows the buffer, a window change schedules a
+        ;; render, though the width and the scale stay the same, and
+        ;; that render paints the failed strip only.
+        (a2ui-canvas-view-test--reset)
+        (save-window-excursion
+          (set-window-buffer (selected-window) buffer)
+          (cl-letf (((symbol-function 'a2ui-canvas--window)
+                     (lambda (b) (car (get-buffer-window-list b nil t))))
+                    ((symbol-function 'a2ui-canvas--width)
+                     (lambda (v _window) (a2ui-canvas-view-width v))))
+            (should-not (a2ui-canvas-view-timer view))
+            (a2ui-canvas--window-changed (selected-window))
+            (should (timerp (a2ui-canvas-view-timer view)))
+            (a2ui-canvas-render view)
+            (should (equal a2ui-canvas-view-test--refreshed (list failed)))
+            (should (nth 2 (aref strips 6)))
+            ;; With every strip painted, a window change renders nothing.
+            (a2ui-canvas--window-changed (selected-window))
+            (should-not (a2ui-canvas-view-timer view))))))))
+
 (ert-deftest a2ui-canvas-view-width-change ()
   (a2ui-canvas-view-test--with-stubs
     (let* ((view (a2ui-canvas-view-test--mount (a2ui-canvas-view-test--session 8)))

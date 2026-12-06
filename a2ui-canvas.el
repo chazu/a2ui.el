@@ -527,12 +527,29 @@ that it is painted."
 
 (defun a2ui-canvas--paint-strip (strip ops width height scale)
   "Paint OPS into STRIP, of WIDTH by HEIGHT logical pixels at SCALE.
-Then refresh it on screen, and remember OPS as STRIP's ops."
+Then refresh it on screen, and remember OPS as STRIP's ops.  If the
+paint fails, STRIP's ops become nil, so that a later render paints
+it again, and no error is signalled.  A strip whose canvas is not
+displayed yet fails silently.  Other errors show a message."
   (let ((spec (car strip)))
-    (a2ui-canvas-paint spec (ceiling (* width scale)) (ceiling (* height scale))
-                       scale ops)
-    (canvas-refresh spec)
-    (setf (nth 2 strip) ops)))
+    (condition-case err
+        (progn
+          ;; On Emacs 32 (NS GUI and batch, checked 2026-12-05),
+          ;; `canvas_data' makes the canvas for a spec that was never
+          ;; displayed, and its pixels stay when Emacs first shows it.
+          ;; So this paint does not need the display.  The module
+          ;; still signals "Not a canvas, or not displayed yet" when
+          ;; `canvas_data' gives NULL, as section 1.4 of the design
+          ;; says older builds do, and the handler below catches that.
+          (a2ui-canvas-paint spec (ceiling (* width scale)) (ceiling (* height scale))
+                             scale ops)
+          (canvas-refresh spec)
+          (setf (nth 2 strip) ops))
+      (error
+       (setf (nth 2 strip) nil)
+       (unless (string-match-p "not displayed" (error-message-string err))
+         (message "A2UI canvas: cannot paint a strip: %s"
+                  (error-message-string err)))))))
 
 (defun a2ui-canvas-render (view)
   "Render VIEW now: lay its surface out and repaint its changed strips.
@@ -540,9 +557,10 @@ When the surface was deleted, kill VIEW's buffer instead.
 
 Each strip's ops are compared with `equal' to those last painted
 into it, and only strips whose ops differ are painted and
-refreshed.  New strips are put in the buffer and displayed before
-they are painted, because Emacs makes a canvas's pixels when it
-first shows it."
+refreshed.  New strips are put in the buffer and, when a window
+shows it, displayed before they are painted, for builds that make a
+canvas's pixels only when they first show it.  A strip whose paint
+fails keeps nil ops, and the next render paints it."
   (when-let* ((timer (a2ui-canvas-view-timer view)))
     (cancel-timer timer)
     (setf (a2ui-canvas-view-timer view) nil))
@@ -579,9 +597,10 @@ first shows it."
     (unless (and old (= (length old) (length strips))
                  (cl-every #'eq old strips))
       (a2ui-canvas--insert-strips view)
-      ;; Display the new strips before painting them.
+      ;; Display the new strips before painting them.  Force it, so
+      ;; pending input does not skip the redisplay.
       (when (and window (seq-some (lambda (s) (null (nth 2 s))) strips))
-        (redisplay)))
+        (redisplay t)))
     (seq-doseq (strip strips)
       (let* ((y0 (nth 1 strip))
              (h (min (max 1 a2ui-canvas-strip-height) (- height y0)))
@@ -623,12 +642,16 @@ The cache of text measurements is cleared too."
     (a2ui-canvas-rebuild a2ui-canvas--view)))
 
 (defun a2ui-canvas--window-changed (window)
-  "Render the surface in WINDOW again if its width or scale changed."
+  "Render the surface in WINDOW again if it needs it.
+That is when its width or scale changed, or when a strip is not
+painted, as after a paint that failed while the buffer was hidden."
   (when-let* ((view (buffer-local-value 'a2ui-canvas--view (window-buffer window)))
               (shown (a2ui-canvas--window (a2ui-canvas-view-buffer view))))
     (unless (and (eql (a2ui-canvas--width view shown) (a2ui-canvas-view-width view))
                  (eql (a2ui-canvas--scale (window-frame shown))
-                      (a2ui-canvas-view-scale view)))
+                      (a2ui-canvas-view-scale view))
+                 (not (seq-some (lambda (strip) (null (nth 2 strip)))
+                                (a2ui-canvas-view-strips view))))
       (a2ui-canvas-schedule view))))
 
 ;;;;; Mounting
