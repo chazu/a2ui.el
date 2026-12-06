@@ -147,7 +147,70 @@ The buffer starts white."
     (should-error (a2ui-canvas-paint target 10 10 1 [[unclip]]))
     (should-error (a2ui-canvas-paint "not a target" 10 10 1 []))
     (should-error (a2ui-canvas-buffer 0 10))
-    (should-error (a2ui-canvas-pixel target 10 0))))
+    (should-error (a2ui-canvas-pixel target 10 0))
+    ;; The ops of charts check their fields too.
+    (should-error (a2ui-canvas-paint target 10 10 1 [[marks star 0 1 [1 1]]]))
+    (should-error (a2ui-canvas-paint target 10 10 1 [[marks dot 0 1 [1 1 1]]]))
+    (should-error (a2ui-canvas-paint target 10 10 1 [[marks bar 0 0 [1 1 1]]]))
+    (should-error (a2ui-canvas-paint target 10 10 1 [[gradient 0 0 5 5 [0 1 0.5]]]))
+    (should-error (a2ui-canvas-paint target 10 10 1 [[image 0 0 5 5 nil 0]]))
+    (should-error (a2ui-canvas-paint target 10 10 1 [[svg 0 0 5 5 nil]]))
+    (should-error (a2ui-canvas-buffer 2 2 [1 2 3]))))
+
+(ert-deftest a2ui-canvas-paint-chart-ops ()
+  ;; The ops of section 9 of the design: marks, gradient, image and
+  ;; turned text.
+  (skip-unless (a2ui-canvas-test--module-p))
+  (let ((target (a2ui-canvas-test--paint
+                 60 40 1
+                 (vector `[marks dot ,a2ui-canvas-test--red 3 [5 5 15 5]]
+                         `[marks bar ,a2ui-canvas-test--blue 0 [0 20 10 10 20 20 5 5]]
+                         `[marks dot nil 4 [5 32] ,a2ui-canvas-test--black 1]
+                         `[gradient 30 0 10 40 [0 ,a2ui-canvas-test--black 1 ,a2ui-canvas-test--white]
+                                    0 1 0 0]))))
+    ;; Dots and bars, filled once each.
+    (should (= (a2ui-canvas-pixel target 5 5) a2ui-canvas-test--red))
+    (should (= (a2ui-canvas-pixel target 15 5) a2ui-canvas-test--red))
+    (should (= (a2ui-canvas-pixel target 10 5) a2ui-canvas-test--white))
+    (should (= (a2ui-canvas-pixel target 5 25) a2ui-canvas-test--blue))
+    (should (= (a2ui-canvas-pixel target 22 22) a2ui-canvas-test--blue))
+    (should (= (a2ui-canvas-pixel target 15 25) a2ui-canvas-test--white))
+    ;; A stroked dot without a fill is a ring.
+    (should (a2ui-canvas-test--dark-p (a2ui-canvas-pixel target 1 32)))
+    (should (= (a2ui-canvas-pixel target 5 32) a2ui-canvas-test--white))
+    ;; The gradient runs from black at the bottom to white at the top.
+    (should (a2ui-canvas-test--dark-p (a2ui-canvas-pixel target 35 39)))
+    (should-not (a2ui-canvas-test--dark-p (a2ui-canvas-pixel target 35 0))))
+  ;; An image op scales a buffer by nearest neighbour; the size is
+  ;; its own, and its pixels may be given.
+  (let* ((image (a2ui-canvas-buffer 2 1 (vector a2ui-canvas-test--red a2ui-canvas-test--blue)))
+         (target (a2ui-canvas-test--paint 20 10 2 (vector `[image 0 0 10 5 ,image 0]))))
+    (should (equal (a2ui-canvas-image-size image) '(2.0 . 1.0)))
+    (should (= (a2ui-canvas-pixel target 9 5) a2ui-canvas-test--red))
+    (should (= (a2ui-canvas-pixel target 10 5) a2ui-canvas-test--blue))
+    (should (= (a2ui-canvas-pixel target 19 9) a2ui-canvas-test--blue)))
+  ;; Text turned by -90 degrees about its corner reads upwards: its
+  ;; ink is above and right of the corner, not below it.
+  (let ((target (a2ui-canvas-test--paint
+                 40 60 1 (vector `[text 10 50 0 ,a2ui-canvas-test--font ,a2ui-canvas-test--black
+                                   "WWW" -90]))))
+    (should (cl-loop for y from 20 below 50 thereis
+                     (cl-loop for x from 10 below 30 thereis
+                              (a2ui-canvas-test--dark-p (a2ui-canvas-pixel target x y)))))
+    (should-not (cl-loop for y from 51 below 60 thereis
+                         (cl-loop for x below 40 thereis
+                                  (a2ui-canvas-test--dark-p (a2ui-canvas-pixel target x y)))))))
+
+(ert-deftest a2ui-canvas-paint-svg ()
+  ;; With librsvg, SVG text parses to a handle that paints fitted to
+  ;; its rect at the device scale.
+  (skip-unless (and (a2ui-canvas-test--module-p) (a2ui-canvas-module-svg-supported)))
+  (let* ((svg (a2ui-canvas-svg "<svg xmlns='http://www.w3.org/2000/svg' width='10pt' height='20pt' viewBox='0 0 10 20'><rect width='10' height='10' fill='#ff0000'/><rect y='10' width='10' height='10' fill='#0000ff'/></svg>"))
+         (target (a2ui-canvas-test--paint 40 80 2 (vector `[svg 0 0 20 40 ,svg]))))
+    (should (equal (a2ui-canvas-image-size svg) (cons (/ 40.0 3) (/ 80.0 3))))
+    (should (= (a2ui-canvas-pixel target 20 10) a2ui-canvas-test--red))
+    (should (= (a2ui-canvas-pixel target 20 70) a2ui-canvas-test--blue)))
+  (should-error (a2ui-canvas-svg "not svg")))
 
 (ert-deftest a2ui-canvas-write-png ()
   (skip-unless (a2ui-canvas-test--module-p))

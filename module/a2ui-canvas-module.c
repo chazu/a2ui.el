@@ -34,9 +34,28 @@
      [rrect X Y W H RADIUS FILL STROKE LINE-WIDTH]  FILL, STROKE: or nil
      [line X1 Y1 X2 Y2 COLOUR LINE-WIDTH]
      [path CMDS FILL STROKE LINE-WIDTH]   CMDS: [M x y L x y C x1 y1 x2 y2 x y Z]
-     [text X Y WIDTH FONT COLOUR STRING]  WIDTH 0: no wrapping
+     [text X Y WIDTH FONT COLOUR STRING ANGLE]  WIDTH 0: no wrapping
+     [marks KIND COLOUR SIZE COORDS STROKE LINE-WIDTH]
+     [gradient X Y W H STOPS X1 Y1 X2 Y2]
+     [image X Y W H HANDLE RADIUS]
+     [svg X Y W H HANDLE]
      [clip X Y W H]  [unclip]
      [translate DX DY]  [untranslate]
+
+   A text's ANGLE, when given and not nil, turns the text by that many
+   degrees about X Y, clockwise on screen.  `marks' paints many marks
+   as one path: KIND `dot' is a circle of radius SIZE at each X Y pair
+   of the vector COORDS, and KIND `bar' a rect at each X Y W H quad
+   (SIZE is not used).  COLOUR fills them; STROKE and LINE-WIDTH, both
+   optional, stroke them.  Marks that overlap are filled once.
+   `gradient' fills its rect with a linear gradient.  STOPS is a
+   vector of OFFSET COLOUR pairs, OFFSET from 0 to 1.  X1 Y1 X2 Y2,
+   optional and 0 0 1 0 by default (left to right), give the ends of
+   the gradient as fractions of the rect.  `image' paints HANDLE, a
+   buffer from `a2ui-canvas-buffer', scaled to its rect by nearest
+   neighbour, with corners of RADIUS.  `svg' paints HANDLE, from
+   `a2ui-canvas-svg', fitted to its rect; it needs a module built with
+   librsvg (A2UI_HAVE_RSVG).
 
    Clips and translations nest: each unclip or untranslate closes the
    innermost open clip or translate, and it must be of its own kind.
@@ -58,6 +77,9 @@
 
 #include <cairo.h>
 #include <pango/pangocairo.h>
+#ifdef A2UI_HAVE_RSVG
+# include <librsvg/rsvg.h>
+#endif
 
 #include <math.h>
 #include <stdbool.h>
@@ -74,7 +96,7 @@
 
 /* Bump with a2ui-canvas.el's `a2ui-canvas--module-version' whenever
    the Lisp interface changes.  */
-#define A2UI_CANVAS_MODULE_VERSION 1
+#define A2UI_CANVAS_MODULE_VERSION 2
 
 /* The largest side of a module buffer, in device pixels.  */
 #define MAX_SIDE 32768
@@ -87,10 +109,10 @@
 
 int plugin_is_GPL_compatible;
 
-static emacs_value Qnil, Qt, Qerror, Qlist, Qvector, Qcdr, Qplist_get,
+static emacs_value Qnil, Qt, Qerror, Qlist, Qvector, Qcdr, Qcons, Qplist_get,
   Qdata_width, Qdata_height, Quser_ptr, Qinteger,
   Qrect, Qrrect, Qline, Qpath, Qtext, Qclip, Qunclip, Qtranslate,
-  Quntranslate, QM, QL, QC, QZ;
+  Quntranslate, Qmarks, Qgradient, Qimage, Qsvg, Qdot, Qbar, QM, QL, QC, QZ;
 
 static PangoFontMap *fontmap;
 static PangoContext *measure_context;
@@ -115,6 +137,15 @@ buffer_free (void *p)
 {
   free (p);
 }
+
+#ifdef A2UI_HAVE_RSVG
+/* An SVG handle is a user pointer to an RsvgHandle.  */
+static void
+svg_free (void *p)
+{
+  g_object_unref (p);
+}
+#endif
 
 /* Errors and arguments.  */
 
@@ -226,6 +257,18 @@ is_buffer (emacs_env *env, emacs_value v)
   return (env->eq (env, env->type_of (env, v), Quser_ptr)
           && env->get_user_finalizer (env, v) == buffer_free);
 }
+
+#ifdef A2UI_HAVE_RSVG
+/* The RsvgHandle V holds, or NULL when V is no SVG handle.  */
+static RsvgHandle *
+svg_handle (emacs_env *env, emacs_value v)
+{
+  if (env->eq (env, env->type_of (env, v), Quser_ptr)
+      && env->get_user_finalizer (env, v) == svg_free)
+    return env->get_user_ptr (env, v);
+  return NULL;
+}
+#endif
 
 /* Resolve V to its pixels and size, for this call only.  */
 static bool
@@ -587,15 +630,212 @@ paint_text (emacs_env *env, cairo_t *cr, PangoContext *context,
       free (font);
       return false;
     }
+  double angle = 0;
+  if (size > 7 && env->is_not_nil (env, env->vec_get (env, op, 7))
+      && !get_number (env, env->vec_get (env, op, 7), &angle))
+    {
+      free (font);
+      free (text);
+      return false;
+    }
   PangoLayout *l = make_layout (context, font, text, p[2]);
   set_colour (cr, colour);
-  cairo_move_to (cr, p[0], p[1]);
+  cairo_save (cr);
+  cairo_translate (cr, p[0], p[1]);
+  if (angle != 0)
+    cairo_rotate (cr, angle * G_PI / 180);
+  cairo_move_to (cr, 0, 0);
   pango_cairo_show_layout (cr, l);
   cairo_new_path (cr);
+  cairo_restore (cr);
   g_object_unref (l);
   free (font);
   free (text);
   return true;
+}
+
+/* [marks KIND COLOUR SIZE COORDS STROKE LINE-WIDTH] */
+static bool
+paint_marks (emacs_env *env, cairo_t *cr, emacs_value op, ptrdiff_t size)
+{
+  if (size < 5)
+    {
+      fail (env, "Too few fields in a draw op");
+      return false;
+    }
+  emacs_value kind = env->vec_get (env, op, 1);
+  emacs_value coords = env->vec_get (env, op, 4);
+  bool dot = env->eq (env, kind, Qdot);
+  if (!dot && !env->eq (env, kind, Qbar))
+    {
+      fail (env, "Unknown kind of marks");
+      return false;
+    }
+  double radius = 0;
+  if (dot && !get_number (env, env->vec_get (env, op, 3), &radius))
+    return false;
+  ptrdiff_t n = env->vec_size (env, coords);
+  if (pending (env))
+    return false;
+  int step = dot ? 2 : 4;
+  if (n % step != 0)
+    {
+      fail (env, "Marks coordinates do not come in whole marks");
+      return false;
+    }
+  for (ptrdiff_t i = 0; i < n; i += step)
+    {
+      double p[4];
+      if (!numbers (env, coords, n, i, step, p))
+        {
+          cairo_new_path (cr);
+          return false;
+        }
+      if (dot)
+        {
+          cairo_new_sub_path (cr);
+          cairo_arc (cr, p[0], p[1], radius, 0, 2 * G_PI);
+        }
+      else
+        cairo_rectangle (cr, p[0], p[1], p[2], p[3]);
+    }
+  return fill_stroke (env, cr, env->vec_get (env, op, 2),
+                      size > 5 ? env->vec_get (env, op, 5) : Qnil,
+                      size > 6 ? env->vec_get (env, op, 6) : Qnil);
+}
+
+/* [gradient X Y W H STOPS X1 Y1 X2 Y2] */
+static bool
+paint_gradient (emacs_env *env, cairo_t *cr, emacs_value op, ptrdiff_t size)
+{
+  double p[4], d[4] = { 0, 0, 1, 0 };
+  if (!numbers (env, op, size, 1, 4, p))
+    return false;
+  if (size < 6)
+    {
+      fail (env, "Too few fields in a draw op");
+      return false;
+    }
+  if (size >= 10 && !numbers (env, op, size, 6, 4, d))
+    return false;
+  emacs_value stops = env->vec_get (env, op, 5);
+  ptrdiff_t n = env->vec_size (env, stops);
+  if (pending (env))
+    return false;
+  if (n % 2 != 0)
+    {
+      fail (env, "Gradient stops do not come in pairs");
+      return false;
+    }
+  cairo_pattern_t *pattern
+    = cairo_pattern_create_linear (p[0] + d[0] * p[2], p[1] + d[1] * p[3],
+                                   p[0] + d[2] * p[2], p[1] + d[3] * p[3]);
+  for (ptrdiff_t i = 0; i < n; i += 2)
+    {
+      double offset;
+      uint32_t c;
+      if (!get_number (env, env->vec_get (env, stops, i), &offset)
+          || !get_colour (env, env->vec_get (env, stops, i + 1), &c, NULL))
+        {
+          cairo_pattern_destroy (pattern);
+          return false;
+        }
+      cairo_pattern_add_color_stop_rgba (pattern, offset,
+                                         ((c >> 16) & 255) / 255.0,
+                                         ((c >> 8) & 255) / 255.0,
+                                         (c & 255) / 255.0,
+                                         ((c >> 24) & 255) / 255.0);
+    }
+  cairo_rectangle (cr, p[0], p[1], p[2], p[3]);
+  cairo_set_source (cr, pattern);
+  cairo_fill (cr);
+  cairo_pattern_destroy (pattern);
+  return true;
+}
+
+/* [image X Y W H HANDLE RADIUS] */
+static bool
+paint_image (emacs_env *env, cairo_t *cr, emacs_value op, ptrdiff_t size)
+{
+  double p[4], radius = 0;
+  if (!numbers (env, op, size, 1, 4, p))
+    return false;
+  if (size < 6)
+    {
+      fail (env, "Too few fields in a draw op");
+      return false;
+    }
+  if (size > 6 && env->is_not_nil (env, env->vec_get (env, op, 6))
+      && !get_number (env, env->vec_get (env, op, 6), &radius))
+    return false;
+  emacs_value handle = env->vec_get (env, op, 5);
+  if (!is_buffer (env, handle))
+    {
+      fail (env, "Not an image handle");
+      return false;
+    }
+  buffer *b = env->get_user_ptr (env, handle);
+  if (pending (env))
+    return false;
+  if (p[2] <= 0 || p[3] <= 0)
+    return true;
+  cairo_surface_t *s
+    = cairo_image_surface_create_for_data ((unsigned char *) b->px,
+                                           CAIRO_FORMAT_ARGB32, b->width,
+                                           b->height, b->width * 4);
+  cairo_save (cr);
+  rounded (cr, p[0], p[1], p[2], p[3], radius);
+  cairo_clip (cr);
+  cairo_translate (cr, p[0], p[1]);
+  cairo_scale (cr, p[2] / b->width, p[3] / b->height);
+  cairo_set_source_surface (cr, s, 0, 0);
+  cairo_pattern_set_filter (cairo_get_source (cr), CAIRO_FILTER_NEAREST);
+  cairo_rectangle (cr, 0, 0, b->width, b->height);
+  cairo_fill (cr);
+  cairo_restore (cr);
+  cairo_surface_destroy (s);
+  return true;
+}
+
+/* [svg X Y W H HANDLE] */
+static bool
+paint_svg (emacs_env *env, cairo_t *cr, emacs_value op, ptrdiff_t size)
+{
+  double p[4];
+  if (!numbers (env, op, size, 1, 4, p))
+    return false;
+  if (size < 6)
+    {
+      fail (env, "Too few fields in a draw op");
+      return false;
+    }
+#ifdef A2UI_HAVE_RSVG
+  RsvgHandle *h = svg_handle (env, env->vec_get (env, op, 5));
+  if (!h)
+    {
+      if (!pending (env))
+        fail (env, "Not an SVG handle");
+      return false;
+    }
+  RsvgRectangle viewport = { p[0], p[1], p[2], p[3] };
+  GError *error = NULL;
+  cairo_save (cr);
+  cairo_new_path (cr);
+  gboolean ok = rsvg_handle_render_document (h, cr, &viewport, &error);
+  cairo_restore (cr);
+  if (!ok)
+    {
+      fail (env, error ? error->message : "Cannot render the SVG");
+      if (error)
+        g_error_free (error);
+      return false;
+    }
+  return true;
+#else
+  (void) cr;
+  fail (env, "This canvas module was built without librsvg");
+  return false;
+#endif
 }
 
 /* Paint one OP.  STACK holds the kinds of open clips and translations
@@ -655,6 +895,14 @@ paint_op (emacs_env *env, cairo_t *cr, PangoContext *context,
     }
   else if (env->eq (env, k, Qtext))
     return paint_text (env, cr, context, op, size);
+  else if (env->eq (env, k, Qmarks))
+    return paint_marks (env, cr, op, size);
+  else if (env->eq (env, k, Qgradient))
+    return paint_gradient (env, cr, op, size);
+  else if (env->eq (env, k, Qimage))
+    return paint_image (env, cr, op, size);
+  else if (env->eq (env, k, Qsvg))
+    return paint_svg (env, cr, op, size);
   else if (env->eq (env, k, Qclip) || env->eq (env, k, Qtranslate))
     {
       bool clip = env->eq (env, k, Qclip);
@@ -744,22 +992,114 @@ Fpaint (emacs_env *env, ptrdiff_t n, emacs_value *args, void *data)
 
 /* Buffers and files.  */
 
-/* (a2ui-canvas-buffer W H) */
+/* (a2ui-canvas-buffer W H &optional PIXELS) */
 static emacs_value
 Fbuffer (emacs_env *env, ptrdiff_t n, emacs_value *args, void *data)
 {
-  (void) n, (void) data;
+  (void) data;
   intmax_t w, h;
   if (!get_int (env, args[0], &w) || !get_int (env, args[1], &h))
     return Qnil;
   if (w <= 0 || h <= 0 || w > MAX_SIDE || h > MAX_SIDE)
     return fail (env, "Buffer size out of range");
+  bool filled = n > 2 && env->is_not_nil (env, args[2]);
+  if (filled)
+    {
+      ptrdiff_t len = env->vec_size (env, args[2]);
+      if (pending (env))
+        return Qnil;
+      if (len != w * h)
+        return fail (env, "PIXELS must have W times H pixels");
+    }
   buffer *b = calloc (1, sizeof *b + (size_t) w * h * sizeof (uint32_t));
   if (!b)
     return fail (env, "Out of memory");
   b->width = w;
   b->height = h;
+  if (filled)
+    for (ptrdiff_t i = 0; i < w * h; i++)
+      {
+        intmax_t c = env->extract_integer (env, env->vec_get (env, args[2], i));
+        if (pending (env))
+          {
+            free (b);
+            return Qnil;
+          }
+        /* Cairo's pixels are premultiplied by their alpha.  */
+        uint32_t a = (c >> 24) & 255;
+        uint32_t r = (((c >> 16) & 255) * a + 127) / 255;
+        uint32_t g = (((c >> 8) & 255) * a + 127) / 255;
+        uint32_t bl = ((c & 255) * a + 127) / 255;
+        b->px[i] = (a << 24) | (r << 16) | (g << 8) | bl;
+      }
   return env->make_user_ptr (env, buffer_free, b);
+}
+
+/* (a2ui-canvas-svg STRING) => a handle */
+static emacs_value
+Fsvg (emacs_env *env, ptrdiff_t n, emacs_value *args, void *data)
+{
+  (void) n, (void) data;
+#ifdef A2UI_HAVE_RSVG
+  char *text = get_string (env, args[0]);
+  if (!text)
+    return Qnil;
+  GError *error = NULL;
+  RsvgHandle *h = rsvg_handle_new_from_data ((const guint8 *) text,
+                                             strlen (text), &error);
+  free (text);
+  if (!h)
+    {
+      emacs_value v = fail (env, error ? error->message : "Cannot parse the SVG");
+      if (error)
+        g_error_free (error);
+      return v;
+    }
+  rsvg_handle_set_dpi (h, 96);
+  return env->make_user_ptr (env, svg_free, h);
+#else
+  (void) args;
+  return fail (env, "This canvas module was built without librsvg");
+#endif
+}
+
+/* (a2ui-canvas-image-size HANDLE) => (W . H) */
+static emacs_value
+Fimage_size (emacs_env *env, ptrdiff_t n, emacs_value *args, void *data)
+{
+  (void) n, (void) data;
+  double w, h;
+  if (is_buffer (env, args[0]))
+    {
+      buffer *b = env->get_user_ptr (env, args[0]);
+      if (pending (env))
+        return Qnil;
+      w = b->width;
+      h = b->height;
+    }
+  else
+    {
+#ifdef A2UI_HAVE_RSVG
+      RsvgHandle *svg = svg_handle (env, args[0]);
+      if (!svg)
+        return pending (env) ? Qnil : fail (env, "Not an image handle");
+      if (!rsvg_handle_get_intrinsic_size_in_pixels (svg, &w, &h))
+        {
+          gboolean has_box;
+          RsvgRectangle box;
+          rsvg_handle_get_intrinsic_dimensions (svg, NULL, NULL, NULL, NULL,
+                                                &has_box, &box);
+          if (!has_box)
+            return fail (env, "The SVG has no size");
+          w = box.width;
+          h = box.height;
+        }
+#else
+      return pending (env) ? Qnil : fail (env, "Not an image handle");
+#endif
+    }
+  emacs_value v[2] = { env->make_float (env, w), env->make_float (env, h) };
+  return env->funcall (env, Qcons, 2, v);
 }
 
 /* (a2ui-canvas-write-png TARGET W H FILE) */
@@ -806,6 +1146,17 @@ Fversion (emacs_env *env, ptrdiff_t n, emacs_value *args, void *data)
 {
   (void) n, (void) args, (void) data;
   return env->make_integer (env, A2UI_CANVAS_MODULE_VERSION);
+}
+
+static emacs_value
+Fsvg_supported (emacs_env *env, ptrdiff_t n, emacs_value *args, void *data)
+{
+  (void) env, (void) n, (void) args, (void) data;
+#ifdef A2UI_HAVE_RSVG
+  return Qt;
+#else
+  return Qnil;
+#endif
 }
 
 static emacs_value
@@ -856,6 +1207,7 @@ emacs_module_init (struct emacs_runtime *runtime)
   Qlist = global (env, "list");
   Qvector = global (env, "vector");
   Qcdr = global (env, "cdr");
+  Qcons = global (env, "cons");
   Qplist_get = global (env, "plist-get");
   Qdata_width = global (env, ":data-width");
   Qdata_height = global (env, ":data-height");
@@ -870,6 +1222,12 @@ emacs_module_init (struct emacs_runtime *runtime)
   Qunclip = global (env, "unclip");
   Qtranslate = global (env, "translate");
   Quntranslate = global (env, "untranslate");
+  Qmarks = global (env, "marks");
+  Qgradient = global (env, "gradient");
+  Qimage = global (env, "image");
+  Qsvg = global (env, "svg");
+  Qdot = global (env, "dot");
+  Qbar = global (env, "bar");
   QM = global (env, "M");
   QL = global (env, "L");
   QC = global (env, "C");
@@ -902,9 +1260,23 @@ emacs_module_init (struct emacs_runtime *runtime)
          "[X Y W H] in logical pixels, limits the paint.  Return t.\n"
          "See module/a2ui-canvas-module.c for the ops.\n\n"
          "(fn TARGET W H SCALE OPS &optional CLIP)");
-  defun (env, "a2ui-canvas-buffer", 2, 2, Fbuffer,
-         "Return a new W by H pixel buffer owned by the canvas module."
-         "\n\n(fn W H)");
+  defun (env, "a2ui-canvas-module-svg-supported", 0, 0, Fsvg_supported,
+         "Return t when the canvas module was built with librsvg.");
+  defun (env, "a2ui-canvas-buffer", 2, 3, Fbuffer,
+         "Return a new W by H pixel buffer owned by the canvas module.\n"
+         "PIXELS, a vector of W times H ARGB fixnums row by row, fills\n"
+         "it; without it, it is transparent.  A buffer is a target of\n"
+         "`a2ui-canvas-paint' and the handle of an `image' op."
+         "\n\n(fn W H &optional PIXELS)");
+  defun (env, "a2ui-canvas-svg", 1, 1, Fsvg,
+         "Parse the SVG document STRING, and return a handle for `svg' ops.\n"
+         "Signal an error when it does not parse, or when the module was\n"
+         "built without librsvg (see `a2ui-canvas-module-svg-supported')."
+         "\n\n(fn STRING)");
+  defun (env, "a2ui-canvas-image-size", 1, 1, Fimage_size,
+         "Return (W . H), the size of image HANDLE in logical pixels.\n"
+         "HANDLE is a buffer from `a2ui-canvas-buffer' or a handle from\n"
+         "`a2ui-canvas-svg'.\n\n(fn HANDLE)");
   defun (env, "a2ui-canvas-write-png", 4, 4, Fwrite_png,
          "Write TARGET, W by H device pixels, to FILE as a PNG."
          "\n\n(fn TARGET W H FILE)");
