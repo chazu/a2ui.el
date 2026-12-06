@@ -45,6 +45,12 @@
 ;;   ops changed.
 ;; - Colours and fonts come from the user's faces.  A theme change or
 ;;   a text scale change repaints every strip.
+;; - `a2ui-canvas-insert-surface' puts the same strips inside another
+;;   buffer, such as a chat buffer, as read-only lines with the
+;;   surface's keys as their `keymap' property.
+;; - `a2ui-surface-toggle-renderer' shows a surface with vui instead,
+;;   in the same place, and back.  `a2ui-renderer', in `a2ui', chooses
+;;   the renderer of a new surface.
 ;;
 ;; Input (section 5 of the design):
 ;;
@@ -251,18 +257,27 @@ is non-nil and the compiled file exists."
        (fboundp 'a2ui-canvas-module-version)
        (eql (a2ui-canvas-module-version) a2ui-canvas--module-version)))
 
+(defun a2ui-canvas-unavailable-reason (&optional frame)
+  "Return why FRAME cannot show canvas surfaces, a string, or nil if it can.
+FRAME defaults to the selected frame.  See `a2ui-canvas-available-p'."
+  (cond ((not (display-graphic-p frame)) "the frame is not graphical")
+        ((not (image-type-available-p 'canvas))
+         "this Emacs has no canvas images (they need Emacs 32)")
+        ((not (fboundp 'canvas-refresh)) "this Emacs has no `canvas-refresh'")
+        ((not (a2ui-canvas-module-p))
+         "the canvas module is not built, or is of another version; \
+run `make canvas-module' or M-x a2ui-canvas-module-compile")
+        ((not (a2ui-canvas-module-canvas-supported))
+         "the canvas module was built against an emacs-module.h without canvases")))
+
 (defun a2ui-canvas-available-p (&optional frame)
   "Return non-nil when FRAME can show surfaces painted by the canvas module.
 FRAME defaults to the selected frame.  That needs a graphical
 frame, an Emacs with canvas images and `canvas-refresh', and the
 canvas module, loaded, of the right version, and built against an
-emacs-module.h with canvas support."
-  (and (display-graphic-p frame)
-       (image-type-available-p 'canvas)
-       (fboundp 'canvas-refresh)
-       (a2ui-canvas-module-p)
-       (a2ui-canvas-module-canvas-supported)
-       t))
+emacs-module.h with canvas support.  `a2ui-canvas-unavailable-reason'
+tells which of these is missing."
+  (null (a2ui-canvas-unavailable-reason frame)))
 
 ;;;;; Compiling it
 
@@ -414,10 +429,21 @@ input method composes at point, or nil.
 
 A strip whose OPS are (native . X) is a line that shows a native
 image, SPEC, X pixels from the left, in place of canvas strips: see
-:slots in `a2ui-canvas-layout-surface'."
+:slots in `a2ui-canvas-layout-surface'.
+
+FOCUS-LINE is the index of the strip that held the focused node the
+last time point followed it.
+
+An inline view shows its surface inside another buffer, such as a
+chat buffer, between the markers START and END.  NEWLINE is non-nil
+when its text starts with a newline, because it was put in the middle
+of a line.  PROPERTIES is a plist of more text properties for its
+text, and KEYMAP the keymap of its text.  A view of a buffer of its
+own has nil START."
   session surface-id buffer width scale strips layout nodes
   focus hover modal timer theme fonts
-  field field-key field-model (field-scroll 0) field-composing)
+  field field-key field-model (field-scroll 0) field-composing
+  focus-line start end newline properties keymap)
 
 (defvar a2ui-canvas--views (make-hash-table :test 'eq :weakness 'key)
   "Canvas views by session: a table from surface id to view.")
@@ -425,6 +451,12 @@ image, SPEC, X pixels from the left, in place of canvas strips: see
 (defvar-local a2ui-canvas--view nil
   "The canvas view of the surface in this buffer.")
 (put 'a2ui-canvas--view 'permanent-local t)
+
+(defvar a2ui-canvas--inline (make-hash-table :test 'eq :weakness 'key)
+  "Inline canvas views by session: a list of views.")
+
+(defvar-local a2ui-canvas--inline-views nil
+  "The inline canvas views in this buffer.")
 
 (defun a2ui-canvas-view (session surface-id)
   "Return the live canvas view of SESSION's SURFACE-ID, or nil."
@@ -626,36 +658,50 @@ A text frame shows it in place of the strip's image."
               (a2ui-canvas-view-surface-id view) count)
     (format "[part %d of %d]" (1+ index) count)))
 
-(defun a2ui-canvas--insert-strips (view)
-  "Fill VIEW's buffer with one line per strip, keeping point's line.
-A surface without strips shows a waiting message."
+(defun a2ui-canvas--strips-text (view)
+  "Return the text of VIEW's strips, one line per strip.
+Each line shows its strip's image, and has the strip's index as its
+`a2ui-canvas-strip' property.  A surface without strips shows a
+waiting message."
   (let* ((strips (a2ui-canvas-view-strips view))
          (count (length strips))
-         (inhibit-read-only t)
-         (line (line-number-at-pos))
-         (windows (mapcar (lambda (w) (cons w (with-current-buffer (window-buffer w)
-                                                 (line-number-at-pos (window-start w)))))
-                          (get-buffer-window-list (current-buffer) nil t))))
-    (erase-buffer)
+         (lines nil))
     (if (= count 0)
-        (insert (propertize "Waiting for agent…" 'face 'shadow))
+        (propertize "Waiting for agent…" 'face 'shadow)
       (dotimes (i count)
-        (unless (= i 0) (insert "\n"))
         (let ((strip (aref strips i)))
-          (when (and (a2ui-canvas--native-p strip) (> (cdr (nth 2 strip)) 0))
-            (insert (propertize " " 'display `(space :width (,(cdr (nth 2 strip))))
-                                'a2ui-canvas-strip i 'rear-nonsticky t)))
-          (insert (propertize (a2ui-canvas--placeholder view i count)
-                              'display (car strip)
-                              'a2ui-canvas-strip i
-                              'rear-nonsticky t)))))
-    (goto-char (point-min))
-    (forward-line (1- line))
-    (pcase-dolist (`(,window . ,start) windows)
-      (set-window-start window (save-excursion (goto-char (point-min))
-                                               (forward-line (1- start))
-                                               (point))
-                        t))))
+          (push (concat
+                 (when (and (a2ui-canvas--native-p strip) (> (cdr (nth 2 strip)) 0))
+                   (propertize " " 'display `(space :width (,(cdr (nth 2 strip))))
+                               'a2ui-canvas-strip i 'rear-nonsticky t))
+                 (propertize (a2ui-canvas--placeholder view i count)
+                             'display (car strip)
+                             'a2ui-canvas-strip i
+                             'rear-nonsticky t))
+                lines)))
+      (mapconcat #'identity (nreverse lines) "\n"))))
+
+(defun a2ui-canvas--insert-strips (view)
+  "Put VIEW's strips in its buffer, one line per strip.
+A view of a buffer of its own fills the buffer, and keeps point's
+line.  An inline view replaces its region: see
+`a2ui-canvas--insert-inline'."
+  (if (a2ui-canvas-view-start view)
+      (a2ui-canvas--insert-inline view)
+    (let* ((inhibit-read-only t)
+           (line (line-number-at-pos))
+           (windows (mapcar (lambda (w) (cons w (with-current-buffer (window-buffer w)
+                                                   (line-number-at-pos (window-start w)))))
+                            (get-buffer-window-list (current-buffer) nil t))))
+      (erase-buffer)
+      (insert (a2ui-canvas--strips-text view))
+      (goto-char (point-min))
+      (forward-line (1- line))
+      (pcase-dolist (`(,window . ,start) windows)
+        (set-window-start window (save-excursion (goto-char (point-min))
+                                                 (forward-line (1- start))
+                                                 (point))
+                          t)))))
 
 (defun a2ui-canvas--native-p (strip)
   "Return non-nil when STRIP is a line with a native image, not a canvas."
@@ -760,7 +806,9 @@ displayed yet fails silently.  Other errors show a message."
 
 (defun a2ui-canvas-render (view)
   "Render VIEW now: lay its surface out and repaint its changed strips.
-When the surface was deleted, kill VIEW's buffer instead.
+When the surface was deleted, kill VIEW's buffer instead.  An inline
+view puts a line saying so in place of its strips, and one whose
+text is gone from its buffer is forgotten.
 
 Each strip's ops are compared with `equal' to those last painted
 into it, and only strips whose ops differ are painted and
@@ -774,10 +822,19 @@ fails keeps nil ops, and the next render paints it."
   (let ((buffer (a2ui-canvas-view-buffer view)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
-        (if-let* ((surface (a2ui-session-surface (a2ui-canvas-view-session view)
-                                                 (a2ui-canvas-view-surface-id view))))
-            (a2ui-canvas--render-surface view surface)
-          (kill-buffer buffer))))))
+        (let ((surface (a2ui-session-surface (a2ui-canvas-view-session view)
+                                             (a2ui-canvas-view-surface-id view))))
+          (cond ((not (a2ui-canvas-view-start view))
+                 (if surface
+                     (a2ui-canvas--render-surface view surface)
+                   (kill-buffer buffer)))
+                ((not (a2ui-canvas--inline-live-p view))
+                 (a2ui-canvas--detach view))
+                (surface (a2ui-canvas--render-surface view surface))
+                (t (a2ui-canvas-remove-inline
+                    view (propertize (format "Surface %s was deleted.\n"
+                                             (a2ui-canvas-view-surface-id view))
+                                     'face 'shadow)))))))))
 
 (defun a2ui-canvas--render-surface (view surface)
   "Lay SURFACE out in VIEW, in its buffer, and repaint changed strips."
@@ -860,12 +917,15 @@ More calls before the timer runs give no more renders."
     (setf (nth 2 strip) nil))
   (a2ui-canvas-schedule view))
 
+(defun a2ui-canvas--buffer-views (buffer)
+  "Return the canvas views in BUFFER: its own, and its inline views."
+  (let ((own (buffer-local-value 'a2ui-canvas--view buffer)))
+    (append (and own (list own))
+            (buffer-local-value 'a2ui-canvas--inline-views buffer))))
+
 (defun a2ui-canvas--all-views ()
-  "Return every live canvas view."
-  (let (views)
-    (dolist (buffer (buffer-list) (nreverse views))
-      (when-let* ((view (buffer-local-value 'a2ui-canvas--view buffer)))
-        (push view views)))))
+  "Return every live canvas view, inline views included."
+  (mapcan (lambda (buffer) (a2ui-canvas--buffer-views buffer)) (buffer-list)))
 
 (defun a2ui-canvas-rebuild-all (&rest _)
   "Rebuild every canvas view, as after a theme change.
@@ -874,22 +934,23 @@ The cache of text measurements is cleared too."
   (mapc #'a2ui-canvas-rebuild (a2ui-canvas--all-views)))
 
 (defun a2ui-canvas--text-scale-changed ()
-  "Rebuild the current buffer's canvas view after a text scale change."
-  (when a2ui-canvas--view
-    (a2ui-canvas-rebuild a2ui-canvas--view)))
+  "Rebuild the current buffer's canvas views after a text scale change."
+  (mapc #'a2ui-canvas-rebuild (a2ui-canvas--buffer-views (current-buffer))))
 
 (defun a2ui-canvas--window-changed (window)
-  "Render the surface in WINDOW again if it needs it.
-That is when its width or scale changed, or when a strip is not
-painted, as after a paint that failed while the buffer was hidden."
-  (when-let* ((view (buffer-local-value 'a2ui-canvas--view (window-buffer window)))
-              (shown (a2ui-canvas--window (a2ui-canvas-view-buffer view))))
-    (unless (and (eql (a2ui-canvas--width view shown) (a2ui-canvas-view-width view))
-                 (eql (a2ui-canvas--scale (window-frame shown))
-                      (a2ui-canvas-view-scale view))
-                 (not (seq-some (lambda (strip) (null (nth 2 strip)))
-                                (a2ui-canvas-view-strips view))))
-      (a2ui-canvas-schedule view))))
+  "Render the surfaces in WINDOW again if they need it.
+That is when a surface's width or scale changed, or when a strip is
+not painted, as after a paint that failed while the buffer was
+hidden.  The surfaces are the view of WINDOW's buffer and its inline
+views."
+  (when-let* ((shown (a2ui-canvas--window (window-buffer window))))
+    (dolist (view (a2ui-canvas--buffer-views (window-buffer window)))
+      (unless (and (eql (a2ui-canvas--width view shown) (a2ui-canvas-view-width view))
+                   (eql (a2ui-canvas--scale (window-frame shown))
+                        (a2ui-canvas-view-scale view))
+                   (not (seq-some (lambda (strip) (null (nth 2 strip)))
+                                  (a2ui-canvas-view-strips view))))
+        (a2ui-canvas-schedule view)))))
 
 ;;;;; Images
 
@@ -928,8 +989,8 @@ TOKEN is as in `a2ui-canvas--images'.  Bytes over
 (defun a2ui-canvas--image-arrived (surface)
   "Show the image fetched for SURFACE, in vui and on the canvas."
   (a2ui-vui-refresh surface)
-  (when-let* ((view (a2ui-canvas-view (a2ui-surface-session surface) (a2ui-surface-id surface))))
-    (a2ui-canvas-schedule view)))
+  (mapc #'a2ui-canvas-schedule
+        (a2ui-canvas--surface-views (a2ui-surface-session surface) (a2ui-surface-id surface))))
 
 (defun a2ui-canvas--fetch-image (surface url)
   "Fetch the image at URL in the background, then render SURFACE again."
@@ -965,11 +1026,6 @@ http(s) URL that may be fetched without asking is fetched here."
 ;; fields.  Focus and hover survive a new layout by key.  Neither
 ;; lays the surface out again: they add ops on top of the layout's,
 ;; so only the strips those ops meet are repainted.
-
-(defvar-local a2ui-canvas--focus-line nil
-  "The buffer line of the strip that held the focused node last time.
-A render moves point there only when that line changes, so a
-scroll by the user stays where it is.")
 
 (defun a2ui-canvas--entry (view key)
   "Return the (KEY TYPE BOX) of interactive node KEY of VIEW, or nil."
@@ -1014,25 +1070,54 @@ the `link' colour."
 (defun a2ui-canvas--follow-focus (view &optional force)
   "Put point on the buffer line of the strip that holds VIEW's focus.
 Emacs then scrolls the windows that show it to that line.  Without
-FORCE, point moves only when that line changed since the last time."
+FORCE, point moves only when that line changed since the last time.
+In the buffer of an inline view, only a point that is in the
+surface's region moves, unless FORCE."
   (when-let* ((entry (a2ui-canvas--entry view (a2ui-canvas-view-focus view)))
               (buffer (a2ui-canvas-view-buffer view))
               ((buffer-live-p buffer)))
     (with-current-buffer buffer
       (let ((line (or (a2ui-canvas--strip-index view (max 0 (aref (nth 2 entry) 1))) 0)))
-        (when (or force (not (eql line a2ui-canvas--focus-line)))
-          (setq a2ui-canvas--focus-line line)
-          (let ((pos (save-excursion (goto-char (point-min))
-                                     (forward-line line)
-                                     (point))))
-            (goto-char pos)
-            (dolist (window (get-buffer-window-list buffer nil t))
-              (set-window-point window pos))))))))
+        (when (or force (not (eql line (a2ui-canvas-view-focus-line view))))
+          (setf (a2ui-canvas-view-focus-line view) line)
+          (when-let* ((pos (a2ui-canvas--strip-pos view line)))
+            (if (not (a2ui-canvas-view-start view))
+                (progn
+                  (goto-char pos)
+                  (dolist (window (get-buffer-window-list buffer nil t))
+                    (set-window-point window pos)))
+              (let ((bounds (a2ui-canvas--bounds view)))
+                (when (or force (a2ui-canvas--within-p bounds (point)))
+                  (goto-char pos))
+                (dolist (window (get-buffer-window-list buffer nil t))
+                  (when (a2ui-canvas--within-p bounds (window-point window))
+                    (set-window-point window pos)))))))))))
+
+(defun a2ui-canvas--bounds (view)
+  "Return (START . END), the positions of VIEW's text in its buffer.
+That is the whole buffer for a view of a buffer of its own, and the
+region of an inline view.  Call it in VIEW's buffer."
+  (if-let* ((start (a2ui-canvas-view-start view)))
+      (cons (marker-position start) (marker-position (a2ui-canvas-view-end view)))
+    (cons (point-min) (point-max))))
+
+(defun a2ui-canvas--within-p (bounds pos)
+  "Return non-nil when POS is in BOUNDS, a (START . END) of positions."
+  (and (car bounds) (<= (car bounds) pos) (< pos (cdr bounds))))
+
+(defun a2ui-canvas--strip-pos (view index)
+  "Return the position where strip INDEX of VIEW starts, or nil.
+Call it in VIEW's buffer."
+  (let ((bounds (a2ui-canvas--bounds view)))
+    (and (car bounds)
+         (text-property-any (car bounds) (cdr bounds) 'a2ui-canvas-strip index))))
 
 (defun a2ui-canvas--current-view ()
   "Return the canvas view of the current buffer, laid out.
-Signal a `user-error' when the buffer has none."
+In a buffer with inline surfaces, that is the view at point.  Signal
+a `user-error' when there is none."
   (let ((view (or a2ui-canvas--view
+                  (get-text-property (point) 'a2ui-canvas-view)
                   (user-error "This buffer shows no canvas surface"))))
     (unless (a2ui-canvas-view-layout view)
       (a2ui-canvas-render view))
@@ -1490,10 +1575,17 @@ That is a field's value, or the label of anything else."
 ;;;;;; Mouse
 
 (defun a2ui-canvas--event-view (event)
-  "Return the canvas view under mouse EVENT, or nil."
-  (let* ((window (posn-window (event-start event)))
-         (buffer (if (windowp window) (window-buffer window) (current-buffer))))
-    (buffer-local-value 'a2ui-canvas--view buffer)))
+  "Return the canvas view under mouse EVENT, or nil.
+That is the view of the buffer under EVENT, or the inline view at the
+position under it."
+  (let* ((posn (event-start event))
+         (window (posn-window posn))
+         (buffer (if (windowp window) (window-buffer window) (current-buffer)))
+         (pos (posn-point posn)))
+    (or (buffer-local-value 'a2ui-canvas--view buffer)
+        (with-current-buffer buffer
+          (and (integerp pos) (<= (point-min) pos) (< pos (point-max))
+               (get-text-property pos 'a2ui-canvas-view))))))
 
 (defun a2ui-canvas--event-xy (view event)
   "Return (X . Y), the surface pixel of VIEW under mouse EVENT, or nil.
@@ -1672,19 +1764,23 @@ Mouse events are left out: the canvas hit-tests clicks itself."
 (defun a2ui-canvas--update-keymap (view)
   "Give VIEW's buffer the keys of its focused node.
 A focused Chart, Heatmap or Diagram adds its vui keys over
-`a2ui-canvas-mode-map'; anything else leaves that map alone."
+`a2ui-canvas-mode-map'; anything else leaves that map alone.  An
+inline view puts the map on its text instead, as its `keymap'
+property: see `a2ui-canvas--inline-keymap'."
   (let* ((node (a2ui-canvas-focused-node view))
          (buffer (a2ui-canvas-view-buffer view))
          (commands (and (a2ui-canvas-layout-chart-p node)
                         (a2ui-session-surface (a2ui-canvas-view-session view)
                                               (a2ui-canvas-view-surface-id view))
-                        (a2ui-canvas--node-commands view node))))
+                        (a2ui-canvas--node-commands view node)))
+         (keys (and commands (a2ui-canvas--command-map view (car commands)))))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
-        (use-local-map (if commands
-                           (make-composed-keymap (a2ui-canvas--command-map view (car commands))
-                                                 a2ui-canvas-mode-map)
-                         a2ui-canvas-mode-map))))))
+        (if (a2ui-canvas-view-start view)
+            (a2ui-canvas--set-inline-keymap view keys)
+          (use-local-map (if keys
+                             (make-composed-keymap keys a2ui-canvas-mode-map)
+                           a2ui-canvas-mode-map)))))))
 
 (defun a2ui-canvas--datum-act (view node index)
   "Focus datum INDEX of chart-like NODE of VIEW, show it, and send the action.
@@ -1839,7 +1935,9 @@ with point at the end.  When the data model's value of the edited
 field changed since the hidden buffer took it or wrote it, as when
 the agent sets it, the hidden buffer takes the new value.
 `a2ui-canvas-field-mode' is on in VIEW's buffer exactly while a
-field is edited."
+field is edited.  An inline view does not turn that mode on, which
+would take the keys of the whole buffer: its text's keymap has the
+mode's keys instead."
   (let ((node (a2ui-canvas--field-node view))
         (buffer (a2ui-canvas-view-buffer view)))
     (if (null node)
@@ -1859,7 +1957,7 @@ field is edited."
               ((not (equal value (a2ui-canvas-view-field-model view)))
                (a2ui-canvas--field-load field value)
                (setf (a2ui-canvas-view-field-model view) value)))))
-    (when (buffer-live-p buffer)
+    (when (and (buffer-live-p buffer) (not (a2ui-canvas-view-start view)))
       (with-current-buffer buffer
         (let ((on (and node t)))
           (unless (eq on a2ui-canvas-field-mode)
@@ -2116,15 +2214,6 @@ and \\[a2ui-edit-abort] cancels."
       (user-error "No text field has focus; TAB moves to one"))
     (a2ui-canvas--edit-text view node)))
 
-;;;;;; Renderer toggle
-
-(defun a2ui-surface-toggle-renderer ()
-  "Show the surface of the current buffer in the other renderer.
-Renderer selection (story R10 of docs/canvas-renderer.md) completes
-this command.  Until then it only says that it cannot."
-  (interactive)
-  (user-error "Switching a surface between the canvas and vui is not available yet"))
-
 (defvar-keymap a2ui-canvas-mode-map
   :doc "Keymap of `a2ui-canvas-mode'.
 Hot spots of a strip's :map prefix their mouse events with
@@ -2151,11 +2240,19 @@ Hot spots of a strip's :map prefix their mouse events with
 
 ;;;;; Mounting
 
+(defun a2ui-canvas--surface-views (session surface-id)
+  "Return the live canvas views of SESSION's SURFACE-ID.
+They are the view of its own buffer, if it has one, and its inline
+views."
+  (let ((own (a2ui-canvas-view session surface-id)))
+    (append (and own (list own))
+            (seq-filter (lambda (view) (equal (a2ui-canvas-view-surface-id view) surface-id))
+                        (a2ui-canvas--session-inline-views session)))))
+
 (defun a2ui-canvas--on-change (session surface-id)
-  "Schedule a render of SESSION's SURFACE-ID, when a canvas view shows it.
+  "Schedule a render of SESSION's SURFACE-ID, in each canvas view of it.
 A surface no canvas view shows is left to other renderers."
-  (when-let* ((view (a2ui-canvas-view session surface-id)))
-    (a2ui-canvas-schedule view)))
+  (mapc #'a2ui-canvas-schedule (a2ui-canvas--surface-views session surface-id)))
 
 (defun a2ui-canvas-attach (session)
   "Make the canvas renderer a change listener of SESSION.
@@ -2169,17 +2266,28 @@ An existing `on-change-fn' keeps being called."
               (a2ui-canvas--on-change session surface-id)))))
   session)
 
+(defun a2ui-canvas--detach (view)
+  "Stop VIEW: cancel its render, kill its field buffer, and forget it.
+Its text stays in its buffer."
+  (when-let* ((timer (a2ui-canvas-view-timer view)))
+    (cancel-timer timer)
+    (setf (a2ui-canvas-view-timer view) nil))
+  (when (buffer-live-p (a2ui-canvas-view-field view))
+    (kill-buffer (a2ui-canvas-view-field view)))
+  (let ((session (a2ui-canvas-view-session view)))
+    (if (a2ui-canvas-view-start view)
+        (progn
+          (puthash session (delq view (gethash session a2ui-canvas--inline)) a2ui-canvas--inline)
+          (when (buffer-live-p (a2ui-canvas-view-buffer view))
+            (with-current-buffer (a2ui-canvas-view-buffer view)
+              (setq a2ui-canvas--inline-views (delq view a2ui-canvas--inline-views)))))
+      (when-let* ((views (gethash session a2ui-canvas--views)))
+        (when (eq (gethash (a2ui-canvas-view-surface-id view) views) view)
+          (remhash (a2ui-canvas-view-surface-id view) views))))))
+
 (defun a2ui-canvas--teardown ()
-  "Forget the current buffer's view, when the buffer is killed."
-  (when-let* ((view a2ui-canvas--view))
-    (when-let* ((timer (a2ui-canvas-view-timer view)))
-      (cancel-timer timer)
-      (setf (a2ui-canvas-view-timer view) nil))
-    (when (buffer-live-p (a2ui-canvas-view-field view))
-      (kill-buffer (a2ui-canvas-view-field view)))
-    (when-let* ((views (gethash (a2ui-canvas-view-session view) a2ui-canvas--views)))
-      (when (eq (gethash (a2ui-canvas-view-surface-id view) views) view)
-        (remhash (a2ui-canvas-view-surface-id view) views)))))
+  "Forget the current buffer's views, when the buffer is killed."
+  (mapc #'a2ui-canvas--detach (a2ui-canvas--buffer-views (current-buffer))))
 
 (defun a2ui-canvas-refresh (&rest _)
   "Render the surface in the current buffer again, repainting every strip."
@@ -2196,8 +2304,9 @@ picker, and the arrow keys step a Slider, switch Tabs and move
 between options.  A focused TextField is edited in place with the
 usual editing keys (see `a2ui-canvas-field-mode'), and
 \\[a2ui-canvas-edit-text] edits a longText field in a buffer of its
-own.  \\`M-w' copies the focused component's text, and
-\\[a2ui-canvas-close-modal] closes an open Modal.
+own.  \\`M-w' copies the focused component's text,
+\\[a2ui-canvas-close-modal] closes an open Modal, and
+\\[a2ui-surface-toggle-renderer] shows the surface with vui instead.
 
 \\{a2ui-canvas-mode-map}"
   (setq-local line-spacing 0
@@ -2211,38 +2320,298 @@ own.  \\`M-w' copies the focused component's text, and
   (add-hook 'window-buffer-change-functions #'a2ui-canvas--window-changed nil t)
   (add-hook 'kill-buffer-hook #'a2ui-canvas--teardown nil t))
 
+(defun a2ui-canvas--watch ()
+  "Rebuild canvas views when the theme or a text scale changes."
+  (add-hook 'enable-theme-functions #'a2ui-canvas-rebuild-all)
+  (add-hook 'disable-theme-functions #'a2ui-canvas-rebuild-all)
+  (add-hook 'text-scale-mode-hook #'a2ui-canvas--text-scale-changed))
+
+(defun a2ui-canvas-mount-in (session surface-id buffer)
+  "Mount SESSION's SURFACE-ID in BUFFER, on canvas strips, and return the view.
+Whatever BUFFER showed before is erased.  BUFFER is not displayed,
+and its first render is scheduled."
+  (a2ui-canvas-attach session)
+  (a2ui-canvas--watch)
+  (let ((view (a2ui-canvas-view--make :session session :surface-id surface-id
+                                      :buffer buffer)))
+    (with-current-buffer buffer
+      (a2ui-canvas-mode)
+      (let ((inhibit-read-only t))
+        (erase-buffer))
+      (setq a2ui-canvas--view view
+            a2ui-vui-session session
+            a2ui-vui-surface-id surface-id)
+      (a2ui-surface-mode 1)
+      (setq-local revert-buffer-function #'a2ui-canvas-refresh))
+    (puthash surface-id view (gethash session a2ui-canvas--views))
+    (a2ui-canvas-schedule view)
+    view))
+
 (defun a2ui-canvas-mount (session surface-id)
   "Mount SESSION's SURFACE-ID in a canvas buffer, and return the buffer.
 A surface that has a canvas view keeps its buffer.  The buffer is
 not displayed, and its first render is scheduled."
   (a2ui-canvas-attach session)
-  (add-hook 'enable-theme-functions #'a2ui-canvas-rebuild-all)
-  (add-hook 'disable-theme-functions #'a2ui-canvas-rebuild-all)
-  (add-hook 'text-scale-mode-hook #'a2ui-canvas--text-scale-changed)
   (if-let* ((view (a2ui-canvas-view session surface-id)))
       (a2ui-canvas-view-buffer view)
-    (let* ((buffer (get-buffer-create (a2ui-vui--buffer-name surface-id)))
-           (view (a2ui-canvas-view--make :session session :surface-id surface-id
-                                         :buffer buffer)))
-      (with-current-buffer buffer
-        (a2ui-canvas-mode)
-        (setq a2ui-canvas--view view
-              a2ui-vui-session session
-              a2ui-vui-surface-id surface-id)
-        (a2ui-surface-mode 1)
-        (setq-local revert-buffer-function #'a2ui-canvas-refresh))
-      (puthash surface-id view (gethash session a2ui-canvas--views))
-      (a2ui-canvas-schedule view)
-      buffer)))
+    (a2ui-canvas-view-buffer
+     (a2ui-canvas-mount-in session surface-id
+                           (get-buffer-create (a2ui-vui--buffer-name surface-id))))))
 
 (defun a2ui-canvas-show-surface (session surface-id)
   "Display SURFACE-ID of SESSION on canvas strips, and return its buffer.
 The buffer is mounted when needed, displayed with
-`a2ui-vui-display-action', and rendered at once at its window's width."
+`a2ui-vui-display-action', and rendered at once at its window's width.
+`a2ui-show-surface' calls this when the canvas is the renderer."
   (let ((buffer (a2ui-canvas-mount session surface-id)))
     (display-buffer buffer a2ui-vui-display-action)
     (a2ui-canvas-render (buffer-local-value 'a2ui-canvas--view buffer))
     buffer))
+
+;;;;; Inline surfaces
+
+;; Section 8 of the design.  A surface inside a chat buffer (agent-shell,
+;; gptel) is the same stack of strips, put in the buffer between two
+;; markers as read-only lines.  The lines carry the view as their
+;; `a2ui-canvas-view' property, and its keys as their `keymap'
+;; property, so the keys of `a2ui-canvas-mode-map' work while point is
+;; on the surface, and the rest of the buffer keeps its own keys.
+;; There is no hover mark, because the chat buffer does not track the
+;; mouse.
+
+(defun a2ui-canvas--session-inline-views (session)
+  "Return SESSION's live inline canvas views, and forget the dead ones."
+  (let ((views (gethash session a2ui-canvas--inline)))
+    (dolist (view views)
+      (unless (a2ui-canvas--inline-live-p view)
+        (a2ui-canvas--detach view)))
+    (gethash session a2ui-canvas--inline)))
+
+(defun a2ui-canvas--inline-live-p (view)
+  "Return non-nil when inline VIEW's text is still in its buffer."
+  (let ((buffer (a2ui-canvas-view-buffer view))
+        (start (a2ui-canvas-view-start view)))
+    (and (buffer-live-p buffer)
+         (marker-position start)
+         (with-current-buffer buffer
+           (and (< (marker-position start) (point-max))
+                (eq (get-text-property (marker-position start) 'a2ui-canvas-view) view))))))
+
+(defun a2ui-canvas--inline-base-map ()
+  "Return the keys of `a2ui-canvas-mode-map' without those of its parent.
+The parent, `special-mode-map', has keys such as \\`g' and \\`q' that
+would act on the whole chat buffer."
+  (let ((map (copy-keymap a2ui-canvas-mode-map)))
+    (set-keymap-parent map nil)
+    map))
+
+(defun a2ui-canvas--inline-keymap (view &optional keys)
+  "Return the keymap of inline VIEW's text.
+It is the keys of `a2ui-canvas-field-mode-map' while a field is
+edited, then KEYS, the keys of a focused chart, then those of
+`a2ui-canvas-mode-map'."
+  (make-composed-keymap (delq nil (list (and (a2ui-canvas-view-field-key view)
+                                             a2ui-canvas-field-mode-map)
+                                        keys))
+                        (a2ui-canvas--inline-base-map)))
+
+(defun a2ui-canvas--set-inline-keymap (view keys)
+  "Give inline VIEW's text its keymap, with KEYS over the usual ones.
+Call it in VIEW's buffer."
+  (let ((map (a2ui-canvas--inline-keymap view keys))
+        (bounds (a2ui-canvas--bounds view)))
+    (setf (a2ui-canvas-view-keymap view) map)
+    (when (and (car bounds) (< (car bounds) (cdr bounds)))
+      (with-silent-modifications
+        (put-text-property (car bounds) (cdr bounds) 'keymap map)))))
+
+(defun a2ui-canvas--insert-inline (view)
+  "Replace inline VIEW's region with its strips, in its buffer.
+The text starts with a newline when VIEW's NEWLINE is set, and ends
+with one.  It is read-only and carries the view, its keymap and its
+PROPERTIES.  Point and the windows' points and starts keep their
+place: before the region, at the same line in it, or at the same
+distance after it."
+  (let* ((start (a2ui-canvas-view-start view))
+         (end (a2ui-canvas-view-end view))
+         (beg (marker-position start))
+         (old (marker-position end))
+         (text (concat (and (a2ui-canvas-view-newline view) "\n")
+                       (a2ui-canvas--strips-text view)
+                       "\n"))
+         (inhibit-read-only t)
+         (buffer-undo-list t)
+         (windows (get-buffer-window-list (current-buffer) nil t)))
+    (add-text-properties 0 (length text)
+                         (append (list 'a2ui-canvas-view view
+                                       'keymap (or (a2ui-canvas-view-keymap view)
+                                                   (a2ui-canvas--inline-keymap view))
+                                       'read-only t
+                                       'rear-nonsticky t)
+                                 (a2ui-canvas-view-properties view))
+                         text)
+    (cl-flet* ((where (pos)
+                 (cond ((< pos beg) (cons 'before pos))
+                       ((>= pos old) (cons 'after (- pos old)))
+                       (t (cons 'in (cl-count ?\n (buffer-substring-no-properties beg pos))))))
+               (back (place)
+                 (pcase place
+                   (`(before . ,pos) pos)
+                   (`(after . ,distance) (+ (marker-position end) distance))
+                   (`(in . ,lines) (save-excursion
+                                     (goto-char beg)
+                                     (forward-line lines)
+                                     (min (point) (max beg (1- (marker-position end)))))))))
+      (let ((point (where (point)))
+            (places (mapcar (lambda (w) (list w (where (window-point w)) (where (window-start w))))
+                            windows)))
+        (delete-region beg old)
+        (goto-char beg)
+        (insert text)
+        (set-marker start beg)
+        (set-marker end (point))
+        (goto-char (back point))
+        (pcase-dolist (`(,window ,wpoint ,wstart) places)
+          (set-window-point window (back wpoint))
+          (set-window-start window (back wstart) t))))))
+
+;;;###autoload
+(defun a2ui-canvas-insert-surface (session surface-id &optional position properties)
+  "Show SURFACE-ID of SESSION on canvas strips inside the current buffer.
+The strips go at POSITION, point by default, as read-only lines, and
+the rest of the buffer stays editable.  The surface is live, as in
+its own buffer, and the keys of `a2ui-canvas-mode-map' work while
+point is on it.  PROPERTIES, a plist, go on its text, e.g. (gptel
+ignore) to keep it out of a gptel prompt.  Return the view;
+`a2ui-render-inline-bounds' gives its region, and
+`a2ui-canvas-remove-inline' removes it.  `a2ui-insert-surface' calls
+this when the canvas is the renderer."
+  (a2ui-canvas-attach session)
+  (a2ui-canvas--watch)
+  (let* ((pos (or position (point)))
+         (view (a2ui-canvas-view--make
+                :session session :surface-id surface-id :buffer (current-buffer)
+                :start (copy-marker pos t) :end (copy-marker pos)
+                :newline (save-excursion (goto-char pos) (not (bolp)))
+                :properties properties)))
+    (push view a2ui-canvas--inline-views)
+    (push view (gethash session a2ui-canvas--inline))
+    (add-hook 'window-size-change-functions #'a2ui-canvas--window-changed nil t)
+    (add-hook 'window-buffer-change-functions #'a2ui-canvas--window-changed nil t)
+    (add-hook 'kill-buffer-hook #'a2ui-canvas--teardown nil t)
+    (a2ui-canvas--insert-inline view)
+    (a2ui-canvas-render view)
+    view))
+
+(defun a2ui-canvas-remove-inline (view &optional text)
+  "Remove inline VIEW from its buffer, and put TEXT in its place.
+TEXT is nil or a string.  Return the position where the region
+started, or nil when VIEW's buffer is dead."
+  (a2ui-canvas--detach view)
+  (let ((buffer (a2ui-canvas-view-buffer view))
+        (start (a2ui-canvas-view-start view))
+        (end (a2ui-canvas-view-end view)))
+    (prog1 (when (and (buffer-live-p buffer) (marker-position start))
+             (with-current-buffer buffer
+               (let ((inhibit-read-only t)
+                     (beg (marker-position start)))
+                 (save-excursion
+                   (delete-region beg (max beg (marker-position end)))
+                   (goto-char beg)
+                   (when text (insert text)))
+                 beg)))
+      (set-marker start nil)
+      (set-marker end nil))))
+
+(cl-defmethod a2ui-render-inline-bounds ((view a2ui-canvas-view))
+  "Return (START . END), the region of inline canvas VIEW, or nil."
+  (and (a2ui-canvas-view-start view)
+       (a2ui-canvas--inline-live-p view)
+       (cons (marker-position (a2ui-canvas-view-start view))
+             (marker-position (a2ui-canvas-view-end view)))))
+
+(defun a2ui-canvas--shows (session surface-id)
+  "Tell `a2ui-render-view-functions' where the canvas shows SURFACE-ID of SESSION."
+  (if-let* ((view (a2ui-canvas-view session surface-id)))
+      (a2ui-canvas-view-buffer view)
+    (and (seq-some (lambda (view) (equal (a2ui-canvas-view-surface-id view) surface-id))
+                   (a2ui-canvas--session-inline-views session))
+         'inline)))
+
+(add-hook 'a2ui-render-view-functions #'a2ui-canvas--shows)
+
+;;;;; Switching renderers
+
+;; The data model and the view state (the selected tab, a filter, a
+;; chart's focused datum) live in the core and in vui's store, which
+;; both renderers read.  So a surface moves from one renderer to the
+;; other with nothing lost but the focus.
+
+(defun a2ui-canvas--vui-inline-at (pos)
+  "Return the inline vui instance of an A2UI surface at POS, or nil."
+  (seq-find (lambda (instance)
+              (and (vui-instance-def instance)
+                   (eq (vui-component-def-name (vui-instance-def instance))
+                       'a2ui-vui-inline-view)
+                   (pcase (vui--inline-bounds instance)
+                     (`(,start . ,end) (and (<= start pos) (< pos end))))))
+            (bound-and-true-p vui--inline-instances)))
+
+(defun a2ui-canvas--require-available ()
+  "Signal a `user-error' unless the selected frame can show canvases."
+  (when-let* ((reason (a2ui-canvas-unavailable-reason)))
+    (user-error "The canvas renderer is not available: %s" reason)))
+
+;;;###autoload
+(defun a2ui-surface-toggle-renderer ()
+  "Show the surface here in the other renderer, in the same place.
+A surface buffer on canvas strips shows the surface with vui, and a
+vui surface buffer shows it on canvas strips.  Inside a chat buffer,
+the inline surface at point switches the same way.  The data model
+lives in the core, so its values stay.  Only the focus is lost.  The
+switch to the canvas needs a frame that can show it: see
+`a2ui-canvas-available-p'."
+  (interactive)
+  (let ((inline (and (not a2ui-canvas--view) (get-text-property (point) 'a2ui-canvas-view)))
+        (vui-inline (a2ui-canvas--vui-inline-at (point))))
+    (cond
+     (a2ui-canvas--view
+      (let* ((view a2ui-canvas--view)
+             (session (a2ui-canvas-view-session view))
+             (id (a2ui-canvas-view-surface-id view)))
+        (a2ui-canvas--detach view)
+        (when a2ui-canvas-field-mode (a2ui-canvas-field-mode -1))
+        (setq a2ui-canvas--view nil)
+        (let ((inhibit-read-only t))
+          (erase-buffer))
+        (a2ui-vui-mount session id (current-buffer))
+        (message "Surface %s: vui" id)))
+     (inline
+      (let* ((session (a2ui-canvas-view-session inline))
+             (id (a2ui-canvas-view-surface-id inline))
+             (properties (a2ui-canvas-view-properties inline))
+             (pos (a2ui-canvas-remove-inline inline)))
+        (a2ui-vui-insert-inline session id pos properties)
+        (message "Surface %s: vui" id)))
+     (vui-inline
+      (a2ui-canvas--require-available)
+      (let* ((props (vui-instance-props vui-inline))
+             (session (plist-get props :session))
+             (id (plist-get props :surface-id))
+             (pos (car (vui--inline-bounds vui-inline))))
+        (vui-unmount vui-inline)
+        (a2ui-canvas-insert-surface session id pos (plist-get props :properties))
+        (message "Surface %s: canvas" id)))
+     ((and a2ui-vui-session
+           (eq (car (a2ui-vui--view a2ui-vui-session a2ui-vui-surface-id)) (current-buffer)))
+      (a2ui-canvas--require-available)
+      (let ((session a2ui-vui-session)
+            (id a2ui-vui-surface-id)
+            (buffer (current-buffer)))
+        (vui-unmount buffer)
+        (a2ui-canvas-render (a2ui-canvas-mount-in session id buffer))
+        (message "Surface %s: canvas" id)))
+     (t (user-error "No A2UI surface here")))))
 
 (provide 'a2ui-canvas)
 ;;; a2ui-canvas.el ends here

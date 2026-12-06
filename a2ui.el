@@ -32,8 +32,11 @@
 ;; bound to a live data model.
 ;;
 ;; This file holds the user commands.  The protocol lives in
-;; `a2ui-core' and the renderer in `a2ui-vui'; other packages can use
-;; those two directly with their own transport.
+;; `a2ui-core'.  Two renderers draw surfaces: `a2ui-vui' as text, and
+;; `a2ui-canvas' as pixels on Emacs 32 canvas images, with a native
+;; module.  `a2ui-show-surface' and `a2ui-insert-surface' pick one of
+;; them through `a2ui-renderer'.  Other packages can use the core and
+;; a renderer directly with their own transport.
 ;;
 ;; To talk to an AG-UI agent, configure `a2ui-agui-agents' and run
 ;; `a2ui-agui-send'.  Without an agent, `a2ui-replay-file' feeds a
@@ -45,6 +48,7 @@
 
 (require 'a2ui-core)
 (require 'a2ui-vui)
+(require 'a2ui-canvas)
 (require 'a2ui-emacs)
 (require 'a2ui-tools)
 (require 'a2ui-agui)
@@ -69,6 +73,71 @@
   "When non-nil, record AG-UI traffic, one event per line."
   :type 'boolean
   :group 'a2ui)
+
+;;;; Renderer
+
+(defcustom a2ui-renderer 'auto
+  "Which renderer draws A2UI surfaces.
+`auto' uses the canvas renderer when the frame can show it (see
+`a2ui-canvas-available-p'), and vui otherwise.  `canvas' uses the
+canvas renderer, and says why it falls back to vui when the frame
+cannot show it.  `vui' always uses vui, the text renderer.
+
+The choice is made when a surface is first shown.  A surface keeps
+its renderer until \[a2ui-surface-toggle-renderer] switches it."
+  :type '(choice (const :tag "Canvas when available, else vui" auto)
+                 (const :tag "Canvas, with a message when it falls back" canvas)
+                 (const :tag "Vui" vui))
+  :group 'a2ui)
+
+(defun a2ui-choose-renderer (&optional frame)
+  "Return the renderer `a2ui-renderer' picks on FRAME: `canvas' or `vui'.
+FRAME defaults to the selected frame."
+  (pcase a2ui-renderer
+    ('vui 'vui)
+    ('canvas
+     (if-let* ((reason (a2ui-canvas-unavailable-reason frame)))
+         (progn (message "a2ui: the canvas renderer is not available (%s); using vui" reason)
+                'vui)
+       'canvas))
+    (_ (if (a2ui-canvas-available-p frame) 'canvas 'vui))))
+
+;;;###autoload
+(defun a2ui-display-surface (session surface-id)
+  "Display SURFACE-ID of SESSION in its buffer, mounting it if needed.
+A surface that a renderer shows already keeps its buffer and its
+renderer.  Otherwise `a2ui-choose-renderer' picks the renderer.
+The buffer is displayed with `a2ui-vui-display-action', unless
+`display-buffer-alist' overrides it.  Return the buffer.
+
+`a2ui-show-surface' is another name for this function.  vui is
+attached to SESSION in any case, so that new surfaces show by
+themselves."
+  (a2ui-vui-attach session)
+  (if-let* ((buffer (a2ui-render-surface-buffer session surface-id)))
+      (progn (display-buffer buffer a2ui-vui-display-action)
+             buffer)
+    (pcase (a2ui-choose-renderer)
+      ('canvas (a2ui-canvas-show-surface session surface-id))
+      (_ (a2ui-vui-show-surface session surface-id)))))
+
+;;;###autoload
+(defun a2ui-insert-surface (session surface-id &optional position properties)
+  "Show SURFACE-ID of SESSION inside the current buffer, at POSITION.
+POSITION defaults to point.  The surface is live, as in its own
+buffer, and the rest of the buffer stays editable.  PROPERTIES, a
+plist, go on its text, e.g. (gptel ignore) to keep it out of a gptel
+prompt.  `a2ui-choose-renderer' picks the renderer: the canvas puts
+strips in the buffer as read-only lines (`a2ui-canvas-insert-surface'),
+and vui its text (`a2ui-vui-insert-inline').
+
+Return the inline view: a canvas view or a vui instance.
+`a2ui-render-inline-bounds' gives its region.
+`a2ui-vui-insert-surface' is another name for this function."
+  (a2ui-vui-attach session)
+  (pcase (a2ui-choose-renderer)
+    ('canvas (a2ui-canvas-insert-surface session surface-id position properties))
+    (_ (a2ui-vui-insert-inline session surface-id position properties))))
 
 ;;;; Log
 
@@ -171,12 +240,15 @@ METADATA is shown after outbound messages that carry it."
 ;;;; Surface list
 
 (defun a2ui--live-surfaces ()
-  "Return (SESSION . SURFACE) for every surface the renderer knows."
-  (let (out)
-    (maphash (lambda (session _views)
-               (dolist (id (a2ui-session-surface-ids session))
-                 (push (cons session (a2ui-session-surface session id)) out)))
-             a2ui-vui--views)
+  "Return (SESSION . SURFACE) for every surface the renderers know."
+  (let (sessions out)
+    (dolist (table (list a2ui-vui--views a2ui-canvas--views))
+      (maphash (lambda (session _views)
+                 (unless (memq session sessions) (push session sessions)))
+               table))
+    (dolist (session (nreverse sessions))
+      (dolist (id (a2ui-session-surface-ids session))
+        (push (cons session (a2ui-session-surface session id)) out)))
     (nreverse out)))
 
 (defun a2ui--surface-list-entries ()
@@ -185,7 +257,7 @@ METADATA is shown after outbound messages that carry it."
             (let* ((session (car entry))
                    (surface (cdr entry))
                    (id (a2ui-surface-id surface))
-                   (buffer (car (a2ui-vui--view session id))))
+                   (buffer (a2ui-render-surface-buffer session id)))
               (list entry
                     (vector (or (a2ui-session-name session) "")
                             id
@@ -207,7 +279,7 @@ METADATA is shown after outbound messages that carry it."
   (when-let* ((entry (tabulated-list-get-id))
               (id (a2ui-surface-id (cdr entry))))
     (when (yes-or-no-p (format "Delete surface %s? " id))
-      (let ((buffer (car (a2ui-vui--view (car entry) id))))
+      (let ((buffer (a2ui-render-surface-buffer (car entry) id)))
         (a2ui-delete-surface (car entry) id)
         (when (buffer-live-p buffer) (kill-buffer buffer)))
       (tabulated-list-revert))))
@@ -289,7 +361,7 @@ A wait on any surface is about the session's newest one."
 (defun a2ui--waiting-notify (session surface-id)
   "Tell the user SESSION's agent waits on SURFACE-ID, if it's off screen."
   (let* ((id (a2ui--waiting-surface session surface-id))
-         (buffer (and id (car (a2ui-vui--view session id)))))
+         (buffer (and id (a2ui-render-surface-buffer session id))))
     (when (and a2ui-waiting-notify
                (not (and (buffer-live-p buffer) (get-buffer-window buffer 'visible))))
       (let ((text (format "%s is waiting for you%s" (a2ui-session-name session)
@@ -314,7 +386,7 @@ A wait on any surface is about the session's newest one."
     (cond
      ((null session) (message "a2ui: no agent is waiting for you"))
      ((null id) (message "a2ui: %s is waiting, but has shown no surface" (a2ui-session-name session)))
-     (t (let* ((buffer (car (a2ui-vui--view session id)))
+     (t (let* ((buffer (a2ui-render-surface-buffer session id))
                (window (if (buffer-live-p buffer)
                            (or (get-buffer-window buffer 'visible)
                                (display-buffer buffer a2ui-vui-display-action))

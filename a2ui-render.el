@@ -34,7 +34,8 @@
 ;; - which check failures an input shows, and when;
 ;; - writes to the data model on the user's behalf;
 ;; - the rule for where a Modal's trigger shows;
-;; - values of ChoicePicker, Slider and DateTimeInput.
+;; - values of ChoicePicker, Slider and DateTimeInput;
+;; - which renderer shows a surface.
 ;;
 ;; Nothing here needs vui.
 
@@ -441,6 +442,41 @@ KIND is `date', `time' or `datetime'; DEFAULT is a time or nil."
   (require 'org)
   (let ((time (org-read-date (not (eq kind 'date)) t nil prompt default)))
     (format-time-string (nth 1 (assq kind a2ui-render-datetime-formats)) time)))
+
+;;;; Which renderer shows a surface
+
+;; Both renderers can be loaded, and each attaches to a session's
+;; `on-change-fn'.  Exactly one of them mounts a given surface.  A
+;; renderer tells the others through this list which surfaces it
+;; shows, so that each one ignores the surfaces of the other.
+
+(defvar a2ui-render-view-functions nil
+  "Functions that tell whether a renderer shows a surface.
+Each is called with SESSION and SURFACE-ID.  It returns the buffer
+of the surface's own view when its renderer shows the surface there,
+`inline' when its renderer shows the surface only inside other
+buffers, and nil otherwise.")
+
+(defun a2ui-render-surface-buffer (session surface-id)
+  "Return the live buffer that shows SURFACE-ID of SESSION, or nil.
+Any renderer's view counts: see `a2ui-render-view-functions'."
+  (cl-loop for fn in a2ui-render-view-functions
+           for where = (funcall fn session surface-id)
+           when (and (bufferp where) (buffer-live-p where)) return where))
+
+(defun a2ui-render-shown-p (session surface-id)
+  "Return non-nil when some renderer shows SURFACE-ID of SESSION.
+That is in a buffer of its own, or inside another buffer."
+  (cl-loop for fn in a2ui-render-view-functions
+           for where = (funcall fn session surface-id)
+           thereis (if (bufferp where) (buffer-live-p where) where)))
+
+(cl-defgeneric a2ui-render-inline-bounds (view)
+  "Return (START . END), the region inline VIEW takes, or nil.
+VIEW is the value the insertion of an inline surface returned:
+see `a2ui-insert-surface'.  Nil means VIEW has no live region."
+  (ignore view)
+  nil)
 
 (provide 'a2ui-render)
 ;;; a2ui-render.el ends here

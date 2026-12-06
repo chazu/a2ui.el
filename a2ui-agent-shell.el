@@ -107,7 +107,7 @@ main editing area, following `a2ui-vui-display-action'."
                 (goto-char prompt)
                 (insert (propertize "\n\n" 'rear-nonsticky t))))
             (let ((instance (a2ui-vui-insert-surface session id (1+ prompt))))
-              (setq prompt (1+ (or (cdr (vui--inline-bounds instance)) prompt))))))
+              (setq prompt (1+ (or (cdr (a2ui-render-inline-bounds instance)) prompt))))))
         ;; The prompt moved down; keep comint's idea of it.
         (set-marker (car comint-last-prompt) prompt)))))
 

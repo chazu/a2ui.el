@@ -104,7 +104,7 @@ gptel is still writing to the chat, so they cannot wait for it."
     (dolist (id (prog1 a2ui-gptel--pending (setq a2ui-gptel--pending nil)))
       (when (a2ui-session-surface session id)
         (let ((instance (a2ui-vui-insert-surface session id pos '(gptel ignore))))
-          (setq pos (or (cdr (vui--inline-bounds instance)) pos)))))))
+          (setq pos (or (cdr (a2ui-render-inline-bounds instance)) pos)))))))
 
 (defun a2ui-gptel--busy-p (buffer)
   "Return non-nil while a gptel request for BUFFER is in flight.

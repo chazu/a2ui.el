@@ -1625,6 +1625,10 @@ and then shows the state as it is by then.  See
   (when-let* ((session (bound-and-true-p a2ui-vui-session)))
     (a2ui-delete-surface session a2ui-agui--state-surface-id)))
 
+;; It stays when `a2ui-surface-toggle-renderer' changes the buffer's
+;; major mode.
+(put 'a2ui-agui--state-buffer-killed 'permanent-local-hook t)
+
 ;;;###autoload
 (defun a2ui-agui-show-state (&optional agent)
   "Show the shared state of AGENT, by default the current agent.
