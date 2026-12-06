@@ -421,6 +421,7 @@ The files:
 | File | Role |
 |---|---|
 | `a2ui-core.el` | A2UI as pure data: sessions, surfaces, JSON Pointer, functions, validation |
+| `a2ui-render.el` | What components mean, for any renderer: children, labels, Markdown, checks, writes |
 | `a2ui-vui.el` | The vui.el renderer and the basic catalog's components |
 | `a2ui-emacs.el` | The Emacs catalog |
 | `a2ui-tools.el` | The A2UI tools, defined once for every host |

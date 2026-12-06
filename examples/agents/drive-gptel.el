@@ -92,7 +92,7 @@
                         (car (a2ui-vui--view session (a2ui-surface-id surface)))))
              (button (seq-find (lambda (c) (and (equal (gethash "component" c) "Button")
                                                 (string-match-p "approve" (downcase (concat (gethash "id" c) " "
-                                                                                             (a2ui-vui-label surface (gethash "child" c) nil))))))
+                                                                                             (a2ui-render-label surface (gethash "child" c) nil))))))
                                (hash-table-values (a2ui-surface-components surface)))))
         (sleep-for 0.3)
         (princ (format "--- surface %s\n%s\n" (a2ui-surface-id surface)
