@@ -1,0 +1,23 @@
+(:width 320 :height 141)
+(:boxes
+ ("root@" "Column" [12 12 296 117])
+ ("open@" "Column" [12 12 296 42])
+ ("open@" "Link" [12 12 63 17])
+ ("open@" "Indent" [12 37 296 17])
+ ("open_body@" "Text" [28 37 280 17])
+ ("shut@" "Column" [12 62 296 17])
+ ("shut@" "Link" [12 62 70 17])
+ ("bound@" "Column" [12 87 296 42])
+ ("bound@" "Link" [12 87 49 17])
+ ("bound@" "Indent" [12 112 296 17])
+ ("bound_body@" "Text" [28 112 280 17]))
+(:interactive
+ ("open@" "Section" [12 12 63 17])
+ ("shut@" "Section" [12 62 70 17])
+ ("bound@" "Section" [12 87 49 17]))
+(:ops
+ ([12 12 63 17] . [text 12 12 63 "Sans Bold 14px" 4280229663 "▾ Details"])
+ ([28 37 280 17] . [text 28 37 280 "Sans 14px" 4280229663 "Shown by default"])
+ ([12 62 70 17] . [text 12 62 70 "Sans Bold 14px" 4280229663 "▸ Advanced"])
+ ([12 87 49 17] . [text 12 87 49 "Sans Bold 14px" 4280229663 "▾ Bound"])
+ ([28 112 280 17] . [text 28 112 280 "Sans 14px" 4280229663 "Follows /folded"]))
