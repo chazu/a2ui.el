@@ -36,6 +36,11 @@
 ;;    button, and each shows a tooltip.  The control under the
 ;;    pointer gets a mark in the `highlight' colour.  A click on it
 ;;    does what RET does.
+;; 8. A click in the Name field puts a caret there.  Type, and use
+;;    C-a, C-k, C-y, M-y, C-/ and C-SPC as in any buffer: the value
+;;    changes as you type, and the region shows in the `region'
+;;    colour.  TAB leaves the field, RET presses Send, and C-g leaves
+;;    it.  Try a dead key (Option-e, then e) for the input method.
 ;;
 ;; With the environment variable A2UI_CANVAS_CHECK set to a
 ;; directory, the demo checks itself instead: it reads pixels back
@@ -54,6 +59,7 @@
 
 (declare-function canvas-refresh "image.c" (image &optional reload-data))
 (declare-function a2ui-canvas-pixel "a2ui-canvas-module" (target x y))
+(declare-function a2ui-canvas-measure "a2ui-canvas-module" (text font width))
 
 (defconst a2ui-canvas-surface--rows 30
   "The number of key-value rows of the demo surface.")
@@ -255,7 +261,8 @@ WIDTH and HEIGHT are its device pixels."
             (goto-char (point-min))
             (set-window-start window (point-min))
             (redisplay t)
-            (a2ui-canvas-surface--check-input session view window dir))
+            (a2ui-canvas-surface--check-input session view window dir)
+            (a2ui-canvas-surface--check-field session view window dir))
           (when (fboundp 'proto-capture)
             (with-selected-window window
               (goto-char (point-min))
@@ -355,6 +362,89 @@ the header line's height is added."
                                  (a2ui-get surface "/agree"))
     (a2ui-canvas-render view)
     (redisplay t)))
+
+(defvar ns-working-text)
+
+(defun a2ui-canvas-surface--check-field (session view window dir)
+  "Check that SESSION's Name field in VIEW is edited in WINDOW; log to DIR.
+The keys go through the real command loop, with `execute-kbd-macro'.
+Each key is a macro of its own, so the value can be read after it,
+and `this-command' is set before it, as the command loop leaves it."
+  (let ((surface (a2ui-session-surface session "demo"))
+        (kill-ring nil)
+        (kill-ring-yank-pointer nil))
+    ;; A click in the field focuses it and puts the caret there.
+    (a2ui-canvas-mouse-click (list 'mouse-1 (a2ui-canvas-surface--posn view window "name@")))
+    (redisplay t)
+    (a2ui-canvas-surface--expect
+     dir (and (equal (a2ui-canvas-view-focus view) "name@") a2ui-canvas-field-mode)
+     "a click in Name focuses %S, field mode %S, keys: a runs %S, C-y runs %S"
+     (a2ui-canvas-view-focus view) a2ui-canvas-field-mode
+     (key-binding "a") (key-binding (kbd "C-y")))
+    (let* ((keys '("C-e" "C-a" "C-k" "B" "o" "b" "C-a" "C-k" "C-y" "C-y" "C-/"))
+           (values (mapcar (lambda (key)
+                             (setq this-command last-command)
+                             (execute-kbd-macro (kbd key))
+                             (a2ui-get surface "/name"))
+                           keys)))
+      (redisplay t)
+      (a2ui-canvas-surface--expect
+       dir (equal values '("Ada" "Ada" "" "B" "Bo" "Bob" "Bob" "" "Bob" "BobBob" "Bob"))
+       "keys %s give /name %S" (string-join keys " ") values))
+    ;; The caret is painted where the module puts it.
+    (let* ((node (gethash "name@" (a2ui-canvas-view-nodes view)))
+           (font (a2ui-canvas-layout--prop node :font))
+           (inner (a2ui-canvas--field-inner node))
+           (caret (car (last (seq-filter (lambda (op) (eq (aref op 0) 'rect))
+                                         (mapcar #'cdr (a2ui-canvas--field-decorations view))))))
+           (y (+ (aref caret 2) (/ (aref caret 4) 2.0)))
+           (strip (seq-find (lambda (s) (and (<= (nth 1 s) y)
+                                             (< y (+ (nth 1 s) a2ui-canvas-strip-height))))
+                            (a2ui-canvas-view-strips view)))
+           (scale (a2ui-canvas-view-scale view))
+           (pixel (a2ui-canvas-pixel (car strip) (floor (* scale (aref caret 1)))
+                                     (floor (* scale (- y (nth 1 strip))))))
+           (cursor (plist-get (a2ui-canvas-view-theme view) :cursor))
+           (width (aref (a2ui-canvas-measure "Bob" font 0) 0)))
+      (a2ui-canvas-surface--expect
+       dir (and (= (- (aref caret 1) (aref inner 0)) width)
+                (/= pixel (plist-get (a2ui-canvas-view-theme view) :background)))
+       "caret at x %s (text width %s), pixel #%08X, cursor colour #%08X"
+       (- (aref caret 1) (aref inner 0)) width pixel cursor))
+    ;; Text an input method composes shows at the caret, not in the value.
+    (let ((ns-working-text "´"))
+      (call-interactively (key-binding [ns-put-working-text]))
+      (a2ui-canvas-surface--expect
+       dir (and (equal (aref (cdr (seq-find (lambda (e) (eq (aref (cdr e) 0) 'text))
+                                            (a2ui-canvas--field-decorations view)))
+                             6)
+                       "Bob´")
+                (equal (a2ui-get surface "/name") "Bob"))
+       "composed text shows at the caret: [ns-put-working-text] runs %S"
+       (key-binding [ns-put-working-text]))
+      (redisplay t)
+      (when (fboundp 'proto-capture)
+        (sit-for 0.3)
+        (a2ui-canvas-surface--say dir "capture field: %S"
+                                  (funcall 'proto-capture (expand-file-name "field.png" dir))))
+      (call-interactively (key-binding [ns-unput-working-text])))
+    ;; TAB leaves the field for the check box.
+    (setq this-command last-command)
+    (execute-kbd-macro (kbd "TAB"))
+    (a2ui-canvas-surface--expect
+     dir (and (equal (a2ui-canvas-view-focus view) "agree@") (not a2ui-canvas-field-mode))
+     "TAB leaves the field for %S, field mode %S"
+     (a2ui-canvas-view-focus view) a2ui-canvas-field-mode)
+    ;; RET in the field presses Send, the primary Button.
+    (a2ui-canvas-set-focus view "name@")
+    (setq a2ui-canvas-surface--sent nil)
+    (execute-kbd-macro (kbd "RET"))
+    (let ((action (and a2ui-canvas-surface--sent
+                       (gethash "action" (car a2ui-canvas-surface--sent)))))
+      (a2ui-canvas-surface--expect
+       dir (and action (equal (gethash "name" (gethash "context" action)) "Bob")
+                (equal (a2ui-canvas-view-focus view) "send@"))
+       "RET in the field sends %s" (and action (a2ui-json-encode action))))))
 
 (provide 'canvas-surface)
 ;;; canvas-surface.el ends here
