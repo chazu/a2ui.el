@@ -84,6 +84,11 @@ module is stubbed as in `a2ui-canvas-view-test--with-stubs'."
   "Return the action objects sent, oldest first."
   (delq nil (mapcar (lambda (m) (gethash "action" m)) (reverse a2ui-canvas-input-test--sent))))
 
+(defun a2ui-canvas-input-test--buffers ()
+  "Return the live buffers a user sees, not hidden ones.
+A focused TextField has a hidden buffer, which does not count."
+  (seq-remove (lambda (b) (string-prefix-p " " (buffer-name b))) (buffer-list)))
+
 (defun a2ui-canvas-input-test--box (view key)
   "Return the box of interactive node KEY of VIEW."
   (nth 2 (assoc key (plist-get (a2ui-canvas-view-layout view) :interactive))))
@@ -230,6 +235,7 @@ Its posn is on the strip that holds Y, in the selected window."
                          ("<down>" . a2ui-canvas-down)
                          ("<escape>" . a2ui-canvas-close-modal)
                          ("M-w" . a2ui-canvas-copy)
+                         ("C-c '" . a2ui-canvas-edit-text)
                          ("C-c C-t" . a2ui-surface-toggle-renderer)
                          ("<mouse-1>" . a2ui-canvas-mouse-click)
                          ("<mouse-movement>" . a2ui-canvas-mouse-move)
@@ -258,9 +264,12 @@ Its posn is on the strip that holds Y, in the selected window."
       (let ((action (car (last (a2ui-canvas-input-test--actions)))))
         (should (equal (gethash "name" action) "pick"))
         (should (equal (gethash "label" (gethash "context" action)) "Pear")))
-      ;; RET on a field is not supported yet (story R6), and sends nothing.
+      ;; A focused field is edited in place: RET there is the field's
+      ;; own (see test/a2ui-canvas-field-test.el), and activating it
+      ;; sends nothing.
       (a2ui-canvas-set-focus view "name@")
-      (should-error (a2ui-canvas-activate) :type 'user-error)
+      (should (eq (key-binding (kbd "RET")) #'a2ui-canvas-field-submit))
+      (a2ui-canvas-activate)
       (should (= (length (a2ui-canvas-input-test--actions)) 2)))))
 
 (ert-deftest a2ui-canvas-input-blocked-button ()
@@ -293,13 +302,13 @@ Its posn is on the strip that holds Y, in the selected window."
 
 (ert-deftest a2ui-canvas-input-escape-closes-modal ()
   (a2ui-canvas-input-test--with-view (view (a2ui-canvas-input-test--catalog "Modal"))
-    (let ((buffers (buffer-list)))
+    (let ((buffers (a2ui-canvas-input-test--buffers)))
       (a2ui-canvas-set-focus view "open@")
       (a2ui-canvas-activate)
       ;; The trigger opens the Modal in the canvas, and sends nothing.
       (should-not (a2ui-canvas-input-test--actions))
       (should (equal (plist-get (a2ui-canvas-view-modal view) :id) "modal"))
-      (should (equal (buffer-list) buffers))
+      (should (equal (a2ui-canvas-input-test--buffers) buffers))
       (should (eq (key-binding (kbd "<escape>")) #'a2ui-canvas-close-modal))
       (a2ui-canvas-close-modal)
       (should-not (a2ui-canvas-view-modal view))

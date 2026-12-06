@@ -32,7 +32,7 @@ The render does at once what the zero-delay timer would do."
 (defun a2ui-canvas-widgets-test--texts (view)
   "Return the strings of the text ops of VIEW's last layout."
   (cl-loop for (_box . op) across (plist-get (a2ui-canvas-view-layout view) :ops)
-           when (eq (aref op 0) 'text) collect (aref op 6)))
+           when (memq (aref op 0) '(text rich)) collect (aref op 6)))
 
 (defun a2ui-canvas-widgets-test--surface-messages (components &optional data)
   "Return the messages of surface \"s\" with COMPONENTS and DATA, JSON strings."
@@ -254,7 +254,7 @@ The render does at once what the zero-delay timer would do."
   "Return the strings of the text ops inside VIEW's open Modal card."
   (let ((card (a2ui-canvas-node-box (plist-get (a2ui-canvas-view-layout view) :modal))))
     (cl-loop for (box . op) across (plist-get (a2ui-canvas-view-layout view) :ops)
-             when (and (eq (aref op 0) 'text)
+             when (and (memq (aref op 0) '(text rich))
                        (>= (aref box 0) (aref card 0)) (>= (aref box 1) (aref card 1))
                        (<= (+ (aref box 1) (aref box 3)) (+ (aref card 1) (aref card 3))))
              collect (aref op 6))))
@@ -262,12 +262,12 @@ The render does at once what the zero-delay timer would do."
 (ert-deftest a2ui-canvas-widgets-modal-opens-and-binds ()
   (a2ui-canvas-input-test--with-view (view (a2ui-canvas-input-test--catalog "Modal"))
     (let ((surface (a2ui-session-surface session "s"))
-          (buffers (buffer-list)))
+          (buffers (a2ui-canvas-input-test--buffers)))
       (should-not (member "Name:" (a2ui-canvas-widgets-test--texts view)))
       (a2ui-canvas-widgets-test--press view "open@")
       ;; The trigger opens the modal in the canvas and sends nothing.
       (should-not (a2ui-canvas-input-test--actions))
-      (should (equal (buffer-list) buffers))
+      (should (equal (a2ui-canvas-input-test--buffers) buffers))
       (let* ((layout (a2ui-canvas-view-layout view))
              (card (plist-get layout :modal))
              (scrim (aref (plist-get layout :ops)
