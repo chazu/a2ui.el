@@ -1,0 +1,17 @@
+(:width 800 :height 141)
+(:boxes
+ ("root@" "Column" [12 12 776 117])
+ ("a@" "Text" [12 12 776 17])
+ ("inner@" "Column" [12 37 776 42])
+ ("b@" "Text" [12 37 776 17])
+ ("c@" "Text" [12 62 776 17])
+ ("list@" "Column" [12 87 776 42])
+ ("item@/items/0" "Text" [12 87 776 17])
+ ("item@/items/1" "Text" [12 112 776 17]))
+(:interactive)
+(:ops
+ ([12 12 776 17] . [text 12 12 776 "Sans 14px" 4280229663 "First"])
+ ([12 37 776 17] . [text 12 37 776 "Sans 14px" 4280229663 "Nested one"])
+ ([12 62 776 17] . [text 12 62 776 "Sans 14px" 4280229663 "Nested two"])
+ ([12 87 776 17] . [text 12 87 776 "Sans 14px" 4280229663 "Item A"])
+ ([12 112 776 17] . [text 12 112 776 "Sans 14px" 4280229663 "Item B"]))
