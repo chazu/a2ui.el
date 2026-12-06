@@ -52,9 +52,10 @@
    `gradient' fills its rect with a linear gradient.  STOPS is a
    vector of OFFSET COLOUR pairs, OFFSET from 0 to 1.  X1 Y1 X2 Y2,
    optional and 0 0 1 0 by default (left to right), give the ends of
-   the gradient as fractions of the rect.  `image' paints HANDLE, a
-   buffer from `a2ui-canvas-buffer', scaled to its rect by nearest
-   neighbour, with corners of RADIUS.  `svg' paints HANDLE, from
+   the gradient as fractions of the rect.  `image' paints HANDLE
+   scaled to its rect, with corners of RADIUS.  HANDLE is a decoded
+   image from `a2ui-canvas-image', scaled smoothly, or a buffer from
+   `a2ui-canvas-buffer', scaled by nearest neighbour.  `svg' paints HANDLE, from
    `a2ui-canvas-svg', fitted to its rect; it needs a module built with
    librsvg (A2UI_HAVE_RSVG).
 
@@ -87,6 +88,13 @@
    Cairo's ARGB32 format is premultiplied and native-endian, the
    format of the canvas pixels, so the module paints in place.
 
+   `a2ui-canvas-image' decodes the bytes of an image into a handle,
+   a user pointer whose finalizer frees the pixels.  Cairo decodes
+   PNG.  When the module is built with -DA2UI_HAVE_PIXBUF and
+   gdk-pixbuf, it decodes JPEG, GIF (the first frame), WebP and the
+   other formats of gdk-pixbuf's loaders too.  An `image' op scales
+   the image to fill its box, and rounds its corners by RADIUS.
+
    Build it with `make canvas-module' at the top of the repository, or
    with M-x a2ui-canvas-module-compile.  */
 
@@ -94,6 +102,9 @@
 
 #include <cairo.h>
 #include <pango/pangocairo.h>
+#ifdef A2UI_HAVE_PIXBUF
+# include <gdk-pixbuf/gdk-pixbuf.h>
+#endif
 #ifdef A2UI_HAVE_RSVG
 # include <librsvg/rsvg.h>
 #endif
@@ -120,6 +131,9 @@
 
 /* The most font descriptions kept; the cache is emptied when full.  */
 #define MAX_FONTS 256
+
+/* The most pixels of a decoded image.  */
+#define MAX_IMAGE_PIXELS (8192 * 8192)
 
 /* The deepest nesting of clips and translations in one draw list.  */
 #define MAX_DEPTH 64
@@ -156,6 +170,13 @@ static void
 buffer_free (void *p)
 {
   free (p);
+}
+
+/* A decoded image is a Cairo ARGB32 image surface.  */
+static void
+image_free (void *p)
+{
+  cairo_surface_destroy (p);
 }
 
 #ifdef A2UI_HAVE_RSVG
@@ -935,6 +956,29 @@ paint_text (emacs_env *env, cairo_t *cr, PangoContext *context,
   return true;
 }
 
+/* Whether V is a decoded image from `a2ui-canvas-image'.  */
+static bool
+is_image (emacs_env *env, emacs_value v)
+{
+  return (env->eq (env, env->type_of (env, v), Quser_ptr)
+          && env->get_user_finalizer (env, v) == image_free
+          && !pending (env));
+}
+
+/* The image surface of handle V, or NULL with an error pending.  */
+static cairo_surface_t *
+image_of (emacs_env *env, emacs_value v)
+{
+  if (!is_image (env, v))
+    {
+      if (!pending (env))
+        fail (env, "Not an a2ui canvas image");
+      return NULL;
+    }
+  cairo_surface_t *s = env->get_user_ptr (env, v);
+  return pending (env) ? NULL : s;
+}
+
 /* [marks KIND COLOUR SIZE COORDS STROKE LINE-WIDTH] */
 static bool
 paint_marks (emacs_env *env, cairo_t *cr, emacs_value op, ptrdiff_t size)
@@ -1034,7 +1078,9 @@ paint_gradient (emacs_env *env, cairo_t *cr, emacs_value op, ptrdiff_t size)
   return true;
 }
 
-/* [image X Y W H HANDLE RADIUS] */
+/* [image X Y W H HANDLE RADIUS]: scale HANDLE to fill the box.  A
+   decoded image from `a2ui-canvas-image' is scaled smoothly, and a
+   buffer from `a2ui-canvas-buffer' by nearest neighbour.  */
 static bool
 paint_image (emacs_env *env, cairo_t *cr, emacs_value op, ptrdiff_t size)
 {
@@ -1050,28 +1096,48 @@ paint_image (emacs_env *env, cairo_t *cr, emacs_value op, ptrdiff_t size)
       && !get_number (env, env->vec_get (env, op, 6), &radius))
     return false;
   emacs_value handle = env->vec_get (env, op, 5);
-  if (!is_buffer (env, handle))
-    {
-      fail (env, "Not an image handle");
-      return false;
-    }
-  buffer *b = env->get_user_ptr (env, handle);
+  bool decoded = is_image (env, handle);
   if (pending (env))
     return false;
-  if (p[2] <= 0 || p[3] <= 0)
-    return true;
-  cairo_surface_t *s
-    = cairo_image_surface_create_for_data ((unsigned char *) b->px,
-                                           CAIRO_FORMAT_ARGB32, b->width,
-                                           b->height, b->width * 4);
+  if (!decoded && !is_buffer (env, handle))
+    {
+      if (!pending (env))
+        fail (env, "Not an image handle");
+      return false;
+    }
+  cairo_surface_t *s;
+  if (decoded)
+    {
+      s = cairo_surface_reference (image_of (env, handle));
+      if (pending (env))
+        return false;
+    }
+  else
+    {
+      buffer *b = env->get_user_ptr (env, handle);
+      if (pending (env))
+        return false;
+      s = cairo_image_surface_create_for_data ((unsigned char *) b->px,
+                                               CAIRO_FORMAT_ARGB32, b->width,
+                                               b->height, b->width * 4);
+    }
+  int iw = cairo_image_surface_get_width (s);
+  int ih = cairo_image_surface_get_height (s);
+  if (iw <= 0 || ih <= 0 || p[2] <= 0 || p[3] <= 0)
+    {
+      cairo_surface_destroy (s);
+      return true;
+    }
   cairo_save (cr);
   rounded (cr, p[0], p[1], p[2], p[3], radius);
   cairo_clip (cr);
   cairo_translate (cr, p[0], p[1]);
-  cairo_scale (cr, p[2] / b->width, p[3] / b->height);
+  cairo_scale (cr, p[2] / iw, p[3] / ih);
   cairo_set_source_surface (cr, s, 0, 0);
-  cairo_pattern_set_filter (cairo_get_source (cr), CAIRO_FILTER_NEAREST);
-  cairo_rectangle (cr, 0, 0, b->width, b->height);
+  cairo_pattern_set_filter (cairo_get_source (cr),
+                            decoded ? CAIRO_FILTER_GOOD : CAIRO_FILTER_NEAREST);
+  cairo_pattern_set_extend (cairo_get_source (cr), CAIRO_EXTEND_PAD);
+  cairo_rectangle (cr, 0, 0, iw, ih);
   cairo_fill (cr);
   cairo_restore (cr);
   cairo_surface_destroy (s);
@@ -1273,6 +1339,164 @@ Fpaint (emacs_env *env, ptrdiff_t n, emacs_value *args, void *data)
   return pending (env) ? Qnil : Qt;
 }
 
+/* Images.  */
+
+typedef struct
+{
+  const unsigned char *data;
+  size_t length, pos;
+} reader;
+
+static cairo_status_t
+read_bytes (void *closure, unsigned char *out, unsigned int n)
+{
+  reader *r = closure;
+  if (r->length - r->pos < n)
+    return CAIRO_STATUS_READ_ERROR;
+  memcpy (out, r->data + r->pos, n);
+  r->pos += n;
+  return CAIRO_STATUS_SUCCESS;
+}
+
+/* A surface decoded from PNG DATA, or NULL.  */
+static cairo_surface_t *
+decode_png (const unsigned char *data, size_t length)
+{
+  static const unsigned char magic[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
+  if (length < 8 || memcmp (data, magic, 8) != 0)
+    return NULL;
+  reader r = { data, length, 0 };
+  cairo_surface_t *s = cairo_image_surface_create_from_png_stream (read_bytes, &r);
+  if (cairo_surface_status (s) != CAIRO_STATUS_SUCCESS)
+    {
+      cairo_surface_destroy (s);
+      return NULL;
+    }
+  /* Make sure the format is ARGB32, which the painter expects.  */
+  if (cairo_image_surface_get_format (s) != CAIRO_FORMAT_ARGB32)
+    {
+      int w = cairo_image_surface_get_width (s);
+      int h = cairo_image_surface_get_height (s);
+      cairo_surface_t *argb = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, w, h);
+      cairo_t *cr = cairo_create (argb);
+      cairo_set_source_surface (cr, s, 0, 0);
+      cairo_paint (cr);
+      cairo_destroy (cr);
+      cairo_surface_destroy (s);
+      s = argb;
+    }
+  return s;
+}
+
+#ifdef A2UI_HAVE_PIXBUF
+/* A surface decoded by gdk-pixbuf from DATA, or NULL.  */
+static cairo_surface_t *
+decode_pixbuf (const unsigned char *data, size_t length)
+{
+  GdkPixbufLoader *loader = gdk_pixbuf_loader_new ();
+  GdkPixbuf *pb = NULL;
+  if (gdk_pixbuf_loader_write (loader, data, length, NULL)
+      && gdk_pixbuf_loader_close (loader, NULL))
+    pb = gdk_pixbuf_loader_get_pixbuf (loader);
+  else
+    gdk_pixbuf_loader_close (loader, NULL);
+  cairo_surface_t *s = NULL;
+  if (pb && gdk_pixbuf_get_colorspace (pb) == GDK_COLORSPACE_RGB
+      && gdk_pixbuf_get_bits_per_sample (pb) == 8)
+    {
+      int w = gdk_pixbuf_get_width (pb), h = gdk_pixbuf_get_height (pb);
+      int channels = gdk_pixbuf_get_n_channels (pb);
+      int stride = gdk_pixbuf_get_rowstride (pb);
+      bool alpha = gdk_pixbuf_get_has_alpha (pb);
+      const guchar *src = gdk_pixbuf_read_pixels (pb);
+      if (w > 0 && h > 0 && (double) w * h <= MAX_IMAGE_PIXELS
+          && channels >= (alpha ? 4 : 3))
+        {
+          s = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, w, h);
+          if (cairo_surface_status (s) != CAIRO_STATUS_SUCCESS)
+            {
+              cairo_surface_destroy (s);
+              s = NULL;
+            }
+          else
+            {
+              cairo_surface_flush (s);
+              unsigned char *dst = cairo_image_surface_get_data (s);
+              int dstride = cairo_image_surface_get_stride (s);
+              for (int y = 0; y < h; y++)
+                {
+                  const guchar *in = src + (size_t) y * stride;
+                  uint32_t *out = (uint32_t *) (dst + (size_t) y * dstride);
+                  for (int x = 0; x < w; x++, in += channels)
+                    {
+                      unsigned a = alpha ? in[3] : 255;
+                      /* Cairo's ARGB32 is premultiplied.  */
+                      unsigned r = (in[0] * a + 127) / 255;
+                      unsigned g = (in[1] * a + 127) / 255;
+                      unsigned b = (in[2] * a + 127) / 255;
+                      out[x] = (a << 24) | (r << 16) | (g << 8) | b;
+                    }
+                }
+              cairo_surface_mark_dirty (s);
+            }
+        }
+    }
+  g_object_unref (loader);
+  return s;
+}
+#endif
+
+/* (a2ui-canvas-image BYTES) => a handle, or nil */
+static emacs_value
+Fimage (emacs_env *env, ptrdiff_t n, emacs_value *args, void *data)
+{
+  (void) n, (void) data;
+  ptrdiff_t size = 0;
+  if (!env->copy_string_contents (env, args[0], NULL, &size))
+    return Qnil;
+  unsigned char *bytes = malloc (size);
+  if (!bytes)
+    return fail (env, "Out of memory");
+  if (!env->copy_string_contents (env, args[0], (char *) bytes, &size))
+    {
+      free (bytes);
+      return Qnil;
+    }
+  /* SIZE counts the terminating NUL.  */
+  size_t length = size > 0 ? (size_t) size - 1 : 0;
+  cairo_surface_t *s = decode_png (bytes, length);
+#ifdef A2UI_HAVE_PIXBUF
+  if (!s)
+    s = decode_pixbuf (bytes, length);
+#endif
+  free (bytes);
+  if (!s)
+    return Qnil;
+  if ((double) cairo_image_surface_get_width (s)
+      * cairo_image_surface_get_height (s) > MAX_IMAGE_PIXELS)
+    {
+      cairo_surface_destroy (s);
+      return Qnil;
+    }
+  return env->make_user_ptr (env, image_free, s);
+}
+
+/* (a2ui-canvas-image-formats) => the list of formats decoded */
+static emacs_value
+Fimage_formats (emacs_env *env, ptrdiff_t n, emacs_value *args, void *data)
+{
+  (void) n, (void) args, (void) data;
+  emacs_value formats[4];
+  int count = 0;
+  formats[count++] = env->intern (env, "png");
+#ifdef A2UI_HAVE_PIXBUF
+  formats[count++] = env->intern (env, "jpeg");
+  formats[count++] = env->intern (env, "gif");
+  formats[count++] = env->intern (env, "webp");
+#endif
+  return env->funcall (env, Qlist, count, formats);
+}
+
 /* Buffers and files.  */
 
 /* (a2ui-canvas-buffer W H &optional PIXELS) */
@@ -1346,12 +1570,27 @@ Fsvg (emacs_env *env, ptrdiff_t n, emacs_value *args, void *data)
 #endif
 }
 
-/* (a2ui-canvas-image-size HANDLE) => (W . H) */
+/* (a2ui-canvas-image-size HANDLE) => (W . H)
+   A decoded image's size is in integer pixels; a buffer's or an
+   SVG's is in floats.  */
 static emacs_value
 Fimage_size (emacs_env *env, ptrdiff_t n, emacs_value *args, void *data)
 {
   (void) n, (void) data;
   double w, h;
+  if (is_image (env, args[0]))
+    {
+      cairo_surface_t *s = image_of (env, args[0]);
+      if (!s)
+        return Qnil;
+      emacs_value wh[2] = {
+        env->make_integer (env, cairo_image_surface_get_width (s)),
+        env->make_integer (env, cairo_image_surface_get_height (s))
+      };
+      return env->funcall (env, Qcons, 2, wh);
+    }
+  if (pending (env))
+    return Qnil;
   if (is_buffer (env, args[0]))
     {
       buffer *b = env->get_user_ptr (env, args[0]);
@@ -1561,6 +1800,13 @@ emacs_module_init (struct emacs_runtime *runtime)
          "[X Y W H] in logical pixels, limits the paint.  Return t.\n"
          "See module/a2ui-canvas-module.c for the ops.\n\n"
          "(fn TARGET W H SCALE OPS &optional CLIP)");
+  defun (env, "a2ui-canvas-image", 1, 1, Fimage,
+         "Decode the image in the unibyte string BYTES; return a handle.\n"
+         "Return nil when no decoder knows the format.  PNG always\n"
+         "decodes; see `a2ui-canvas-image-formats' for the others.\n"
+         "The handle is freed by the garbage collector.\n\n(fn BYTES)");
+  defun (env, "a2ui-canvas-image-formats", 0, 0, Fimage_formats,
+         "Return the list of image formats `a2ui-canvas-image' decodes.");
   defun (env, "a2ui-canvas-module-svg-supported", 0, 0, Fsvg_supported,
          "Return t when the canvas module was built with librsvg.");
   defun (env, "a2ui-canvas-buffer", 2, 3, Fbuffer,
@@ -1576,8 +1822,9 @@ emacs_module_init (struct emacs_runtime *runtime)
          "\n\n(fn STRING)");
   defun (env, "a2ui-canvas-image-size", 1, 1, Fimage_size,
          "Return (W . H), the size of image HANDLE in logical pixels.\n"
-         "HANDLE is a buffer from `a2ui-canvas-buffer' or a handle from\n"
-         "`a2ui-canvas-svg'.\n\n(fn HANDLE)");
+         "HANDLE is a decoded image from `a2ui-canvas-image', a buffer\n"
+         "from `a2ui-canvas-buffer' or a handle from `a2ui-canvas-svg'."
+         "\n\n(fn HANDLE)");
   defun (env, "a2ui-canvas-write-png", 4, 4, Fwrite_png,
          "Write TARGET, W by H device pixels, to FILE as a PNG."
          "\n\n(fn TARGET W H FILE)");

@@ -691,8 +691,10 @@ GLYPH marks the link, labelled KIND when C has no description."
   (when (string-match "\\`data:image/[-+.a-zA-Z0-9]+;base64," url)
     (ignore-errors (base64-decode-string (substring url (match-end 0))))))
 
-(defun a2ui-vui--fetch-image (url surface)
-  "Fetch the image at URL in the background, then re-render SURFACE."
+(defun a2ui-vui--fetch-image (url surface &optional done)
+  "Fetch the image at URL in the background, then re-render SURFACE.
+DONE, when non-nil, is called with SURFACE in place of
+`a2ui-vui-refresh', for a renderer that must show the image too."
   (puthash url 'loading a2ui-vui--images)
   (url-retrieve
    url
@@ -707,7 +709,7 @@ GLYPH marks the link, labelled KIND when C has no description."
                                            (image-type-from-data data))
                                       data
                                     (cons 'failed (float-time))))
-       (a2ui-vui-refresh surface)))
+       (funcall (or done #'a2ui-vui-refresh) surface)))
    nil t t))
 
 (defun a2ui-vui--fetch-allowed-p (url)
