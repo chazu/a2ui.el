@@ -28,12 +28,21 @@
 ;; 3. The "Ticks" row counts up for 30 s.  Only its strip repaints.
 ;; 4. C-v, M-v and the mouse wheel scroll it like lines.
 ;; 5. Resizing the window lays it out again at the new width.
+;; 6. TAB and S-TAB move a focus ring in the `link' colour between
+;;    the Name field, the check box and the Send button.  RET or SPC
+;;    toggles the check box or presses Send.  Send prints its action,
+;;    with the name and the check box's value, in the echo area.
+;; 7. The pointer is a hand over the field, the check box and the
+;;    button, and each shows a tooltip.  The control under the
+;;    pointer gets a mark in the `highlight' colour.  A click on it
+;;    does what RET does.
 ;;
 ;; With the environment variable A2UI_CANVAS_CHECK set to a
 ;; directory, the demo checks itself instead: it reads pixels back
 ;; from the strips, counts the strips that a data change refreshes,
-;; scrolls, writes check.log in that directory and exits with status
-;; 0 when every check passed.  Each step has a time limit, and the
+;; scrolls, moves the focus, clicks and hovers at real window
+;; positions (from `posn-at-x-y'), writes check.log in that directory
+;; and exits with status 0 when every check passed.  Each step has a time limit, and the
 ;; log is written after every step.
 
 ;;; Code:
@@ -71,7 +80,9 @@
               (value . ((path . "/agree"))))
              ((id . "send") (component . "Button") (child . "send-label")
               (variant . "primary")
-              (action . ((event . ((name . "send"))))))
+              (action . ((event . ((name . "send")
+                                   (context . ((name . ((path . "/name")))
+                                               (agree . ((path . "/agree"))))))))))
              ((id . "send-label") (component . "Text") (text . "Send"))
              ((id . "done") (component . "Text") (variant . "caption")
               (text . "End of the surface.")))
@@ -94,11 +105,16 @@
                                             (mapcar (lambda (i) (format "Row %d: value %d" i (* i i)))
                                                     rows))))))))))))
 
+(defvar a2ui-canvas-surface--sent nil
+  "The messages the demo session sent, newest first.")
+
 (defun a2ui-canvas-surface--session ()
   "Return a session that holds the demo surface."
   (let ((session (a2ui-session-create
                   :name "canvas demo"
-                  :send-action-fn (lambda (action &rest _) (message "Action: %S" action)))))
+                  :send-action-fn (lambda (m &rest _)
+                                    (push m a2ui-canvas-surface--sent)
+                                    (message "Action: %s" (a2ui-json-encode m))))))
     (dolist (m (a2ui-canvas-surface--messages))
       (a2ui-apply-message session m))
     session))
@@ -234,6 +250,12 @@ WIDTH and HEIGHT are its device pixels."
               (a2ui-canvas-surface--expect
                dir (pos-visible-in-window-p (point-max) window)
                "the last strip shows after moving to the end")))
+          ;; 4. Input at real window positions.
+          (with-selected-window window
+            (goto-char (point-min))
+            (set-window-start window (point-min))
+            (redisplay t)
+            (a2ui-canvas-surface--check-input session view window dir))
           (when (fboundp 'proto-capture)
             (with-selected-window window
               (goto-char (point-min))
@@ -251,6 +273,88 @@ WIDTH and HEIGHT are its device pixels."
     (cancel-timer guard)
     (a2ui-canvas-surface--say dir (if a2ui-canvas-surface--failed "RESULT: FAIL" "RESULT: PASS"))
     (kill-emacs (if a2ui-canvas-surface--failed 1 0))))
+
+(defun a2ui-canvas-surface--posn (view window key)
+  "Return the posn of the centre of VIEW's interactive node KEY in WINDOW.
+It comes from `posn-at-x-y', as for a real mouse event there.  On
+Emacs 32 NS (checked 2026-12-05), `posn-at-point' gives Y below the
+header line, but `posn-at-x-y' counts Y from the window's top, so
+the header line's height is added."
+  (let* ((box (nth 2 (assoc key (plist-get (a2ui-canvas-view-layout view) :interactive))))
+         (x (+ (aref box 0) (/ (aref box 2) 2)))
+         (y (+ (aref box 1) (/ (aref box 3) 2)))
+         (line (floor y a2ui-canvas-strip-height))
+         (top (with-current-buffer (window-buffer window)
+                (save-excursion (goto-char (point-min))
+                                (forward-line line)
+                                (cdr (posn-x-y (posn-at-point (point) window)))))))
+    (posn-at-x-y x (+ top (window-header-line-height window)
+                      (- y (* line a2ui-canvas-strip-height)))
+                 window)))
+
+(defun a2ui-canvas-surface--check-input (session view window dir)
+  "Check focus, clicks, hover and maps of SESSION's VIEW in WINDOW; log to DIR."
+  (let ((keys (a2ui-canvas-focus-keys view))
+        (surface (a2ui-session-surface session "demo")))
+    (a2ui-canvas-surface--expect dir (equal keys '("name@" "agree@" "send@"))
+                                 "focus order %S" keys)
+    ;; TAB three times focuses Send and puts point on its strip.
+    (dotimes (_ 3) (call-interactively (key-binding (kbd "TAB"))))
+    (redisplay t)
+    (let* ((box (nth 2 (assoc "send@" (plist-get (a2ui-canvas-view-layout view) :interactive))))
+           (line (1+ (floor (aref box 1) a2ui-canvas-strip-height))))
+      (a2ui-canvas-surface--expect
+       dir (and (equal (a2ui-canvas-view-focus view) "send@")
+                (= (line-number-at-pos (window-point window)) line))
+       "TAB x3 focuses %S, point on line %d (strip line %d)"
+       (a2ui-canvas-view-focus view) (line-number-at-pos (window-point window)) line))
+    ;; A real posn over the Send button: its image is the strip, and
+    ;; it is on the strip's hot spot.
+    (let* ((posn (a2ui-canvas-surface--posn view window "send@"))
+           (refreshed nil))
+      (a2ui-canvas-surface--expect
+       dir (and (posn-image posn)
+                (seq-find (lambda (s) (eq (car s) (posn-image posn)))
+                          (a2ui-canvas-view-strips view)))
+       "posn-at-x-y over Send gives a strip as posn-image, area %S, object x-y %S"
+       (posn-area posn) (posn-object-x-y posn))
+      (let* ((xy (a2ui-canvas--event-xy view (list 'mouse-1 posn)))
+             (box (nth 2 (assoc "send@" (plist-get (a2ui-canvas-view-layout view) :interactive)))))
+        (a2ui-canvas-surface--expect
+         dir (and xy (equal (a2ui-canvas-hit view (car xy) (cdr xy)) "send@"))
+         "that posn is surface pixel %S, in Send's box %S" xy box))
+      (let ((keys (if (posn-area posn) (vector (posn-area posn) 'mouse-1) [mouse-1])))
+        (a2ui-canvas-surface--expect
+         dir (eq (key-binding keys nil nil posn) #'a2ui-canvas-mouse-click)
+         "a click there (%S) runs %S" keys (key-binding keys nil nil posn)))
+      ;; Hover repaints only the strips of the button.
+      (cl-letf* ((real (symbol-function 'canvas-refresh))
+                 ((symbol-function 'canvas-refresh)
+                  (lambda (spec &rest args) (push spec refreshed) (apply real spec args))))
+        (a2ui-canvas-mouse-move (list 'mouse-movement posn))
+        (redisplay t))
+      (a2ui-canvas-surface--expect
+       dir (and (equal (a2ui-canvas-view-hover view) "send@")
+                refreshed (<= (length refreshed) 2))
+       "hover on Send marks it, refreshing %d strips" (length refreshed))
+      ;; A click sends the action with the context resolved.
+      (setq a2ui-canvas-surface--sent nil)
+      (a2ui-canvas-mouse-click (list 'mouse-1 posn))
+      (let* ((action (and a2ui-canvas-surface--sent
+                          (gethash "action" (car a2ui-canvas-surface--sent))))
+             (context (and action (gethash "context" action))))
+        (a2ui-canvas-surface--expect
+         dir (and context (equal (gethash "name" context) "Ada")
+                  (eq (gethash "agree" context) t))
+         "a click on Send sends %s"
+         (and action (a2ui-json-encode action)))))
+    ;; A click on the check box toggles it.
+    (a2ui-canvas-mouse-click (list 'mouse-1 (a2ui-canvas-surface--posn view window "agree@")))
+    (a2ui-canvas-surface--expect dir (eq (a2ui-get surface "/agree") :false)
+                                 "a click on the check box sets /agree to %S"
+                                 (a2ui-get surface "/agree"))
+    (a2ui-canvas-render view)
+    (redisplay t)))
 
 (provide 'canvas-surface)
 ;;; canvas-surface.el ends here

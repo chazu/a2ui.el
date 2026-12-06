@@ -46,6 +46,22 @@
 ;; - Colours and fonts come from the user's faces.  A theme change or
 ;;   a text scale change repaints every strip.
 ;;
+;; Input (section 5 of the design):
+;;
+;; - Focus is the key of one interactive node.  TAB and S-TAB move it
+;;   in document order, the order of vui's buttons and fields.  A new
+;;   layout keeps it by key.  The focused node has a ring in the
+;;   `link' colour, and point stays on the line of its strip, so
+;;   Emacs scrolls to it.
+;; - RET and SPC press a Button or toggle a CheckBox, as a click does.
+;;   A click is hit-tested against the layout's boxes, at the pixel
+;;   that `posn-image' and `posn-object-x-y' give.
+;; - The mode sets `track-mouse', and a mouse movement marks the
+;;   interactive node under the mouse.  Only the strips of the old
+;;   and the new mark are repainted.
+;; - Each strip's :map has a hot spot per interactive box, for the
+;;   hand pointer and a tooltip.
+;;
 ;; The module's source is module/a2ui-canvas-module.c.  Build it with
 ;; `make canvas-module' in a checkout, or with
 ;; M-x a2ui-canvas-module-compile, which needs a C compiler,
@@ -306,10 +322,13 @@ STRIPS is a vector of (SPEC Y0 OPS): the canvas image spec of a
 strip, its top in surface pixels, and the ops last painted into it.
 WIDTH is the surface width in logical pixels, and SCALE the device
 pixels per logical pixel the strips are painted at.  LAYOUT is the
-last result of `a2ui-canvas-layout-surface'.  THEME and FONTS are
-cached from the faces until the next rebuild."
-  session surface-id buffer width scale strips layout
-  focus hover timer theme fonts)
+last result of `a2ui-canvas-layout-surface', and NODES a table from
+the key of each of its interactive nodes to the node.  FOCUS and
+HOVER are the keys of the focused and the hovered node, or nil.
+MODAL is the buffer of the Modal a Button opened, or nil.  THEME
+and FONTS are cached from the faces until the next rebuild."
+  session surface-id buffer width scale strips layout nodes
+  focus hover modal timer theme fonts)
 
 (defvar a2ui-canvas--views (make-hash-table :test 'eq :weakness 'key)
   "Canvas views by session: a table from surface id to view.")
@@ -436,18 +455,52 @@ See `a2ui-canvas-hidpi'."
 
 ;;;;; Strips
 
-(defun a2ui-canvas--spec (width height scale)
+(defun a2ui-canvas--spec (width height scale &optional map)
   "Return a fresh canvas spec for a strip of WIDTH by HEIGHT at SCALE.
 WIDTH and HEIGHT are logical pixels.  The canvas has WIDTH times
 SCALE by HEIGHT times SCALE device pixels, and shows at the logical
 size.  Its :id is a new uninterned symbol, so the spec is never
-`equal' to another one, and Emacs gives it a canvas of its own."
-  (list 'image :type 'canvas
-        :id (make-symbol "a2ui-strip")
-        :data-width (ceiling (* width scale))
-        :data-height (ceiling (* height scale))
-        :scale (if (eql scale 1) 1 (/ 1.0 scale))
-        :ascent 'center))
+`equal' to another one, and Emacs gives it a canvas of its own.
+MAP, when non-nil, is the spec's :map of hot spots."
+  (append (list 'image :type 'canvas
+                :id (make-symbol "a2ui-strip")
+                :data-width (ceiling (* width scale))
+                :data-height (ceiling (* height scale))
+                :scale (if (eql scale 1) 1 (/ 1.0 scale))
+                :ascent 'center)
+          (and map (list :map map))))
+
+(defconst a2ui-canvas--area 'a2ui-canvas-area
+  "The id of every hot spot in a strip's :map.
+A click on a hot spot is the key sequence of this id and the
+click, so `a2ui-canvas-mode-map' binds the mouse events after it
+too.")
+
+(defun a2ui-canvas--help-echo (node)
+  "Return the tooltip of interactive NODE."
+  (let ((label (or (a2ui-canvas-layout--prop node :label) "")))
+    (if (string-empty-p label)
+        (a2ui-canvas-node-type node)
+      label)))
+
+(defun a2ui-canvas--strip-map (view y0 width height)
+  "Return the :map of VIEW's strip from Y0 to Y0 + HEIGHT, or nil.
+It has one rect hot spot per interactive box that meets the strip,
+in strip pixels, with the hand pointer and a tooltip.  WIDTH is the
+strip's width."
+  (let ((end (+ y0 height)) map)
+    (pcase-dolist (`(,key ,_type ,box) (plist-get (a2ui-canvas-view-layout view) :interactive))
+      (pcase-let ((`[,x ,y ,w ,h] box))
+        (when (and (< y end) (> (+ y h) y0) (> w 0))
+          (push (list (cons 'rect (cons (cons (max 0 x) (max 0 (- y y0)))
+                                        (cons (min width (+ x w)) (min height (- (+ y h) y0)))))
+                      a2ui-canvas--area
+                      (list 'pointer 'hand
+                            'help-echo (if-let* ((node (gethash key (a2ui-canvas-view-nodes view))))
+                                           (a2ui-canvas--help-echo node)
+                                         "")))
+                map))))
+    (nreverse map)))
 
 (defun a2ui-canvas--strip-ops (ops y0 width height background)
   "Return the ops of the strip from Y0 to Y0 + HEIGHT, a vector.
@@ -503,9 +556,11 @@ A surface without strips shows a waiting message."
 
 (defun a2ui-canvas--strips (view width height scale)
   "Return the strips of VIEW's surface of WIDTH by HEIGHT at SCALE.
-A strip keeps its spec when the width, the scale and its own height
-stay the same.  Otherwise it gets a new spec, whose ops are nil, so
-that it is painted."
+VIEW's layout is the new one, but its width and scale are the old.
+A strip keeps its spec when the width, the scale, its own height and
+its :map stay the same.  Otherwise it gets a new spec, whose ops are
+nil, so that it is painted.  A new map needs a new spec, because the
+map is part of the key of Emacs's image cache."
   (let* ((old (a2ui-canvas-view-strips view))
          (same (and (eql width (a2ui-canvas-view-width view))
                     (eql scale (a2ui-canvas-view-scale view))))
@@ -515,12 +570,14 @@ that it is painted."
     (dotimes (i count)
       (let* ((y0 (* i step))
              (h (min step (- height y0)))
+             (map (a2ui-canvas--strip-map view y0 width h))
              (strip (and same old (< i (length old)) (aref old i))))
         (aset strips i
               (if (and strip
-                       (eql (plist-get (cdar strip) :data-height) (ceiling (* h scale))))
+                       (eql (plist-get (cdar strip) :data-height) (ceiling (* h scale)))
+                       (equal (plist-get (cdar strip) :map) map))
                   strip
-                (list (a2ui-canvas--spec width h scale) y0 nil)))))
+                (list (a2ui-canvas--spec width h scale map) y0 nil)))))
     strips))
 
 ;;;;; Rendering
@@ -587,12 +644,19 @@ fails keeps nil ops, and the next render paints it."
          (width (plist-get layout :width))
          (height (plist-get layout :height))
          (old (a2ui-canvas-view-strips view))
-         (strips (a2ui-canvas--strips view width height scale))
-         (background (plist-get theme :background))
-         (ops (plist-get layout :ops)))
-    (setf (a2ui-canvas-view-width view) width
+         (nodes (make-hash-table :test 'equal))
+         strips)
+    (when-let* ((root (plist-get layout :root)))
+      (let ((interactive (mapcar #'car (plist-get layout :interactive))))
+        (a2ui-canvas-layout-walk
+         root (lambda (node)
+                (when (member (a2ui-canvas-node-key node) interactive)
+                  (puthash (a2ui-canvas-node-key node) node nodes))))))
+    (setf (a2ui-canvas-view-layout view) layout
+          (a2ui-canvas-view-nodes view) nodes
+          strips (a2ui-canvas--strips view width height scale)
+          (a2ui-canvas-view-width view) width
           (a2ui-canvas-view-scale view) scale
-          (a2ui-canvas-view-layout view) layout
           (a2ui-canvas-view-strips view) strips)
     (unless (and old (= (length old) (length strips))
                  (cl-every #'eq old strips))
@@ -601,7 +665,20 @@ fails keeps nil ops, and the next render paints it."
       ;; pending input does not skip the redisplay.
       (when (and window (seq-some (lambda (s) (null (nth 2 s))) strips))
         (redisplay t)))
-    (seq-doseq (strip strips)
+    (a2ui-canvas--paint-changed view)
+    (a2ui-canvas--follow-focus view)))
+
+(defun a2ui-canvas--paint-changed (view)
+  "Repaint the strips of VIEW whose ops changed since their last paint.
+The ops are those of VIEW's last layout, then the hover mark and the
+focus ring.  The layout is not done again."
+  (let* ((layout (a2ui-canvas-view-layout view))
+         (width (a2ui-canvas-view-width view))
+         (height (plist-get layout :height))
+         (scale (a2ui-canvas-view-scale view))
+         (background (plist-get (a2ui-canvas-view-theme view) :background))
+         (ops (vconcat (plist-get layout :ops) (a2ui-canvas--decorations view))))
+    (seq-doseq (strip (a2ui-canvas-view-strips view))
       (let* ((y0 (nth 1 strip))
              (h (min (max 1 a2ui-canvas-strip-height) (- height y0)))
              (strip-ops (a2ui-canvas--strip-ops ops y0 width h background)))
@@ -654,6 +731,298 @@ painted, as after a paint that failed while the buffer was hidden."
                                 (a2ui-canvas-view-strips view))))
       (a2ui-canvas-schedule view))))
 
+;;;;; Input
+
+;; Section 5.1 and 5.2 of the design.  Focus is the key of one
+;; interactive node, and the focus order is the document order of
+;; the layout's :interactive list, the order of vui's buttons and
+;; fields.  Focus and hover survive a new layout by key.  Neither
+;; lays the surface out again: they add ops on top of the layout's,
+;; so only the strips those ops meet are repainted.
+
+(defvar-local a2ui-canvas--focus-line nil
+  "The buffer line of the strip that held the focused node last time.
+A render moves point there only when that line changes, so a
+scroll by the user stays where it is.")
+
+(defun a2ui-canvas--entry (view key)
+  "Return the (KEY TYPE BOX) of interactive node KEY of VIEW, or nil."
+  (and key (assoc key (plist-get (a2ui-canvas-view-layout view) :interactive))))
+
+(defun a2ui-canvas--decorations (view)
+  "Return the (BOX . OP) entries painted over VIEW's layout.
+They are the hover mark of the hovered node, inside its box in the
+`highlight' colour, and the focus ring of the focused node, around
+its box in the `link' colour."
+  (let ((theme (a2ui-canvas-view-theme view))
+        (radius (a2ui-canvas-layout--metric :button-radius))
+        out)
+    (when-let* ((entry (a2ui-canvas--entry view (a2ui-canvas-view-hover view))))
+      (pcase-let ((`[,x ,y ,w ,h] (nth 2 entry)))
+        (push (cons (nth 2 entry)
+                    (vector 'rrect (+ x 1) (+ y 1) (- w 2) (- h 2) radius nil
+                            (or (plist-get theme :hover) (plist-get theme :border)
+                                (plist-get a2ui-canvas-layout-default-theme :border))
+                            2))
+              out)))
+    (when-let* ((entry (a2ui-canvas--entry view (a2ui-canvas-view-focus view))))
+      (pcase-let ((`[,x ,y ,w ,h] (nth 2 entry)))
+        (push (cons (vector (- x 3) (- y 3) (+ w 6) (+ h 6))
+                    (vector 'rrect (- x 2) (- y 2) (+ w 4) (+ h 4) (+ radius 2) nil
+                            (or (plist-get theme :accent)
+                                (plist-get a2ui-canvas-layout-default-theme :accent))
+                            2))
+              out)))
+    (nreverse out)))
+
+(defun a2ui-canvas--follow-focus (view &optional force)
+  "Put point on the buffer line of the strip that holds VIEW's focus.
+Emacs then scrolls the windows that show it to that line.  Without
+FORCE, point moves only when that line changed since the last time."
+  (when-let* ((entry (a2ui-canvas--entry view (a2ui-canvas-view-focus view)))
+              (buffer (a2ui-canvas-view-buffer view))
+              ((buffer-live-p buffer)))
+    (with-current-buffer buffer
+      (let ((line (floor (max 0 (aref (nth 2 entry) 1)) (max 1 a2ui-canvas-strip-height))))
+        (when (or force (not (eql line a2ui-canvas--focus-line)))
+          (setq a2ui-canvas--focus-line line)
+          (let ((pos (save-excursion (goto-char (point-min))
+                                     (forward-line line)
+                                     (point))))
+            (goto-char pos)
+            (dolist (window (get-buffer-window-list buffer nil t))
+              (set-window-point window pos))))))))
+
+(defun a2ui-canvas--current-view ()
+  "Return the canvas view of the current buffer, laid out.
+Signal a `user-error' when the buffer has none."
+  (let ((view (or a2ui-canvas--view
+                  (user-error "This buffer shows no canvas surface"))))
+    (unless (a2ui-canvas-view-layout view)
+      (a2ui-canvas-render view))
+    view))
+
+(defun a2ui-canvas--surface (view)
+  "Return VIEW's surface, or signal a `user-error' when it was deleted."
+  (or (a2ui-session-surface (a2ui-canvas-view-session view)
+                            (a2ui-canvas-view-surface-id view))
+      (user-error "Surface %s was deleted" (a2ui-canvas-view-surface-id view))))
+
+(defun a2ui-canvas-focus-keys (view)
+  "Return the keys of VIEW's interactive nodes in focus order."
+  (mapcar #'car (plist-get (a2ui-canvas-view-layout view) :interactive)))
+
+(defun a2ui-canvas-focused-node (view)
+  "Return the node that has focus in VIEW, or nil."
+  (and (a2ui-canvas-view-focus view)
+       (a2ui-canvas-view-nodes view)
+       (gethash (a2ui-canvas-view-focus view) (a2ui-canvas-view-nodes view))))
+
+(defun a2ui-canvas-set-focus (view key)
+  "Give interactive node KEY of VIEW the focus; nil takes it away.
+Repaint the strips the focus ring left and the strips it meets now,
+and put point on the line of the strip that holds the node."
+  (unless (equal key (a2ui-canvas-view-focus view))
+    (setf (a2ui-canvas-view-focus view) key)
+    (a2ui-canvas--paint-changed view))
+  (a2ui-canvas--follow-focus view t))
+
+(defun a2ui-canvas-focus-next (&optional n)
+  "Move the focus to the Nth next interactive component.
+The order is document order, and it wraps around.  A negative N
+moves backward.  Without focus, it starts at the first component,
+or at the last when moving backward."
+  (interactive "p")
+  (let* ((view (a2ui-canvas--current-view))
+         (keys (or (a2ui-canvas-focus-keys view)
+                   (user-error "Nothing on this surface takes focus")))
+         (n (or n 1))
+         (len (length keys))
+         (i (cl-position (a2ui-canvas-view-focus view) keys :test #'equal)))
+    (a2ui-canvas-set-focus view (nth (mod (cond (i (+ i n)) ((> n 0) (1- n)) (t n)) len)
+                                     keys))))
+
+(defun a2ui-canvas-focus-previous (&optional n)
+  "Move the focus to the Nth previous interactive component.
+See `a2ui-canvas-focus-next'."
+  (interactive "p")
+  (a2ui-canvas-focus-next (- (or n 1))))
+
+(defun a2ui-canvas--press (view node)
+  "Press Button NODE of VIEW, as vui does.
+A Modal's trigger opens the Modal and sends nothing.  A Button whose
+checks fail sends nothing: it shows why, and from then on every
+input shows its failures.  Any other Button runs its action, with
+its context resolved in NODE's scope."
+  (let* ((surface (a2ui-canvas--surface view))
+         (c (a2ui-canvas-node-component node))
+         (scope (a2ui-canvas-node-scope node))
+         (modal (a2ui-render-modal-of surface (gethash "id" c))))
+    (if modal
+        (setf (a2ui-canvas-view-modal view)
+              (a2ui-vui-open-modal surface (gethash "id" modal) (gethash "content" modal) scope))
+      (if-let* ((failures (a2ui-render-submit-failures c surface scope)))
+          (progn
+            (a2ui-canvas-schedule view)
+            (message "%s" (string-join failures " ")))
+        (a2ui-dispatch-action surface c scope)))))
+
+(defun a2ui-canvas--toggle (view node)
+  "Toggle CheckBox NODE of VIEW, writing its new value to the data model."
+  (let* ((surface (a2ui-canvas--surface view))
+         (c (a2ui-canvas-node-component node))
+         (scope (a2ui-canvas-node-scope node))
+         (path (or (a2ui-binding-path c "value" scope)
+                   (user-error "This check box is not bound to the data model"))))
+    (a2ui-render-write surface path
+                       (a2ui-bool (not (a2ui-true-p (a2ui-resolve-prop c "value" surface scope)))))))
+
+(defun a2ui-canvas--activate (view node)
+  "Activate NODE of VIEW: press a Button, toggle a CheckBox."
+  (pcase (a2ui-canvas-node-type node)
+    ("Button" (a2ui-canvas--press view node))
+    ("CheckBox" (a2ui-canvas--toggle view node))
+    (type (user-error "A %s cannot be used on the canvas yet; %s shows the surface in vui"
+                      type (substitute-command-keys "\\[a2ui-surface-toggle-renderer]")))))
+
+(defun a2ui-canvas-activate ()
+  "Activate the focused component: press a Button, toggle a CheckBox."
+  (interactive)
+  (let ((view (a2ui-canvas--current-view)))
+    (a2ui-canvas--activate view (or (a2ui-canvas-focused-node view)
+                                    (user-error "Nothing has focus; TAB moves to a control")))))
+
+(defun a2ui-canvas-press ()
+  "Toggle the focused CheckBox or press the focused Button.
+When neither has focus, scroll as \\`SPC' does in `special-mode'."
+  (interactive)
+  (let* ((view (a2ui-canvas--current-view))
+         (node (a2ui-canvas-focused-node view)))
+    (if (and node (member (a2ui-canvas-node-type node) '("Button" "CheckBox")))
+        (a2ui-canvas--activate view node)
+      (call-interactively #'scroll-up-command))))
+
+(defun a2ui-canvas-close-modal ()
+  "Close the Modal that a Button of this surface opened, if one is open."
+  (interactive)
+  (let* ((view (a2ui-canvas--current-view))
+         (buffer (a2ui-canvas-view-modal view)))
+    (setf (a2ui-canvas-view-modal view) nil)
+    (when (buffer-live-p buffer)
+      (dolist (window (get-buffer-window-list buffer nil t))
+        (quit-window nil window))
+      (kill-buffer buffer))))
+
+(defun a2ui-canvas--node-text (view node)
+  "Return the text of NODE of VIEW that \\[a2ui-canvas-copy] copies."
+  (let ((c (a2ui-canvas-node-component node)))
+    (if (equal (a2ui-canvas-node-type node) "TextField")
+        (if (equal (gethash "variant" c) "obscured")
+            (user-error "This field hides its text")
+          (a2ui-render-string c "value" (a2ui-canvas--surface view)
+                              (a2ui-canvas-node-scope node)))
+      (or (a2ui-canvas-layout--prop node :label) ""))))
+
+(defun a2ui-canvas-copy ()
+  "Copy the text of the focused component to the kill ring.
+That is a field's value, or the label of anything else."
+  (interactive)
+  (let* ((view (a2ui-canvas--current-view))
+         (node (or (a2ui-canvas-focused-node view)
+                   (user-error "Nothing has focus; TAB moves to a control")))
+         (text (a2ui-canvas--node-text view node)))
+    (kill-new text)
+    (message "Copied %S" text)))
+
+;;;;;; Mouse
+
+(defun a2ui-canvas--event-view (event)
+  "Return the canvas view under mouse EVENT, or nil."
+  (let* ((window (posn-window (event-start event)))
+         (buffer (if (windowp window) (window-buffer window) (current-buffer))))
+    (buffer-local-value 'a2ui-canvas--view buffer)))
+
+(defun a2ui-canvas--event-xy (view event)
+  "Return (X . Y), the surface pixel of VIEW under mouse EVENT, or nil.
+The strip comes from `posn-image', and its top is added to
+`posn-object-x-y'.  Nil means EVENT is on none of VIEW's strips."
+  (let* ((posn (event-start event))
+         (spec (posn-image posn))
+         (xy (posn-object-x-y posn))
+         (strip (and spec xy
+                     (seq-find (lambda (s) (or (eq (car s) spec) (equal (car s) spec)))
+                               (a2ui-canvas-view-strips view)))))
+    (and strip (cons (car xy) (+ (nth 1 strip) (cdr xy))))))
+
+(defun a2ui-canvas-hit (view x y)
+  "Return the key of the interactive node of VIEW at surface pixel X Y.
+The deepest node wins, which is the last one in document order whose
+box holds the pixel.  Nil means no interactive node is there."
+  (let (hit)
+    (pcase-dolist (`(,key ,_type ,box) (plist-get (a2ui-canvas-view-layout view) :interactive))
+      (pcase-let ((`[,bx ,by ,bw ,bh] box))
+        (when (and (<= bx x) (< x (+ bx bw)) (<= by y) (< y (+ by bh)))
+          (setq hit key))))
+    hit))
+
+(defun a2ui-canvas-mouse-click (event)
+  "Focus and activate the component under the click EVENT.
+A Button is pressed, a CheckBox toggled.  A click where no
+interactive component is does nothing."
+  (interactive "e")
+  (let ((window (posn-window (event-start event))))
+    (when (and (windowp window) (window-live-p window))
+      (select-window window)))
+  (when-let* ((view (a2ui-canvas--event-view event))
+              ((a2ui-canvas-view-layout view))
+              (xy (a2ui-canvas--event-xy view event))
+              (key (a2ui-canvas-hit view (car xy) (cdr xy)))
+              (node (gethash key (a2ui-canvas-view-nodes view))))
+    (a2ui-canvas-set-focus view key)
+    (when (member (a2ui-canvas-node-type node) '("Button" "CheckBox"))
+      (a2ui-canvas--activate view node))))
+
+(defun a2ui-canvas-mouse-move (event)
+  "Mark the interactive component under the mouse movement EVENT.
+Only the strips of the old and the new mark are repainted, and
+nothing happens while the mouse stays over the same component."
+  (interactive "e")
+  (when-let* ((view (a2ui-canvas--event-view event))
+              ((a2ui-canvas-view-layout view)))
+    (let* ((xy (a2ui-canvas--event-xy view event))
+           (key (and xy (a2ui-canvas-hit view (car xy) (cdr xy)))))
+      (unless (equal key (a2ui-canvas-view-hover view))
+        (setf (a2ui-canvas-view-hover view) key)
+        (a2ui-canvas--paint-changed view)))))
+
+;;;;;; Renderer toggle
+
+(defun a2ui-surface-toggle-renderer ()
+  "Show the surface of the current buffer in the other renderer.
+Renderer selection (story R10 of docs/canvas-renderer.md) completes
+this command.  Until then it only says that it cannot."
+  (interactive)
+  (user-error "Switching a surface between the canvas and vui is not available yet"))
+
+(defvar-keymap a2ui-canvas-mode-map
+  :doc "Keymap of `a2ui-canvas-mode'.
+Hot spots of a strip's :map prefix their mouse events with
+`a2ui-canvas-area', so those events are bound after it too."
+  "TAB" #'a2ui-canvas-focus-next
+  "<backtab>" #'a2ui-canvas-focus-previous
+  "S-<tab>" #'a2ui-canvas-focus-previous
+  "RET" #'a2ui-canvas-activate
+  "SPC" #'a2ui-canvas-press
+  "<escape>" #'a2ui-canvas-close-modal
+  "M-w" #'a2ui-canvas-copy
+  "C-c C-t" #'a2ui-surface-toggle-renderer
+  "<down-mouse-1>" #'ignore
+  "<mouse-1>" #'a2ui-canvas-mouse-click
+  "<mouse-movement>" #'a2ui-canvas-mouse-move
+  "<a2ui-canvas-area> <down-mouse-1>" #'ignore
+  "<a2ui-canvas-area> <mouse-1>" #'a2ui-canvas-mouse-click
+  "<a2ui-canvas-area> <mouse-movement>" #'a2ui-canvas-mouse-move)
+
 ;;;;; Mounting
 
 (defun a2ui-canvas--on-change (session surface-id)
@@ -692,8 +1061,14 @@ An existing `on-change-fn' keeps being called."
 
 (define-derived-mode a2ui-canvas-mode special-mode "A2UI Canvas"
   "Major mode of buffers that show an A2UI surface on canvas strips.
-Each buffer line is one strip of the surface.  \\`g' repaints it."
+Each buffer line is one strip of the surface.  \\`g' repaints it.
+TAB and S-TAB move the focus, RET and SPC press a Button or toggle a
+CheckBox, and a click does the same.  \\`M-w' copies the focused
+component's text, and \\[a2ui-canvas-close-modal] closes an open Modal.
+
+\\{a2ui-canvas-mode-map}"
   (setq-local line-spacing 0
+              track-mouse t
               truncate-lines t
               cursor-type nil
               cursor-in-non-selected-windows nil
