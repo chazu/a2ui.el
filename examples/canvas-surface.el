@@ -49,9 +49,28 @@
 ;; positions (from `posn-at-x-y'), writes check.log in that directory
 ;; and exits with status 0 when every check passed.  Each step has a time limit, and the
 ;; log is written after every step.
+;;
+;; M-x a2ui-canvas-surface-bench times the GUI cases of section 1.2
+;; of the design on the same surface, on the real frame, at 1x and at
+;; 2x.  It shows a table in that section's format in the buffer
+;; *a2ui canvas bench*.  Each time covers the work, `canvas-refresh'
+;; and `(redisplay t)', the whole cost the user waits for.  From a
+;; shell, with the environment variable A2UI_CANVAS_BENCH set to a
+;; directory, it writes the table to bench.txt there, prints it on
+;; standard error, and exits:
+;;
+;;   R=$PWD; A2UI_CANVAS_BENCH=$(mktemp -d) emacs -Q -L $R \
+;;     -L $R/.eldev/32.0/packages/vui-*/ \
+;;     -l $R/examples/canvas-surface.el -f a2ui-canvas-surface-bench
+;;
+;; Use absolute paths: a GUI Emacs on macOS starts in the home
+;; directory.  At 2x, a stock NS build loses the canvas's :scale and
+;; shows the strips at double size, clipped (section 1.3 of the
+;; design).  The times are still right.
 
 ;;; Code:
 
+(require 'benchmark)
 (require 'cl-lib)
 (require 'json)
 (require 'a2ui-core)
@@ -445,6 +464,219 @@ and `this-command' is set before it, as the command loop leaves it."
        dir (and action (equal (gethash "name" (gethash "context" action)) "Bob")
                 (equal (a2ui-canvas-view-focus view) "send@"))
        "RET in the field sends %s" (and action (a2ui-json-encode action))))))
+
+;;;; The benchmark
+
+(defun a2ui-canvas-surface--bench-compile ()
+  "Byte-compile every a2ui and vui function that is not compiled yet.
+So the times are for byte code even when the sources were loaded."
+  (let ((byte-compile-warnings nil)
+        (inhibit-message t))
+    (mapatoms
+     (lambda (sym)
+       (when (and (fboundp sym)
+                  (string-match-p "\\`\\(a2ui\\|vui\\)-" (symbol-name sym))
+                  (not (macrop sym))
+                  (not (autoloadp (symbol-function sym)))
+                  (not (compiled-function-p (indirect-function sym))))
+         (ignore-errors (byte-compile sym)))))))
+
+(defun a2ui-canvas-surface--bench-ms (n fn)
+  "Call FN, then `(redisplay t)', N times; return the milliseconds per call."
+  (let ((r (benchmark-run n (funcall fn) (redisplay t))))
+    (/ (* 1000.0 (car r)) n)))
+
+(defun a2ui-canvas-surface--bench-timer (ticks fn)
+  "Call FN from a 30 Hz timer TICKS times; return the seconds it took.
+The loop between ticks lets Emacs redisplay, as the command loop does."
+  (let ((count 0) (start (float-time)) timer)
+    (setq timer (run-at-time 0 (/ 1.0 30)
+                             (lambda ()
+                               (funcall fn)
+                               (when (>= (cl-incf count) ticks)
+                                 (cancel-timer timer)))))
+    (let ((k 0))
+      (while (and (memq timer timer-list) (< (cl-incf k) 2000))
+        (accept-process-output nil 0.005)
+        (redisplay)))
+    (cancel-timer timer)
+    (- (float-time) start)))
+
+(defun a2ui-canvas-surface--bench-scale (session view window)
+  "Time the GUI cases on SESSION's VIEW in WINDOW at the current scale.
+Return a plist: :rows, a list of (STEP . VALUE), where VALUE is
+milliseconds or (seconds . S), and :strips, :device and :scale
+for the table's header."
+  (let* ((strips (a2ui-canvas-view-strips view))
+         (all (lambda () (seq-doseq (s (a2ui-canvas-view-strips view))
+                           (setf (nth 2 s) nil))))
+         (flip nil)
+         (tick 0)
+         rows)
+    (with-selected-window window
+      (goto-char (point-min))
+      (set-window-start window (point-min))
+      (redisplay t)
+      (push (cons "Full paint: lay out, paint and refresh every strip"
+                  (a2ui-canvas-surface--bench-ms
+                   10 (lambda () (funcall all) (a2ui-canvas-render view))))
+            rows)
+      (push (cons "Refresh only, every strip"
+                  (a2ui-canvas-surface--bench-ms
+                   10 (lambda () (seq-doseq (s (a2ui-canvas-view-strips view))
+                                   (canvas-refresh (car s))))))
+            rows)
+      (push (cons "Refresh only, one strip"
+                  (a2ui-canvas-surface--bench-ms
+                   20 (lambda () (canvas-refresh (car (aref (a2ui-canvas-view-strips view) 0))))))
+            rows)
+      (push (cons "Redisplay, nothing changed"
+                  (a2ui-canvas-surface--bench-ms 20 #'ignore))
+            rows)
+      (push (cons "Hover: repaint and refresh the strip of one Button"
+                  (a2ui-canvas-surface--bench-ms
+                   20 (lambda ()
+                        (setf (a2ui-canvas-view-hover view)
+                              (and (setq flip (not flip)) "send@"))
+                        (a2ui-canvas--paint-changed view))))
+            rows)
+      (setf (a2ui-canvas-view-hover view) nil)
+      (a2ui-canvas--paint-changed view)
+      (push (cons "Data change: lay out, repaint and refresh one strip"
+                  (a2ui-canvas-surface--bench-ms
+                   20 (lambda ()
+                        (a2ui-canvas-surface--set session "/ticks"
+                                                  (format "Ticks: %d" (cl-incf tick)))
+                        (a2ui-canvas-render view))))
+            rows)
+      ;; A keystroke in the Name field, through the command loop's
+      ;; macro runner: type a character, then delete it.
+      (a2ui-canvas-set-focus view "name@")
+      (redisplay t)
+      (push (cons "Keystroke in a field: edit, repaint and refresh its strip"
+                  (a2ui-canvas-surface--bench-ms
+                   20 (lambda ()
+                        (setq this-command last-command)
+                        (execute-kbd-macro (if (setq flip (not flip)) "x" (kbd "DEL"))))))
+            rows)
+      (a2ui-canvas-set-focus view nil)
+      (goto-char (point-min))
+      (set-window-start window (point-min))
+      (redisplay t)
+      (push (cons "Scroll one line through the strips"
+                  (a2ui-canvas-surface--bench-ms
+                   20 (lambda ()
+                        (if (setq flip (not flip)) (scroll-up 1) (scroll-down 1)))))
+            rows)
+      (push (cons "A 30 Hz timer, full repaint per tick, 60 ticks"
+                  (cons 'seconds
+                        (a2ui-canvas-surface--bench-timer
+                         60 (lambda () (funcall all) (a2ui-canvas-render view)))))
+            rows)
+      (push (cons "A 30 Hz timer, one data change per tick, 60 ticks"
+                  (cons 'seconds
+                        (a2ui-canvas-surface--bench-timer
+                         60 (lambda ()
+                              (a2ui-canvas-surface--set session "/ticks"
+                                                        (format "Ticks: %d" (cl-incf tick)))
+                              (a2ui-canvas-render view)))))
+            rows))
+    (let ((spec (cdar (aref strips 0))))
+      (list :rows (nreverse rows)
+            :strips (length strips)
+            :scale (a2ui-canvas-view-scale view)
+            :device (cons (plist-get spec :data-width)
+                          (ceiling (* (a2ui-canvas-view-scale view)
+                                      (plist-get (a2ui-canvas-view-layout view) :height))))))))
+
+(defun a2ui-canvas-surface--bench-cell (value)
+  "Format VALUE, milliseconds or (seconds . S), for the table."
+  (pcase value
+    (`(seconds . ,s) (format "%.2f s" s))
+    ((pred (> 0.1)) (format "%.3f ms" value))
+    ((pred (> 10)) (format "%.2f ms" value))
+    (_ (format "%.1f ms" value))))
+
+(defun a2ui-canvas-surface--bench-table (one two)
+  "Return the table of the results ONE (at 1x) and TWO (at 2x)."
+  (let ((head (lambda (r)
+                (format "%gx (%d strips, %dx%d device)" (plist-get r :scale)
+                        (plist-get r :strips)
+                        (car (plist-get r :device)) (cdr (plist-get r :device))))))
+    (concat
+     (format "| Step | %s | %s |\n| --- | --- | --- |\n"
+             (funcall head one) (funcall head two))
+     (mapconcat (lambda (row)
+                  (format "| %s | %s | %s |" (car row)
+                          (a2ui-canvas-surface--bench-cell (cdr row))
+                          (a2ui-canvas-surface--bench-cell
+                           (cdr (assoc (car row) (plist-get two :rows))))))
+                (plist-get one :rows)
+                "\n")
+     "\n")))
+
+;;;###autoload
+(defun a2ui-canvas-surface-bench ()
+  "Time the GUI cases of the canvas renderer on the demo surface.
+Show the table in *a2ui canvas bench*.  With A2UI_CANVAS_BENCH set
+to a directory, write it to bench.txt there, print it on standard
+error, and exit (see the commentary)."
+  (interactive)
+  (unless (a2ui-canvas-available-p)
+    (user-error "No canvas renderer here: it needs an Emacs 32 GUI frame and `make canvas-module'"))
+  (let ((dir (getenv "A2UI_CANVAS_BENCH")))
+    (when dir
+      (set-frame-size nil 840 760 t)
+      (run-at-time 240 nil (lambda ()
+                             (princ "a2ui-canvas-surface-bench: time limit\n"
+                                    #'external-debugging-output)
+                             (kill-emacs 3))))
+    (run-at-time 1 nil #'a2ui-canvas-surface--bench-run dir)))
+
+(defun a2ui-canvas-surface--bench-run (dir)
+  "Run the benchmark at 1x and 2x; write the table into DIR when non-nil."
+  (a2ui-canvas-surface--bench-compile)
+  (let* ((text
+          (condition-case err
+              (let* ((session (a2ui-canvas-surface--session))
+                     (buffer (a2ui-canvas-mount session "demo"))
+                     (view (buffer-local-value 'a2ui-canvas--view buffer))
+                     window results)
+                (delete-other-windows)
+                (switch-to-buffer buffer)
+                (setq window (selected-window))
+                (redisplay t)
+                (dolist (hidpi '(nil t))
+                  (setq a2ui-canvas-hidpi hidpi)
+                  (a2ui-canvas-render view)
+                  (redisplay t)
+                  (push (a2ui-canvas-surface--bench-scale session view window) results))
+                (setq a2ui-canvas-hidpi 'auto)
+                (a2ui-canvas-render view)
+                (setq results (nreverse results))
+                (concat
+                 (format "Emacs %s, window-system %s, frame-scale-factor %s, byte code %s\n"
+                         emacs-version window-system
+                         (and (fboundp 'frame-scale-factor) (frame-scale-factor))
+                         (compiled-function-p (symbol-function 'a2ui-canvas-render)))
+                 (format "Surface %dx%d logical, strips of %d px, window body %dx%d px\n\n"
+                         (plist-get (a2ui-canvas-view-layout view) :width)
+                         (plist-get (a2ui-canvas-view-layout view) :height)
+                         a2ui-canvas-strip-height
+                         (window-body-width window t) (window-body-height window t))
+                 (a2ui-canvas-surface--bench-table (car results) (cadr results))))
+            (error (format "ERROR %S\n" err)))))
+    (if dir
+        (progn
+          (make-directory dir t)
+          (with-temp-file (expand-file-name "bench.txt" dir) (insert text))
+          (princ text #'external-debugging-output)
+          (kill-emacs (if (string-prefix-p "ERROR" text) 1 0)))
+      (with-current-buffer (get-buffer-create "*a2ui canvas bench*")
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (insert text))
+        (display-buffer (current-buffer))))))
 
 (provide 'canvas-surface)
 ;;; canvas-surface.el ends here
