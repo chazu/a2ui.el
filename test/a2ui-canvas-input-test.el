@@ -225,6 +225,7 @@ Its posn is on the strip that holds Y, in the selected window."
                          ("SPC" . a2ui-canvas-press)
                          ("<escape>" . a2ui-canvas-close-modal)
                          ("M-w" . a2ui-canvas-copy)
+                         ("C-c '" . a2ui-canvas-edit-text)
                          ("C-c C-t" . a2ui-surface-toggle-renderer)
                          ("<mouse-1>" . a2ui-canvas-mouse-click)
                          ("<mouse-movement>" . a2ui-canvas-mouse-move)
@@ -253,9 +254,12 @@ Its posn is on the strip that holds Y, in the selected window."
       (let ((action (car (last (a2ui-canvas-input-test--actions)))))
         (should (equal (gethash "name" action) "pick"))
         (should (equal (gethash "label" (gethash "context" action)) "Pear")))
-      ;; RET on a field is not supported yet, and sends nothing.
+      ;; A focused field is edited in place: RET there is the field's
+      ;; own (see test/a2ui-canvas-field-test.el), and activating it
+      ;; sends nothing.
       (a2ui-canvas-set-focus view "name@")
-      (should-error (a2ui-canvas-activate) :type 'user-error)
+      (should (eq (key-binding (kbd "RET")) #'a2ui-canvas-field-submit))
+      (a2ui-canvas-activate)
       (should (= (length (a2ui-canvas-input-test--actions)) 2)))))
 
 (ert-deftest a2ui-canvas-input-blocked-button ()
