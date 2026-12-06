@@ -1,9 +1,13 @@
 (:width 320 :height 66)
 (:boxes
  ("root@" "Column" [12 12 296 42])
- ("a@" "placeholder" [12 12 91 17])
- ("b@" "placeholder" [12 37 91 17]))
-(:interactive)
+ ("a@" "Link" [12 12 77 17])
+ ("b@" "Link" [12 37 49 17]))
+(:interactive
+ ("a@" "Link" [12 12 77 17])
+ ("b@" "Link" [12 37 49 17]))
 (:ops
- ([12 12 91 17] . [text 12 12 91 "Sans 14px" 4286216826 "[AudioPlayer]"])
- ([12 37 91 17] . [text 12 37 91 "Sans 14px" 4286216826 "[AudioPlayer]"]))
+ ([12 12 77 17] . [text 12 12 77 "Sans 14px" 4281294800 "♪ Episode 1"])
+ ([12 12 77 17] . [line 12 27.5 89 27.5 4281294800 1])
+ ([12 37 49 17] . [text 12 37 49 "Sans 14px" 4281294800 "♪ Audio"])
+ ([12 37 49 17] . [line 12 52.5 61 52.5 4281294800 1]))

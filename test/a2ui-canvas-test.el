@@ -135,6 +135,41 @@ The buffer starts white."
     (should (= (a2ui-canvas-pixel target 1 1) a2ui-canvas-test--white))
     (should (= (a2ui-canvas-pixel target 99 39) a2ui-canvas-test--white))))
 
+(defconst a2ui-canvas-test--png
+  (base64-decode-string "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAABmJLR0QA/wD/AP+gvaeTAAAAGklEQVQImWP8z8DAwMDAyPCfgYGBiQEJoHAARHgCBRUhR+8AAAAASUVORK5CYII=")
+  "A 4 by 3 PNG: the left half red, the right half blue.")
+
+(defconst a2ui-canvas-test--gif
+  (base64-decode-string "R0lGODdhBAADAJEAAAAAAAAA//8AAP///yH5BAQAAAAALAAAAAAEAAMAAAIFlBKGGgUAOw==")
+  "The same image as a GIF.")
+
+(ert-deftest a2ui-canvas-image-decode ()
+  ;; The module decodes PNG, paints it scaled into an image op's box,
+  ;; and gives nil for bytes it cannot decode.
+  (skip-unless (a2ui-canvas-test--module-p))
+  (should (memq 'png (a2ui-canvas-image-formats)))
+  (let ((handle (a2ui-canvas-image a2ui-canvas-test--png)))
+    (should handle)
+    (should (equal (a2ui-canvas-image-size handle) '(4 . 3)))
+    (let ((target (a2ui-canvas-test--paint 40 30 1 (vector `[image 0 0 40 30 ,handle 0]))))
+      (should (= (a2ui-canvas-pixel target 5 15) a2ui-canvas-test--red))
+      (should (= (a2ui-canvas-pixel target 35 15) a2ui-canvas-test--blue)))
+    ;; A radius rounds the corners off.
+    (let ((target (a2ui-canvas-test--paint 40 30 1 (vector `[image 0 0 40 30 ,handle 10]))))
+      (should (= (a2ui-canvas-pixel target 0 0) a2ui-canvas-test--white))
+      (should (= (a2ui-canvas-pixel target 30 15) a2ui-canvas-test--blue))))
+  (should-not (a2ui-canvas-image "not an image"))
+  (should-not (a2ui-canvas-image ""))
+  (should-error (a2ui-canvas-image-size "not a handle"))
+  (should-error (a2ui-canvas-paint (a2ui-canvas-buffer 4 4) 4 4 1 [[image 0 0 4 4 nil 0]]))
+  ;; GIF, JPEG and WebP decode when the module has gdk-pixbuf.
+  (when (memq 'gif (a2ui-canvas-image-formats))
+    (let ((handle (a2ui-canvas-image a2ui-canvas-test--gif)))
+      (should (equal (a2ui-canvas-image-size handle) '(4 . 3)))
+      (let ((target (a2ui-canvas-test--paint 4 3 1 (vector `[image 0 0 4 3 ,handle nil]))))
+        (should (= (a2ui-canvas-pixel target 0 1) a2ui-canvas-test--red))
+        (should (= (a2ui-canvas-pixel target 3 1) a2ui-canvas-test--blue))))))
+
 (ert-deftest a2ui-canvas-paint-errors ()
   (skip-unless (a2ui-canvas-test--module-p))
   (let ((target (a2ui-canvas-buffer 10 10)))

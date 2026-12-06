@@ -344,5 +344,91 @@ With the fake measurer, a prose character is 7 px wide and a line is
     (should (= (plist-get layout :height) 0))
     (should (equal (plist-get layout :ops) []))))
 
+(ert-deftest a2ui-canvas-layout-no-placeholders ()
+  "Every basic-catalog fixture lays out with no placeholder."
+  (dolist (file (a2ui-canvas-layout-test--basic-fixtures))
+    (let* ((surface (a2ui-session-surface
+                     (a2ui-canvas-layout-test--session (a2ui-read-jsonl file)) "s"))
+           (layout (a2ui-canvas-layout-test--layout surface 320)))
+      (a2ui-canvas-layout-walk (plist-get layout :root)
+                               (lambda (n) (should-not (equal (a2ui-canvas-node-type n) "placeholder"))))
+      (seq-doseq (entry (plist-get layout :ops))
+        (let ((op (cdr entry)))
+          (should-not (and (eq (aref op 0) 'text)
+                           (let ((case-fold-search nil))
+                             (string-match-p "\\`\\[[A-Z][A-Za-z]*\\]\\'" (aref op 6))))))))))
+
+(ert-deftest a2ui-canvas-layout-svg-path ()
+  "SVG path data becomes absolute M, L, C and Z commands."
+  (should (equal (a2ui-canvas-layout-svg-path "M1 2 l3 4 H10 v-2 h-1 V1 z m1,1 2 2")
+                 '((M 1.0 2.0) (L 4.0 6.0) (L 10.0 6.0) (L 10.0 4.0) (L 9.0 4.0)
+                   (L 9.0 1.0) (Z) (M 2.0 3.0) (L 4.0 5.0))))
+  ;; Compact numbers: signs and dots separate them.
+  (should (equal (a2ui-canvas-layout-svg-path "M1-2.5.5.5L.5-1e1")
+                 '((M 1.0 -2.5) (L 0.5 0.5) (L 0.5 -10.0))))
+  ;; A quadratic becomes a cubic; S and T mirror the last control.
+  (should (equal (a2ui-canvas-layout-svg-path "M0 0Q3 3 6 0T12 0")
+                 '((M 0.0 0.0) (C 2.0 2.0 4.0 2.0 6.0 0.0) (C 8.0 -2.0 10.0 -2.0 12.0 0.0))))
+  (should (equal (a2ui-canvas-layout-svg-path "M0 0C1 1 2 1 3 0s2-1 3 0")
+                 '((M 0.0 0.0) (C 1.0 1.0 2.0 1.0 3.0 0.0) (C 4.0 -1.0 5.0 -1.0 6.0 0.0))))
+  ;; A half circle is two quarter-turn cubics that end at the arc's end.
+  (let ((arc (a2ui-canvas-layout-svg-path "M0 0A5 5 0 0 1 10 0")))
+    (should (= (length arc) 3))
+    (should (equal (last (car (last arc)) 2) '(10.0 0.0)))
+    (should (< (abs (- (nth 5 (nth 1 arc)) 5)) 1e-9))
+    (should (< (abs (- (nth 6 (nth 1 arc)) -5)) 1e-9)))
+  ;; Flags may touch: "a1 1 0 00 1 1".
+  (should (= (length (a2ui-canvas-layout-svg-path "M0 0a1 1 0 001 1")) 2))
+  (should-not (a2ui-canvas-layout-svg-path "M0 0 L1"))
+  (should-not (a2ui-canvas-layout-svg-path "1 2")))
+
+(ert-deftest a2ui-canvas-layout-icon-svg-path ()
+  "An Icon with an svgPath is a path op scaled from 24 px to a line."
+  (let* ((layout (a2ui-canvas-layout-test--layout
+                  (a2ui-canvas-layout-test--surface
+                   "[{\"id\":\"root\",\"component\":\"Icon\",\"name\":{\"svgPath\":\"M0 0L24 24Z\"}}]")
+                  320))
+         (entry (aref (plist-get layout :ops) 0)))
+    ;; A line of the test font is 17 px high.
+    (should (equal (car entry) [12 12 17 17]))
+    (should (equal (cdr entry)
+                   (vector 'path [M 12.0 12.0 L 29.0 29.0 Z]
+                           (plist-get a2ui-canvas-layout-default-theme :foreground) nil 0)))))
+
+(ert-deftest a2ui-canvas-layout-modal-card ()
+  "An open Modal is a card over a scrim, and only it takes input."
+  (let* ((surface (a2ui-session-surface
+                   (a2ui-canvas-layout-test--session
+                    (a2ui-read-jsonl (expand-file-name "fixtures/catalog/Modal.jsonl"
+                                                       a2ui-canvas-layout-test--dir)))
+                   "s"))
+         (closed (a2ui-canvas-layout-test--layout surface 800))
+         (open (a2ui-canvas-layout-surface surface 800
+                                           :measure (a2ui-canvas-layout-fixed-measurer)
+                                           :fonts a2ui-canvas-layout-test--fonts
+                                           :modal '(:key "modal@" :id "modal" :content "dialog" :scope nil)))
+         (card (plist-get open :modal))
+         (box (a2ui-canvas-node-box card))
+         (ops (plist-get open :ops))
+         (n (length (plist-get closed :ops))))
+    ;; The surface's own ops come first, unchanged, then the scrim.
+    (should (equal (cl-subseq ops 0 n) (plist-get closed :ops)))
+    (should (equal (aref ops n)
+                   (cons (vector 0 0 800 (plist-get open :height))
+                         (vector 'rect 0 0 800 (plist-get open :height)
+                                 (plist-get a2ui-canvas-layout-default-theme :scrim)))))
+    ;; The card is centred, 480 px wide, and taller surfaces grow.
+    (should (equal (aref box 2) 480))
+    (should (= (aref box 0) 160))
+    (should (>= (plist-get open :height) (+ (aref box 3) 24)))
+    (should (equal (mapcar #'car (plist-get open :interactive))
+                   '("name@" "save@" "modal@/close")))
+    ;; Everything it holds is inside it.
+    (dolist (entry (plist-get open :interactive))
+      (pcase-let ((`[,x ,y ,w ,h] (nth 2 entry)))
+        (should (and (>= x (aref box 0)) (>= y (aref box 1))
+                     (<= (+ x w) (+ (aref box 0) (aref box 2)))
+                     (<= (+ y h) (+ (aref box 1) (aref box 3)))))))))
+
 (provide 'a2ui-canvas-layout-test)
 ;;; a2ui-canvas-layout-test.el ends here

@@ -58,6 +58,13 @@
 ;; :weight, :slant, :family, :scale, :colour, :underline and :link.
 ;; Until the module can measure rich text, the layout measures TEXT
 ;; in FONT, so a span that changes the size is measured too small.
+;;
+;; Widgets that take input in pieces (the options of a ChoicePicker,
+;; the buttons and the track of a Slider, the titles of Tabs) have
+;; parts: see `a2ui-canvas-layout-part'.  Each part has its own key,
+;; the key vui gives the same piece, so the focus order matches
+;; vui's.  An open Modal is laid out as a card over the surface, and
+;; then only the card takes input.
 
 ;;; Code:
 
@@ -84,8 +91,19 @@ long lines stay readable."
     :button-padding-x 12 :button-padding-y 6 :button-radius 6
     :field-padding-x 8 :field-padding-y 6 :field-radius 4 :field-width 200
     :field-gap 4 :long-text-lines 3
-    :check-size 16 :check-gap 8 :check-radius 3)
+    :check-size 16 :check-gap 8 :check-radius 3
+    :option-gap 4 :chip-padding-x 10 :chip-padding-y 4 :chip-gap 8
+    :slider-width 240 :slider-track 4 :slider-thumb 7
+    :tab-padding-x 12 :tab-padding-y 6 :tab-indicator 2
+    :icon-viewbox 24 :image-radius 4
+    :modal-width 480 :modal-padding 16 :modal-radius 10)
   "Spacing of the canvas layout, in logical pixels.")
+
+(defconst a2ui-canvas-layout-image-heights
+  '(("icon" . 24) ("avatar" . 40) ("smallFeature" . 120) ("mediumFeature" . 240)
+    ("largeFeature" . 360) ("header" . 200))
+  "The largest height of an Image, in logical pixels, for each variant.
+An Image without a known variant is a mediumFeature.")
 
 (defun a2ui-canvas-layout--metric (name)
   "Return the metric NAME of `a2ui-canvas-layout-metrics'."
@@ -96,13 +114,15 @@ long lines stay readable."
     :surface #xFFF6F6F6 :border #xFFD2D2D2
     :accent #xFF2F5FD0 :on-accent #xFFFFFFFF
     :shadow #xFF7A7A7A :error #xFFC62828
-    :success #xFF2E7D32 :warning #xFFB26A00)
+    :success #xFF2E7D32 :warning #xFFB26A00
+    :scrim #x66000000)
   "A light theme for the canvas layout.
 Colours are ARGB fixnums.  The keys are :background, :foreground,
 :surface (cards, buttons), :border, :accent (primary buttons, links,
 checked boxes), :on-accent (text on the accent colour), :shadow
-\(captions, labels), :error, :success and :warning.  The view
-builds the real theme from the user's faces.")
+\(captions, labels), :error, :success, :warning and :scrim (the
+translucent cover under an open Modal).  The view builds the real
+theme from the user's faces.")
 
 (defconst a2ui-canvas-layout-heading-scales
   '(("h1" . 1.3) ("h2" . 1.2) ("h3" . 1.1) ("h4" . 1.0) ("h5" . 1.0))
@@ -204,6 +224,152 @@ line breaks anywhere.  Each newline starts a line."
     (or (gethash key a2ui-canvas-layout--cache)
         (puthash key (a2ui-canvas-measure text font width) a2ui-canvas-layout--cache))))
 
+;;;; SVG paths
+
+;; An Icon may give its shape as {"svgPath": D}, SVG path data in a
+;; 24 by 24 view box.  The module's `path' op knows M, L, C and Z in
+;; absolute coordinates, so the parser turns every SVG command into
+;; those: relative ones become absolute, H and V become L, S, Q and T
+;; become C, and an arc becomes one C per quarter turn.
+
+(defun a2ui-canvas-layout--arc (x1 y1 rx ry angle large sweep x2 y2)
+  "Return the cubic segments of an SVG arc from X1 Y1 to X2 Y2.
+RX, RY, ANGLE (degrees), LARGE and SWEEP are the arc's parameters,
+as in SVG's A command.  Each segment is a list (C1X C1Y C2X C2Y X Y).
+A zero radius gives a straight segment."
+  (cond
+   ((and (= x1 x2) (= y1 y2)) nil)
+   ((or (= rx 0) (= ry 0)) (list (list x1 y1 x2 y2 x2 y2)))
+   (t
+    (let* ((rx (abs rx)) (ry (abs ry))
+           (phi (degrees-to-radians angle))
+           (cs (cos phi)) (sn (sin phi))
+           (dx (/ (- x1 x2) 2.0)) (dy (/ (- y1 y2) 2.0))
+           (x1p (+ (* cs dx) (* sn dy)))
+           (y1p (- (* cs dy) (* sn dx)))
+           (lam (+ (/ (* x1p x1p) (* rx rx)) (/ (* y1p y1p) (* ry ry)))))
+      (when (> lam 1)
+        (setq rx (* rx (sqrt lam)) ry (* ry (sqrt lam))))
+      (let* ((num (- (* rx rx ry ry) (* rx rx y1p y1p) (* ry ry x1p x1p)))
+             (den (+ (* rx rx y1p y1p) (* ry ry x1p x1p)))
+             (coef (* (if (eq large sweep) -1 1)
+                      (if (> den 0) (sqrt (max 0 (/ num den))) 0)))
+             (cxp (* coef (/ (* rx y1p) ry)))
+             (cyp (* coef (- (/ (* ry x1p) rx))))
+             (cx (+ (- (* cs cxp) (* sn cyp)) (/ (+ x1 x2) 2.0)))
+             (cy (+ (* sn cxp) (* cs cyp) (/ (+ y1 y2) 2.0)))
+             (angle-of (lambda (ux uy vx vy)
+                         (atan (- (* ux vy) (* uy vx)) (+ (* ux vx) (* uy vy)))))
+             (ux (/ (- x1p cxp) rx)) (uy (/ (- y1p cyp) ry))
+             (vx (/ (- (- x1p) cxp) rx)) (vy (/ (- (- y1p) cyp) ry))
+             (theta (funcall angle-of 1 0 ux uy))
+             (delta (funcall angle-of ux uy vx vy)))
+        (cond ((and (not sweep) (> delta 0)) (setq delta (- delta (* 2 float-pi))))
+              ((and sweep (< delta 0)) (setq delta (+ delta (* 2 float-pi)))))
+        (let* ((n (max 1 (ceiling (/ (abs delta) (/ float-pi 2)))))
+               (step (/ delta n))
+               (k (* (/ 4.0 3) (tan (/ step 4))))
+               (point (lambda (a)
+                        (list (+ cx (* rx (cos a) cs) (- (* ry (sin a) sn)))
+                              (+ cy (* rx (cos a) sn) (* ry (sin a) cs)))))
+               (slope (lambda (a)
+                        (list (- (+ (* rx (sin a) cs) (* ry (cos a) sn)))
+                              (+ (- (* rx (sin a) sn)) (* ry (cos a) cs)))))
+               segments)
+          (dotimes (i n)
+            (let* ((a (+ theta (* i step))) (b (+ a step))
+                   (p0 (funcall point a)) (p3 (funcall point b))
+                   (d0 (funcall slope a)) (d3 (funcall slope b)))
+              (push (list (+ (nth 0 p0) (* k (nth 0 d0))) (+ (nth 1 p0) (* k (nth 1 d0)))
+                          (- (nth 0 p3) (* k (nth 0 d3))) (- (nth 1 p3) (* k (nth 1 d3)))
+                          (if (= i (1- n)) x2 (nth 0 p3)) (if (= i (1- n)) y2 (nth 1 p3)))
+                    segments)))
+          (nreverse segments)))))))
+
+(defun a2ui-canvas-layout-svg-path (d)
+  "Return SVG path data D as a list of absolute commands, or nil.
+Each command is (M X Y), (L X Y), (C X1 Y1 X2 Y2 X Y) or (Z).
+Malformed data gives nil."
+  (let ((pos 0) (len (length d)) (cmd nil) (out nil)
+        (x 0.0) (y 0.0) (sx 0.0) (sy 0.0)
+        (cubic nil) (quad nil))
+    (cl-labels
+        ((skip () (while (and (< pos len) (memq (aref d pos) '(?\s ?\t ?\n ?\r ?,)))
+                    (cl-incf pos)))
+         (num ()
+           (skip)
+           (if (and (< pos len)
+                    (eq (string-match "[-+]?\\(?:[0-9]+\\.?[0-9]*\\|\\.[0-9]+\\)\\(?:[eE][-+]?[0-9]+\\)?"
+                                      d pos)
+                        pos))
+               (prog1 (float (string-to-number (match-string 0 d)))
+                 (setq pos (match-end 0)))
+             (throw 'bad nil)))
+         (flag ()
+           (skip)
+           (if (and (< pos len) (memq (aref d pos) '(?0 ?1)))
+               (prog1 (eq (aref d pos) ?1) (cl-incf pos))
+             (throw 'bad nil)))
+         (emit (&rest c) (push c out)))
+      (catch 'bad
+        (while (progn (skip) (< pos len))
+          (let ((ch (aref d pos)))
+            (cond ((memq ch '(?M ?m ?L ?l ?H ?h ?V ?v ?C ?c ?S ?s ?Q ?q ?T ?t ?A ?a ?Z ?z))
+                   (setq cmd ch)
+                   (cl-incf pos))
+                  ((null cmd) (throw 'bad nil))))
+          (let* ((rel (and (>= cmd ?a) (<= cmd ?z)))
+                 (ox (if rel x 0)) (oy (if rel y 0))
+                 (next-cubic nil) (next-quad nil))
+            (pcase (upcase cmd)
+              (?M (setq x (+ ox (num)) y (+ oy (num)) sx x sy y)
+                  (emit 'M x y)
+                  ;; Further pairs after a move are lines.
+                  (setq cmd (if rel ?l ?L)))
+              (?L (setq x (+ ox (num)) y (+ oy (num)))
+                  (emit 'L x y))
+              (?H (setq x (+ ox (num))) (emit 'L x y))
+              (?V (setq y (+ oy (num))) (emit 'L x y))
+              (?C (let* ((x1 (+ ox (num))) (y1 (+ oy (num)))
+                         (x2 (+ ox (num))) (y2 (+ oy (num))))
+                    (setq x (+ ox (num)) y (+ oy (num)) next-cubic (cons x2 y2))
+                    (emit 'C x1 y1 x2 y2 x y)))
+              (?S (let* ((x1 (if cubic (- (* 2 x) (car cubic)) x))
+                         (y1 (if cubic (- (* 2 y) (cdr cubic)) y))
+                         (x2 (+ ox (num))) (y2 (+ oy (num))))
+                    (setq x (+ ox (num)) y (+ oy (num)) next-cubic (cons x2 y2))
+                    (emit 'C x1 y1 x2 y2 x y)))
+              ((or ?Q ?T)
+               (let* ((q (if (eq (upcase cmd) ?Q)
+                             (let ((qx (+ ox (num)))) (cons qx (+ oy (num))))
+                           (if quad (cons (- (* 2 x) (car quad)) (- (* 2 y) (cdr quad)))
+                             (cons x y))))
+                      (x0 x) (y0 y))
+                 (setq x (+ ox (num)) y (+ oy (num)) next-quad q)
+                 (emit 'C (+ x0 (* (/ 2.0 3) (- (car q) x0))) (+ y0 (* (/ 2.0 3) (- (cdr q) y0)))
+                       (+ x (* (/ 2.0 3) (- (car q) x))) (+ y (* (/ 2.0 3) (- (cdr q) y)))
+                       x y)))
+              (?A (let* ((rx (num)) (ry (num)) (angle (num)) (large (flag)) (sweep (flag))
+                         (x0 x) (y0 y))
+                    (setq x (+ ox (num)) y (+ oy (num)))
+                    (dolist (seg (a2ui-canvas-layout--arc x0 y0 rx ry angle large sweep x y))
+                      (apply #'emit 'C seg))))
+              (?Z (setq x sx y sy cmd nil)
+                  (emit 'Z)))
+            (setq cubic next-cubic quad next-quad)))
+        (nreverse out)))))
+
+(defun a2ui-canvas-layout--path-cmds (commands x y scale)
+  "Return COMMANDS of `a2ui-canvas-layout-svg-path' as a path op's vector.
+Each point is multiplied by SCALE and moved by X and Y."
+  (vconcat
+   (mapcan (lambda (c)
+             (cons (car c)
+                   (cl-loop for v in (cdr c) for i from 0
+                            collect (/ (fround (* 100 (+ (if (cl-evenp i) x y) (* v scale))))
+                                       100))))
+           commands)))
+
 ;;;; Nodes
 
 (cl-defstruct (a2ui-canvas-node (:constructor a2ui-canvas-node--make) (:copier nil))
@@ -213,6 +379,13 @@ line breaks anywhere.  Each newline starts a line."
 (defvar a2ui-canvas-layout--measure nil "The measurer of the current layout.")
 (defvar a2ui-canvas-layout--theme nil "The theme plist of the current layout.")
 (defvar a2ui-canvas-layout--fonts nil "The fonts plist of the current layout.")
+(defvar a2ui-canvas-layout--local nil
+  "The view state function of the current layout, or nil.
+It is called as (FN KEY DEFAULT), as `a2ui-vui-local' is with a
+surface.")
+(defvar a2ui-canvas-layout--images nil
+  "The image function of the current layout, or nil.
+See `a2ui-canvas-layout-surface'.")
 
 (defun a2ui-canvas-layout--prop (node prop)
   "Return PROP of NODE's props plist."
@@ -245,12 +418,28 @@ A nil WIDTH means no wrapping.  Any other WIDTH is at least 1."
   (funcall a2ui-canvas-layout--measure text font (if width (max 1 width) 0)))
 
 (defconst a2ui-canvas-layout-interactive-types
-  '("Button" "TextField" "CheckBox" "ChoicePicker" "Slider" "DateTimeInput")
-  "Component types that take focus and clicks.")
+  '("Button" "TextField" "CheckBox" "ChoicePicker" "DateTimeInput" "Link" "ModalClose")
+  "Node types that take focus and clicks as one whole.
+Other nodes take them in parts: see `a2ui-canvas-layout-node-interactive'.")
 
 (defconst a2ui-canvas-layout--inline-types
-  '("Button" "CheckBox" "Icon" "placeholder")
+  '("Button" "CheckBox" "Icon" "Link" "Image" "placeholder")
   "Node types that keep their natural width when given more.")
+
+(defun a2ui-canvas-layout--local (key default)
+  "Return the view state at KEY of the current layout, or DEFAULT."
+  (if a2ui-canvas-layout--local
+      (funcall a2ui-canvas-layout--local key default)
+    default))
+
+(defun a2ui-canvas-layout--line-height (font)
+  "Return the height of one line of FONT."
+  (aref (a2ui-canvas-layout--measure "" font) 1))
+
+(defun a2ui-canvas-layout--field-height (font)
+  "Return the height of a one-line field in FONT, padding included."
+  (+ (a2ui-canvas-layout--line-height font)
+     (* 2 (a2ui-canvas-layout--metric :field-padding-y))))
 
 ;;;;; Building the tree
 
@@ -357,8 +546,21 @@ own ancestor in ANCESTORS, the (ID . SCOPE) pairs above it."
              (when (> (length spans) 0) (a2ui-canvas-layout--set node :spans spans))
              node))
           ("Icon"
-           (a2ui-canvas-layout--text-node "Icon" c scope (a2ui-render-icon c surface scope)
-                                          (a2ui-canvas-layout--font) :foreground))
+           (let* ((name (a2ui-resolve-prop c "name" surface scope))
+                  (svg (and (hash-table-p name) (gethash "svgPath" name)))
+                  (commands (and (stringp svg) (a2ui-canvas-layout-svg-path svg))))
+             (if commands
+                 (a2ui-canvas-layout--node "Icon" c scope :commands commands
+                                           :font (a2ui-canvas-layout--font))
+               (a2ui-canvas-layout--text-node "Icon" c scope (a2ui-render-icon c surface scope)
+                                              (a2ui-canvas-layout--font) :foreground))))
+          ("ChoicePicker" (a2ui-canvas-layout--choice-picker c surface scope))
+          ("Slider" (a2ui-canvas-layout--slider c surface scope))
+          ("DateTimeInput" (a2ui-canvas-layout--date-time c surface scope))
+          ("Tabs" (a2ui-canvas-layout--tabs c surface scope ancestors))
+          ("Image" (a2ui-canvas-layout--image c surface scope))
+          ("Video" (a2ui-canvas-layout--media c surface scope "▶" "Video"))
+          ("AudioPlayer" (a2ui-canvas-layout--media c surface scope "♪" "Audio"))
           ("Button"
            (let ((failures (a2ui-check-failures c surface scope))
                  (variant (gethash "variant" c)))
@@ -385,13 +587,221 @@ own ancestor in ANCESTORS, the (ID . SCOPE) pairs above it."
               :failures (a2ui-render-text-field-failures c surface scope)
               :font (a2ui-canvas-layout--font))))
           ("Modal"
-           (unless (eq (a2ui-render-modal-placement c surface) 'elsewhere)
-             (a2ui-canvas-layout--build surface (gethash "trigger" c) scope ancestors)))
+           (pcase (a2ui-render-modal-placement c surface)
+             ('elsewhere nil)
+             ('button (a2ui-canvas-layout--build surface (gethash "trigger" c) scope ancestors))
+             (_
+              ;; The trigger is no Button, so an Open button beside
+              ;; it opens the Modal, as in vui.
+              (let ((row (a2ui-canvas-layout--node "Row" c scope))
+                    (trigger (a2ui-canvas-layout--build surface (gethash "trigger" c)
+                                                        scope ancestors)))
+                (setf (a2ui-canvas-node-children row)
+                      (delq nil (list trigger
+                                      (a2ui-canvas-layout--button
+                                       c scope "/open" "Open" (list 'modal c)))))
+                row))))
           (_
            (a2ui-canvas-layout--text-node "placeholder" c scope (format "[%s]" type)
                                           (a2ui-canvas-layout--font) :shadow)))))))
 
+(defun a2ui-canvas-layout--button (c scope suffix label command)
+  "Return a Button node for C in SCOPE that runs COMMAND, not C's action.
+Its key is C's key followed by SUFFIX, and it shows LABEL.  COMMAND
+is a list that the view runs when the Button is pressed: (modal
+MODAL) opens Modal component MODAL in SCOPE, (url URL) opens URL,
+\(show-image URL) fetches the image at URL, and (close) closes the
+open Modal."
+  (a2ui-canvas-node--make :type "Button" :id (gethash "id" c)
+                          :key (concat (a2ui-render-key c scope) suffix)
+                          :component c :scope scope
+                          :props (list :label label :font (a2ui-canvas-layout--font)
+                                       :variant 'default :command command)))
+
+(defun a2ui-canvas-layout--link (c scope label url)
+  "Return a Link node for C in SCOPE that shows LABEL and opens URL."
+  (a2ui-canvas-layout--node "Link" c scope :label label :string label
+                            :font (a2ui-canvas-layout--font) :command (list 'url url)))
+
+(defun a2ui-canvas-layout--media (c surface scope glyph kind)
+  "Return the node of media component C on SURFACE in SCOPE, a link.
+GLYPH marks the link, labelled KIND when C has no description.
+Without a URL it is a line of text."
+  (let ((url (a2ui-render-string c "url" surface scope))
+        (description (a2ui-render-string c "description" surface scope)))
+    (if (string-empty-p url)
+        (a2ui-canvas-layout--text-node (gethash "component" c) c scope
+                                       (format "%s %s (no address)" glyph kind)
+                                       (a2ui-canvas-layout--font) :shadow)
+      (a2ui-canvas-layout--link c scope
+                                (format "%s %s" glyph (if (string-empty-p description)
+                                                          kind
+                                                        description))
+                                url))))
+
+(defun a2ui-canvas-layout--image (c surface scope)
+  "Return the node of Image C on SURFACE in SCOPE.
+The image function of the layout says what to show: the picture, a
+line that says it is loading, a link with a button that fetches it,
+or only a link, as in vui."
+  (let* ((url (a2ui-render-string c "url" surface scope))
+         (description (a2ui-render-string c "description" surface scope))
+         (label (if (string-empty-p description) "Image" description))
+         (variant (gethash "variant" c))
+         (found (and (not (string-empty-p url)) a2ui-canvas-layout--images
+                     (funcall a2ui-canvas-layout--images url)))
+         (font (a2ui-canvas-layout--font)))
+    (pcase found
+      (`(image ,handle ,w ,h)
+       (a2ui-canvas-layout--node
+        "Image" c scope :handle handle :image-width w :image-height h :label label
+        :max-height (or (cdr (assoc variant a2ui-canvas-layout-image-heights)) 240)
+        :radius (pcase variant
+                  ("avatar" 'round) ("icon" 0) (_ (a2ui-canvas-layout--metric :image-radius)))))
+      ('loading
+       (a2ui-canvas-layout--text-node "Image" c scope (format "▣ %s (loading…)" label) font :shadow))
+      (_
+       (cond
+        ((string-empty-p url)
+         (a2ui-canvas-layout--text-node "Image" c scope (format "▣ %s (no address)" label)
+                                        font :shadow))
+        ((eq found 'ask)
+         (let ((row (a2ui-canvas-node--make :type "Row" :id (gethash "id" c)
+                                            :key (concat (a2ui-render-key c scope) "/row")
+                                            :component c :scope scope)))
+           (setf (a2ui-canvas-node-children row)
+                 (list (a2ui-canvas-layout--link c scope (format "▣ %s" label) url)
+                       (a2ui-canvas-layout--button c scope "/show" "show"
+                                                   (list 'show-image url))))
+           row))
+        (t (a2ui-canvas-layout--link c scope (format "▣ %s" label) url)))))))
+
+(defun a2ui-canvas-layout--choice-picker (c surface scope)
+  "Return the node of ChoicePicker C on SURFACE in SCOPE.
+A single choice in the checkbox style is a menu field.  Several
+choices are check boxes, and the chips style shows chips.  A
+filterable picker with check boxes or chips has a filter field
+first, and shows only the options whose label holds its text."
+  (let* ((key (a2ui-render-key c scope))
+         (selected (a2ui-render-selection (a2ui-resolve-prop c "value" surface scope)))
+         (options (cl-loop for o across (let ((os (gethash "options" c))) (if (vectorp os) os []))
+                           when (hash-table-p o)
+                           collect (cons (a2ui-stringify (gethash "value" o))
+                                         (a2ui-render-string o "label" surface scope))))
+         (multi (equal (gethash "variant" c) "multipleSelection"))
+         (style (cond ((equal (gethash "displayStyle" c) "chips") 'chips)
+                      (multi 'checks)
+                      (t 'menu)))
+         (filterable (and (not (eq style 'menu)) (a2ui-true-p (gethash "filterable" c))))
+         (filter (if filterable (a2ui-canvas-layout--local (concat key "/filter") "") "")))
+    (a2ui-canvas-layout--node
+     "ChoicePicker" c scope
+     :label (or (a2ui-render-label-text c surface scope) "")
+     :style style :multi multi :options options :selected selected
+     :shown (if (string-empty-p filter)
+                options
+              (cl-remove-if-not (lambda (o) (string-search (downcase filter) (downcase (cdr o))))
+                                options))
+     :filterable filterable :filter filter
+     :failures (a2ui-render-shown-failures c surface scope)
+     :font (a2ui-canvas-layout--font))))
+
+(defun a2ui-canvas-layout--slider (c surface scope)
+  "Return the node of Slider C on SURFACE in SCOPE."
+  (let* ((lo (or (a2ui-number (gethash "min" c)) 0))
+         (hi (or (a2ui-number (gethash "max" c)) 100))
+         (value (or (a2ui-number (a2ui-resolve-prop c "value" surface scope)) lo)))
+    (a2ui-canvas-layout--node
+     "Slider" c scope
+     :label (or (a2ui-render-label-text c surface scope) "")
+     :lo lo :hi hi :value value :step (a2ui-render-slider-step lo hi value)
+     :failures (a2ui-render-shown-failures c surface scope)
+     :font (a2ui-canvas-layout--font))))
+
+(defun a2ui-canvas-layout--date-time (c surface scope)
+  "Return the node of DateTimeInput C on SURFACE in SCOPE."
+  (let* ((kind (a2ui-render-datetime-kind c))
+         (value (a2ui-render-string c "value" surface scope))
+         (time (and (not (string-empty-p value)) (a2ui-render-parse-datetime value))))
+    (a2ui-canvas-layout--node
+     "DateTimeInput" c scope
+     :label (or (a2ui-render-label-text c surface scope) "")
+     :value (cond (time (format-time-string (nth 2 (assq kind a2ui-render-datetime-formats)) time))
+                  ((string-empty-p value) "Pick…")
+                  (t value))
+     :empty (string-empty-p value)
+     :glyph (if (eq kind 'time) "◷" "▦")
+     :failures (a2ui-render-shown-failures c surface scope)
+     :font (a2ui-canvas-layout--font))))
+
+(defun a2ui-canvas-layout--tabs (c surface scope ancestors)
+  "Return the node of Tabs C on SURFACE in SCOPE, below ANCESTORS.
+Its only child is the selected tab's, which is view state."
+  (let* ((tabs (cl-remove-if-not #'hash-table-p
+                                 (let ((ts (gethash "tabs" c))) (and (vectorp ts) (append ts nil)))))
+         (key (a2ui-render-key c scope))
+         (selected (let ((n (a2ui-canvas-layout--local key 0)))
+                     (min (if (natnump n) n 0) (max 0 (1- (length tabs)))))))
+    (if (null tabs)
+        (a2ui-canvas-layout--text-node "Tabs" c scope "No tabs" (a2ui-canvas-layout--font) :shadow)
+      (let ((node (a2ui-canvas-layout--node
+                   "Tabs" c scope
+                   :titles (mapcar (lambda (tab) (a2ui-render-string tab "title" surface scope)) tabs)
+                   :selected selected :font (a2ui-canvas-layout--font)))
+            (child (a2ui-canvas-layout--build surface (gethash "child" (nth selected tabs))
+                                              scope ancestors)))
+        (setf (a2ui-canvas-node-children node) (and child (list child)))
+        node))))
+
 ;;;;; Layout
+
+(defun a2ui-canvas-layout-part (node key)
+  "Return the part of NODE whose key is KEY, or nil.
+A part is (KEY ROLE BOX PLIST): one interactive piece of a node, such
+as an option of a ChoicePicker or the + button of a Slider."
+  (assoc key (a2ui-canvas-layout--prop node :parts)))
+
+(defun a2ui-canvas-layout-node-interactive (node)
+  "Return the (KEY TYPE BOX) entries of NODE itself, not of its children.
+A node with parts gives one entry per part.  Any other node whose
+type is in `a2ui-canvas-layout-interactive-types' gives one entry,
+for its :hit box when it has one and its box otherwise."
+  (let ((type (a2ui-canvas-node-type node)))
+    (if (plist-member (a2ui-canvas-node-props node) :parts)
+        (mapcar (lambda (part) (list (nth 0 part) type (nth 2 part)))
+                (a2ui-canvas-layout--prop node :parts))
+      (when (member type a2ui-canvas-layout-interactive-types)
+        (list (list (a2ui-canvas-node-key node) type
+                    (or (a2ui-canvas-layout--prop node :hit) (a2ui-canvas-node-box node))))))))
+
+(defun a2ui-canvas-layout--image-size (node w)
+  "Return (W . H), the size the picture of Image NODE takes in width W.
+The picture keeps its aspect ratio, is never made larger, and is at
+most its variant's height."
+  (let* ((iw (max 1 (a2ui-canvas-layout--prop node :image-width)))
+         (ih (max 1 (a2ui-canvas-layout--prop node :image-height)))
+         (scale (min 1.0 (/ (float (max 1 w)) iw)
+                     (/ (float (a2ui-canvas-layout--prop node :max-height)) ih))))
+    (cons (max 1 (round (* iw scale))) (max 1 (round (* ih scale))))))
+
+(defun a2ui-canvas-layout--choice-natural (node font)
+  "Return the natural width of ChoicePicker NODE in FONT."
+  (let ((label (a2ui-canvas-layout--text-width (a2ui-canvas-layout--prop node :label) font))
+        (shown (a2ui-canvas-layout--prop node :shown))
+        (field (a2ui-canvas-layout--metric :field-width)))
+    (max label
+         (if (a2ui-canvas-layout--prop node :filterable) field 0)
+         (pcase (a2ui-canvas-layout--prop node :style)
+           ('menu field)
+           ('checks (apply #'max 0 (mapcar (lambda (o)
+                                             (+ (a2ui-canvas-layout--metric :check-size)
+                                                (a2ui-canvas-layout--metric :check-gap)
+                                                (a2ui-canvas-layout--text-width (cdr o) font)))
+                                           shown)))
+           ('chips (+ (cl-loop for o in shown
+                               sum (+ (a2ui-canvas-layout--text-width (cdr o) font)
+                                      (* 2 (a2ui-canvas-layout--metric :chip-padding-x))))
+                      (* (a2ui-canvas-layout--metric :chip-gap) (max 0 (1- (length shown))))))))))
 
 (defun a2ui-canvas-layout--text-width (string font)
   "Return the unwrapped width of STRING in FONT."
@@ -419,8 +829,21 @@ own ancestor in ANCESTORS, the (ID . SCOPE) pairs above it."
            ("CheckBox" (+ (a2ui-canvas-layout--metric :check-size)
                           (a2ui-canvas-layout--metric :check-gap)
                           (a2ui-canvas-layout--text-width (a2ui-canvas-layout--prop node :label) font)))
-           ("TextField" (max (a2ui-canvas-layout--metric :field-width)
-                             (a2ui-canvas-layout--text-width (a2ui-canvas-layout--prop node :label) font)))
+           ((or "TextField" "DateTimeInput")
+            (max (a2ui-canvas-layout--metric :field-width)
+                 (a2ui-canvas-layout--text-width (a2ui-canvas-layout--prop node :label) font)))
+           ("ChoicePicker" (a2ui-canvas-layout--choice-natural node font))
+           ("Slider" (max (a2ui-canvas-layout--metric :slider-width)
+                          (a2ui-canvas-layout--text-width (a2ui-canvas-layout--prop node :label) font)))
+           ((and "Tabs" (guard (a2ui-canvas-layout--prop node :titles)))
+            (max (cl-loop for title in (a2ui-canvas-layout--prop node :titles)
+                          sum (+ (a2ui-canvas-layout--text-width title font)
+                                 (* 2 (a2ui-canvas-layout--metric :tab-padding-x))))
+                 (apply #'max 0 (mapcar #'a2ui-canvas-layout--natural kids))))
+           ((and "Image" (guard (a2ui-canvas-layout--prop node :handle)))
+            (car (a2ui-canvas-layout--image-size node a2ui-canvas-max-width)))
+           ((and "Icon" (guard (a2ui-canvas-layout--prop node :commands)))
+            (a2ui-canvas-layout--line-height font))
            (_ (a2ui-canvas-layout--text-width (a2ui-canvas-layout--prop node :string) font)))))))
 
 (defun a2ui-canvas-layout--shift (node dx dy)
@@ -428,9 +851,19 @@ own ancestor in ANCESTORS, the (ID . SCOPE) pairs above it."
   (let ((box (a2ui-canvas-node-box node)))
     (setf (a2ui-canvas-node-box node)
           (vector (+ (aref box 0) dx) (+ (aref box 1) dy) (aref box 2) (aref box 3))))
-  (when-let* ((hit (a2ui-canvas-layout--prop node :hit)))
-    (a2ui-canvas-layout--set node :hit (vector (+ (aref hit 0) dx) (+ (aref hit 1) dy)
-                                               (aref hit 2) (aref hit 3))))
+  (let ((move (lambda (b) (vector (+ (aref b 0) dx) (+ (aref b 1) dy) (aref b 2) (aref b 3)))))
+    (dolist (prop '(:hit :track))
+      (when-let* ((b (a2ui-canvas-layout--prop node prop)))
+        (a2ui-canvas-layout--set node prop (funcall move b))))
+    (when-let* ((boxes (a2ui-canvas-layout--prop node :failure-boxes)))
+      (a2ui-canvas-layout--set node :failure-boxes (mapcar move boxes)))
+    (when-let* ((parts (a2ui-canvas-layout--prop node :parts)))
+      (a2ui-canvas-layout--set node :parts
+                               (mapcar (pcase-lambda (`(,key ,role ,box . ,rest))
+                                         `(,key ,role ,(funcall move box) . ,rest))
+                                       parts)))
+    (when-let* ((rule (a2ui-canvas-layout--prop node :rule-y)))
+      (a2ui-canvas-layout--set node :rule-y (+ rule dy))))
   (dolist (kid (a2ui-canvas-node-children node))
     (a2ui-canvas-layout--shift kid dx dy)))
 
@@ -545,9 +978,22 @@ their natural widths do not fit, they stack as in a Column."
                (a2ui-canvas-layout--set node :label-height (aref m 1))
                (max (a2ui-canvas-layout--metric :check-size) (aref m 1))))
             ("TextField" (a2ui-canvas-layout--text-field node x y w))
+            ("ChoicePicker" (a2ui-canvas-layout--place-choice node x y w))
+            ("Slider" (a2ui-canvas-layout--place-slider node x y w))
+            ("DateTimeInput" (a2ui-canvas-layout--place-date node x y w))
+            ((and "Tabs" (guard (a2ui-canvas-layout--prop node :titles)))
+             (a2ui-canvas-layout--place-tabs node x y w))
+            ((and "Image" (guard (a2ui-canvas-layout--prop node :handle)))
+             (let ((size (a2ui-canvas-layout--image-size node w)))
+               (setq w (car size))
+               (cdr size)))
+            ((and "Icon" (guard (a2ui-canvas-layout--prop node :commands)))
+             (setq w (min w (a2ui-canvas-layout--line-height font)))
+             w)
             (_
              (let ((m (a2ui-canvas-layout--measure (a2ui-canvas-layout--prop node :string) font w)))
                (a2ui-canvas-layout--set node :lines (aref m 3))
+               (a2ui-canvas-layout--set node :baseline (aref m 2))
                (aref m 1))))))
     (setf (a2ui-canvas-node-box node) (vector x y w h))
     h))
@@ -583,6 +1029,144 @@ field's own box is NODE's :hit."
              (a2ui-canvas-layout--prop node :failures)))
     (- cy y)))
 
+(defun a2ui-canvas-layout--label-above (node w)
+  "Lay out the :label of NODE above it in width W.
+Set NODE's :label-height, and return the height the label and the
+gap under it take, 0 for no label."
+  (let* ((label (a2ui-canvas-layout--prop node :label))
+         (h (if (string-empty-p label) 0
+              (aref (a2ui-canvas-layout--measure label (a2ui-canvas-layout--prop node :font) w) 1))))
+    (a2ui-canvas-layout--set node :label-height h)
+    (if (> h 0) (+ h (a2ui-canvas-layout--metric :field-gap)) 0)))
+
+(defun a2ui-canvas-layout--failures-below (node x y w)
+  "Lay out the :failures of NODE under it, from X Y in width W.
+Set NODE's :failure-boxes, and return the Y under the last one."
+  (let ((font (a2ui-canvas-layout--prop node :font))
+        (gap (a2ui-canvas-layout--metric :field-gap)))
+    (a2ui-canvas-layout--set
+     node :failure-boxes
+     (mapcar (lambda (failure)
+               (let ((fh (aref (a2ui-canvas-layout--measure failure font w) 1)))
+                 (prog1 (vector x (+ y gap) w fh)
+                   (setq y (+ y gap fh)))))
+             (a2ui-canvas-layout--prop node :failures)))
+    y))
+
+(defun a2ui-canvas-layout--place-choice (node x y w)
+  "Lay out ChoicePicker NODE at X Y in width W; return its height.
+A menu's field is NODE's :hit.  The filter field, the check boxes and
+the chips are its :parts."
+  (let* ((font (a2ui-canvas-layout--prop node :font))
+         (key (a2ui-canvas-node-key node))
+         (cy (+ y (a2ui-canvas-layout--label-above node w)))
+         (field-h (a2ui-canvas-layout--field-height font))
+         (gap (a2ui-canvas-layout--metric :option-gap))
+         (shown (a2ui-canvas-layout--prop node :shown))
+         (style (a2ui-canvas-layout--prop node :style))
+         parts)
+    (when (a2ui-canvas-layout--prop node :filterable)
+      (push (list (concat key "/filter") 'filter
+                  (vector x cy (min w (a2ui-canvas-layout--metric :field-width)) field-h) nil)
+            parts)
+      (setq cy (+ cy field-h gap)))
+    (pcase style
+      ('menu
+       (a2ui-canvas-layout--set node :hit (vector x cy w field-h))
+       (setq cy (+ cy field-h)))
+      ('checks
+       (let ((size (a2ui-canvas-layout--metric :check-size))
+             (cgap (a2ui-canvas-layout--metric :check-gap)))
+         (dolist (o shown)
+           (let* ((m (a2ui-canvas-layout--measure (cdr o) font (- w size cgap)))
+                  (h (max size (aref m 1))))
+             (push (list (concat key "/" (car o)) 'option (vector x cy w h)
+                         (list :value (car o) :label (cdr o) :label-height (aref m 1)))
+                   parts)
+             (setq cy (+ cy h gap))))
+         (when shown (setq cy (- cy gap)))))
+      ('chips
+       (let ((ch (+ (a2ui-canvas-layout--line-height font)
+                    (* 2 (a2ui-canvas-layout--metric :chip-padding-y))))
+             (cgap (a2ui-canvas-layout--metric :chip-gap))
+             (cx x))
+         (dolist (o shown)
+           (let ((cw (min w (+ (a2ui-canvas-layout--text-width (cdr o) font)
+                               (* 2 (a2ui-canvas-layout--metric :chip-padding-x))))))
+             (when (and (> cx x) (> (+ cx cw) (+ x w)))
+               (setq cx x cy (+ cy ch cgap)))
+             (push (list (concat key "/" (car o)) 'option (vector cx cy cw ch)
+                         (list :value (car o) :label (cdr o)))
+                   parts)
+             (setq cx (+ cx cw cgap))))
+         (when shown (setq cy (+ cy ch))))))
+    ;; A menu has no filter (`completing-read' filters), so no parts.
+    (unless (eq style 'menu)
+      (a2ui-canvas-layout--set node :parts (nreverse parts)))
+    (- (a2ui-canvas-layout--failures-below node x cy w) y)))
+
+(defun a2ui-canvas-layout--place-slider (node x y w)
+  "Lay out Slider NODE at X Y in width W; return its height.
+A row holds a - button, the track, a + button and the value.  The
+three are NODE's :parts, and the track is its :track too."
+  (let* ((font (a2ui-canvas-layout--prop node :font))
+         (key (a2ui-canvas-node-key node))
+         (cy (+ y (a2ui-canvas-layout--label-above node w)))
+         (bh (a2ui-canvas-layout--field-height font))
+         (gap (a2ui-canvas-layout--metric :gap))
+         (vw (apply #'max (mapcar (lambda (v) (a2ui-canvas-layout--text-width (a2ui-stringify v) font))
+                                  (list (a2ui-canvas-layout--prop node :lo)
+                                        (a2ui-canvas-layout--prop node :hi)
+                                        (a2ui-canvas-layout--prop node :value)))))
+         (tx (+ x bh gap))
+         (px (max (+ tx 1 gap) (- (+ x w) vw gap bh)))
+         (track (vector tx cy (- px gap tx) bh)))
+    (a2ui-canvas-layout--set node :track track)
+    (a2ui-canvas-layout--set
+     node :parts
+     (list (list (concat key "-") 'minus (vector x cy bh bh) nil)
+           (list key 'value track nil)
+           (list (concat key "+") 'plus (vector px cy bh bh) nil)))
+    (- (a2ui-canvas-layout--failures-below node x (+ cy bh) w) y)))
+
+(defun a2ui-canvas-layout--place-date (node x y w)
+  "Lay out DateTimeInput NODE at X Y in width W; return its height.
+The field is NODE's :hit."
+  (let* ((cy (+ y (a2ui-canvas-layout--label-above node w)))
+         (fh (a2ui-canvas-layout--field-height (a2ui-canvas-layout--prop node :font))))
+    (a2ui-canvas-layout--set node :hit (vector x cy w fh))
+    (- (a2ui-canvas-layout--failures-below node x (+ cy fh) w) y)))
+
+(defun a2ui-canvas-layout--place-tabs (node x y w)
+  "Lay out Tabs NODE at X Y in width W; return its height.
+The titles wrap onto more lines when they do not fit.  Each is one
+of NODE's :parts.  A rule under them is at NODE's :rule-y, and the
+selected tab's child is under the rule."
+  (let* ((font (a2ui-canvas-layout--prop node :font))
+         (key (a2ui-canvas-node-key node))
+         (pad-x (a2ui-canvas-layout--metric :tab-padding-x))
+         (th (+ (a2ui-canvas-layout--line-height font)
+                (* 2 (a2ui-canvas-layout--metric :tab-padding-y))))
+         (selected (a2ui-canvas-layout--prop node :selected))
+         (cx x) (cy y) parts)
+    (cl-loop for title in (a2ui-canvas-layout--prop node :titles)
+             for i from 0
+             do (let ((tw (min w (+ (a2ui-canvas-layout--text-width title font) (* 2 pad-x)))))
+                  (when (and (> cx x) (> (+ cx tw) (+ x w)))
+                    (setq cx x cy (+ cy th)))
+                  (push (list (format "%s/tab/%d" key i) 'tab (vector cx cy tw th)
+                              (list :index i :title title :selected (= i selected)))
+                        parts)
+                  (setq cx (+ cx tw))))
+    (setq cy (+ cy th))
+    (a2ui-canvas-layout--set node :parts (nreverse parts))
+    (a2ui-canvas-layout--set node :rule-y cy)
+    (setq cy (1+ cy))
+    (when-let* ((kid (car (a2ui-canvas-node-children node))))
+      (let ((gap (a2ui-canvas-layout--metric :gap)))
+        (setq cy (+ cy gap (a2ui-canvas-layout--place kid x (+ cy gap) w)))))
+    (- cy y)))
+
 ;;;;; Draw list
 
 (defun a2ui-canvas-layout--emit-node (node emit)
@@ -602,7 +1186,44 @@ field's own box is NODE's :hit."
          (if (a2ui-canvas-layout--prop node :vertical)
              (funcall emit (vector (+ x m) y 1 h) (vector 'rect (+ x m) y 1 h border))
            (funcall emit (vector x (+ y m) w 1) (vector 'rect x (+ y m) w 1 border)))))
-      ((or "Text" "Icon" "placeholder")
+      ((and "Icon" (guard (a2ui-canvas-layout--prop node :commands)))
+       (funcall emit box (vector 'path (a2ui-canvas-layout--path-cmds
+                                        (a2ui-canvas-layout--prop node :commands) x y
+                                        (/ (float w) (a2ui-canvas-layout--metric :icon-viewbox)))
+                                 fg nil 0)))
+      ((and "Image" (guard (a2ui-canvas-layout--prop node :handle)))
+       (let ((radius (a2ui-canvas-layout--prop node :radius)))
+         (funcall emit box (vector 'image x y w h (a2ui-canvas-layout--prop node :handle)
+                                   (if (eq radius 'round) (/ (min w h) 2.0) radius)))))
+      ("Link"
+       (let ((accent (a2ui-canvas-layout--colour :accent)))
+         (funcall emit box (vector 'text x y w font accent (a2ui-canvas-layout--prop node :string)))
+         (when (eql (a2ui-canvas-layout--prop node :lines) 1)
+           (let ((uy (+ y (min (1- h) (+ 1 (a2ui-canvas-layout--prop node :baseline))) 0.5))
+                 (tw (min w (a2ui-canvas-layout--text-width (a2ui-canvas-layout--prop node :string)
+                                                            font))))
+             (funcall emit box (vector 'line x uy (+ x tw) uy accent 1))))))
+      ("ChoicePicker" (a2ui-canvas-layout--emit-choice node emit))
+      ("Slider" (a2ui-canvas-layout--emit-slider node emit))
+      ("DateTimeInput" (a2ui-canvas-layout--emit-date node emit))
+      ((and "Tabs" (guard (a2ui-canvas-layout--prop node :titles)))
+       (a2ui-canvas-layout--emit-tabs node emit))
+      ("ModalCard"
+       (let ((radius (a2ui-canvas-layout--metric :modal-radius)))
+         (funcall emit (a2ui-canvas-layout--prop node :scrim)
+                  (vconcat [rect] (a2ui-canvas-layout--prop node :scrim)
+                           (list (a2ui-canvas-layout--colour :scrim))))
+         (funcall emit box (vector 'rrect x y w h radius (a2ui-canvas-layout--colour :background)
+                                   border 1))))
+      ("ModalClose"
+       (let* ((label (a2ui-canvas-layout--prop node :label))
+              (tw (a2ui-canvas-layout--text-width label font))
+              (lh (a2ui-canvas-layout--line-height font)))
+         (funcall emit box (vector 'text (+ x (/ (- w tw) 2)) (+ y (/ (- h lh) 2)) 0 font
+                                   (a2ui-canvas-layout--colour :shadow) label))))
+      ((or "Text" "Icon" "placeholder"
+           (and (or "Image" "Video" "AudioPlayer" "Tabs")
+                (guard (a2ui-canvas-layout--prop node :string))))
        (let ((colour (a2ui-canvas-layout--colour (a2ui-canvas-layout--prop node :colour)))
              (string (a2ui-canvas-layout--prop node :string))
              (spans (a2ui-canvas-layout--prop node :spans)))
@@ -676,6 +1297,178 @@ field's own box is NODE's :hit."
     (dolist (kid (a2ui-canvas-node-children node))
       (a2ui-canvas-layout--emit-node kid emit))))
 
+(defun a2ui-canvas-layout--emit-label (node emit)
+  "Call EMIT for the label above NODE, if it has one."
+  (pcase-let ((`[,x ,y ,w ,_] (a2ui-canvas-node-box node))
+              (lh (a2ui-canvas-layout--prop node :label-height)))
+    (when (and lh (> lh 0))
+      (funcall emit (vector x y w lh)
+               (vector 'text x y w (a2ui-canvas-layout--prop node :font)
+                       (a2ui-canvas-layout--colour :shadow) (a2ui-canvas-layout--prop node :label))))))
+
+(defun a2ui-canvas-layout--emit-failures (node emit)
+  "Call EMIT for the failure messages under NODE."
+  (cl-loop for failure in (a2ui-canvas-layout--prop node :failures)
+           for fbox in (a2ui-canvas-layout--prop node :failure-boxes)
+           do (funcall emit fbox
+                       (vector 'text (aref fbox 0) (aref fbox 1) (aref fbox 2)
+                               (a2ui-canvas-layout--prop node :font)
+                               (a2ui-canvas-layout--colour :error) failure))))
+
+(defun a2ui-canvas-layout--emit-field (node emit box text colour &optional glyph)
+  "Call EMIT for a one-line field of NODE in BOX that shows TEXT in COLOUR.
+GLYPH, when non-nil, is a short string at the field's right end.
+The field's border shows NODE's failures."
+  (pcase-let* ((`[,x ,y ,w ,h] box)
+               (font (a2ui-canvas-layout--prop node :font))
+               (px (a2ui-canvas-layout--metric :field-padding-x))
+               (py (a2ui-canvas-layout--metric :field-padding-y))
+               (gw (if glyph (+ px (a2ui-canvas-layout--text-width glyph font)) 0))
+               (inner (vector (+ x px) (+ y py) (max 1 (- w (* 2 px) gw)) (max 1 (- h (* 2 py))))))
+    (funcall emit box (vector 'rrect x y w h (a2ui-canvas-layout--metric :field-radius)
+                              (a2ui-canvas-layout--colour :background)
+                              (a2ui-canvas-layout--colour
+                               (if (a2ui-canvas-layout--prop node :failures) :error :border))
+                              1))
+    (funcall emit inner (vconcat [clip] inner))
+    (funcall emit inner (vector 'text (aref inner 0) (aref inner 1) 0 font colour text))
+    (funcall emit inner (vector 'unclip))
+    (when glyph
+      (let ((gx (- (+ x w) gw)))
+        (funcall emit (vector gx y (- gw px) h)
+                 (vector 'text gx (+ y py) 0 font (a2ui-canvas-layout--colour :shadow) glyph))))))
+
+(defun a2ui-canvas-layout--emit-check (emit box label-height font label checked)
+  "Call EMIT for a check box in BOX with LABEL in FONT, ticked when CHECKED.
+LABEL-HEIGHT is the height of the label's lines."
+  (pcase-let* ((`[,x ,y ,w ,_] box)
+               (size (a2ui-canvas-layout--metric :check-size))
+               (gap (a2ui-canvas-layout--metric :check-gap))
+               (tick (vector x y size size)))
+    (funcall emit tick (vector 'rrect x y size size (a2ui-canvas-layout--metric :check-radius)
+                               (a2ui-canvas-layout--colour (if checked :accent :background))
+                               (if checked nil (a2ui-canvas-layout--colour :border))
+                               (if checked 0 1)))
+    (when checked
+      (funcall emit tick
+               (vector 'path (vector 'M (+ x 4) (+ y 8) 'L (+ x 7) (+ y 11) 'L (+ x 12) (+ y 5))
+                       nil (a2ui-canvas-layout--colour :on-accent) 2)))
+    (let ((lx (+ x size gap)) (lw (- w size gap)))
+      (funcall emit (vector lx y lw label-height)
+               (vector 'text lx y lw font (a2ui-canvas-layout--colour :foreground) label)))))
+
+(defun a2ui-canvas-layout--emit-choice (node emit)
+  "Call EMIT for each op that paints ChoicePicker NODE."
+  (let* ((font (a2ui-canvas-layout--prop node :font))
+         (selected (a2ui-canvas-layout--prop node :selected))
+         (options (a2ui-canvas-layout--prop node :options)))
+    (a2ui-canvas-layout--emit-label node emit)
+    (when (eq (a2ui-canvas-layout--prop node :style) 'menu)
+      (let ((chosen (cdr (assoc (car selected) options))))
+        (a2ui-canvas-layout--emit-field
+         node emit (a2ui-canvas-layout--prop node :hit)
+         (or chosen "Choose…")
+         (a2ui-canvas-layout--colour (if chosen :foreground :shadow))
+         "▾")))
+    (pcase-dolist (`(,_key ,role ,box ,plist) (a2ui-canvas-layout--prop node :parts))
+      (pcase role
+        ('filter
+         (let ((filter (a2ui-canvas-layout--prop node :filter)))
+           (a2ui-canvas-layout--emit-field
+            node emit box (if (string-empty-p filter) "Filter…" filter)
+            (a2ui-canvas-layout--colour (if (string-empty-p filter) :shadow :foreground))
+            "⌕")))
+        ('option
+         (let ((on (member (plist-get plist :value) selected)))
+           (if (eq (a2ui-canvas-layout--prop node :style) 'chips)
+               (pcase-let ((`[,x ,y ,w ,h] box))
+                 (funcall emit box (vector 'rrect x y w h (/ h 2.0)
+                                           (a2ui-canvas-layout--colour (if on :accent :surface))
+                                           (if on nil (a2ui-canvas-layout--colour :border))
+                                           (if on 0 1)))
+                 (funcall emit box (vconcat [clip] box))
+                 (funcall emit box (vector 'text (+ x (a2ui-canvas-layout--metric :chip-padding-x))
+                                           (+ y (a2ui-canvas-layout--metric :chip-padding-y)) 0 font
+                                           (a2ui-canvas-layout--colour (if on :on-accent :foreground))
+                                           (plist-get plist :label)))
+                 (funcall emit box (vector 'unclip)))
+             (a2ui-canvas-layout--emit-check emit box (plist-get plist :label-height) font
+                                             (plist-get plist :label) on))))))
+    (a2ui-canvas-layout--emit-failures node emit)))
+
+(defun a2ui-canvas-layout--slider-fraction (node)
+  "Return where Slider NODE's value lies between its ends, from 0 to 1."
+  (let ((lo (a2ui-canvas-layout--prop node :lo))
+        (hi (a2ui-canvas-layout--prop node :hi))
+        (value (a2ui-canvas-layout--prop node :value)))
+    (if (> hi lo) (min 1.0 (max 0.0 (/ (float (- value lo)) (- hi lo)))) 0.0)))
+
+(defun a2ui-canvas-layout--emit-slider (node emit)
+  "Call EMIT for each op that paints Slider NODE."
+  (let* ((font (a2ui-canvas-layout--prop node :font))
+         (fg (a2ui-canvas-layout--colour :foreground))
+         (accent (a2ui-canvas-layout--colour :accent))
+         (py (a2ui-canvas-layout--metric :field-padding-y)))
+    (a2ui-canvas-layout--emit-label node emit)
+    (pcase-dolist (`(,_key ,role ,box ,_) (a2ui-canvas-layout--prop node :parts))
+      (pcase-let ((`[,x ,y ,w ,h] box))
+        (pcase role
+          ((or 'minus 'plus)
+           (let* ((glyph (if (eq role 'minus) "−" "+"))
+                  (tw (a2ui-canvas-layout--text-width glyph font)))
+             (funcall emit box (vector 'rrect x y w h (a2ui-canvas-layout--metric :button-radius)
+                                       (a2ui-canvas-layout--colour :surface)
+                                       (a2ui-canvas-layout--colour :border) 1))
+             (funcall emit box (vector 'text (+ x (max 0 (/ (- w tw) 2))) (+ y py) 0 font fg glyph))
+             (when (eq role 'plus)
+               (let ((vx (+ x w (a2ui-canvas-layout--metric :gap)))
+                     (text (a2ui-stringify (a2ui-canvas-layout--prop node :value))))
+                 (funcall emit (vector vx y (a2ui-canvas-layout--text-width text font) h)
+                          (vector 'text vx (+ y py) 0 font fg text))))))
+          ('value
+           (let* ((thick (a2ui-canvas-layout--metric :slider-track))
+                  (r (a2ui-canvas-layout--metric :slider-thumb))
+                  (mid (+ y (/ h 2.0)))
+                  (cx (+ x r (* (a2ui-canvas-layout--slider-fraction node) (max 0 (- w (* 2 r)))))))
+             (funcall emit box (vector 'rrect x (- mid (/ thick 2.0)) w thick (/ thick 2.0)
+                                       (a2ui-canvas-layout--colour :border) nil 0))
+             (when (> cx x)
+               (funcall emit box (vector 'rrect x (- mid (/ thick 2.0)) (- cx x) thick (/ thick 2.0)
+                                         accent nil 0)))
+             (funcall emit box (vector 'rrect (- cx r) (- mid r) (* 2 r) (* 2 r) r accent
+                                       (a2ui-canvas-layout--colour :background) 2)))))))
+    (a2ui-canvas-layout--emit-failures node emit)))
+
+(defun a2ui-canvas-layout--emit-date (node emit)
+  "Call EMIT for each op that paints DateTimeInput NODE."
+  (a2ui-canvas-layout--emit-label node emit)
+  (a2ui-canvas-layout--emit-field
+   node emit (a2ui-canvas-layout--prop node :hit) (a2ui-canvas-layout--prop node :value)
+   (a2ui-canvas-layout--colour (if (a2ui-canvas-layout--prop node :empty) :shadow :foreground))
+   (a2ui-canvas-layout--prop node :glyph))
+  (a2ui-canvas-layout--emit-failures node emit))
+
+(defun a2ui-canvas-layout--emit-tabs (node emit)
+  "Call EMIT for the titles and the rule of Tabs NODE, not its child."
+  (pcase-let* ((`[,x ,_ ,w ,_] (a2ui-canvas-node-box node))
+               (font (a2ui-canvas-layout--prop node :font))
+               (pad-x (a2ui-canvas-layout--metric :tab-padding-x))
+               (pad-y (a2ui-canvas-layout--metric :tab-padding-y))
+               (bar (a2ui-canvas-layout--metric :tab-indicator))
+               (rule (a2ui-canvas-layout--prop node :rule-y)))
+    (pcase-dolist (`(,_key ,_role ,box ,plist) (a2ui-canvas-layout--prop node :parts))
+      (pcase-let ((`[,bx ,by ,bw ,bh] box)
+                  (on (plist-get plist :selected)))
+        (funcall emit box (vector 'text (+ bx pad-x) (+ by pad-y) (max 1 (- bw (* 2 pad-x))) font
+                                  (a2ui-canvas-layout--colour (if on :foreground :shadow))
+                                  (plist-get plist :title)))
+        (when on
+          (let ((under (vector bx (- (+ by bh) bar) bw bar)))
+            (funcall emit under (vconcat [rect] under
+                                         (list (a2ui-canvas-layout--colour :accent))))))))
+    (funcall emit (vector x rule w 1)
+             (vector 'rect x rule w 1 (a2ui-canvas-layout--colour :border)))))
+
 (defun a2ui-canvas-layout-walk (node fn)
   "Call FN on NODE and every node under it, in document order."
   (funcall fn node)
@@ -691,7 +1484,51 @@ field's own box is NODE's :hit."
 
 ;;;; Entry point
 
-(cl-defun a2ui-canvas-layout-surface (surface width &key measure theme fonts)
+(defun a2ui-canvas-layout--modal (surface modal width height)
+  "Return the card of open MODAL on SURFACE, laid out, and the new height.
+The surface under it is WIDTH by HEIGHT.  The value is (NODE . H):
+NODE is a ModalCard node whose children are the content and the
+close button, centred on a surface H high.  H is HEIGHT, or more
+when the card needs it.  MODAL is as for `a2ui-canvas-layout-surface'."
+  (let* ((margin (a2ui-canvas-layout--metric :margin))
+         (pad (a2ui-canvas-layout--metric :modal-padding))
+         (inset 8)
+         (font (a2ui-canvas-layout--font))
+         (cs (+ (a2ui-canvas-layout--line-height font) 4))
+         (cw (max 1 (min (- width (* 2 margin)) (a2ui-canvas-layout--metric :modal-width))))
+         (key (plist-get modal :key))
+         (component (a2ui-surface-component surface (plist-get modal :id)))
+         (content (a2ui-canvas-layout--build surface (plist-get modal :content)
+                                             (plist-get modal :scope)))
+         (ch (if content (a2ui-canvas-layout--place content 0 0 (max 1 (- cw (* 2 pad)))) 0))
+         (card-h (+ inset cs inset ch pad))
+         (total (max height (+ card-h (* 2 margin))))
+         (cx (/ (- width cw) 2))
+         (cy (/ (- total card-h) 2))
+         (close (a2ui-canvas-node--make
+                 :type "ModalClose" :id (plist-get modal :id) :key (concat key "/close")
+                 :component component :scope (plist-get modal :scope)
+                 :box (vector (- (+ cx cw) inset cs) (+ cy inset) cs cs)
+                 :props (list :label "✕" :font font :command '(close))))
+         (card (a2ui-canvas-node--make
+                :type "ModalCard" :id (plist-get modal :id) :key (concat key "/card")
+                :component component :scope (plist-get modal :scope)
+                :box (vector cx cy cw card-h)
+                :props (list :scrim (vector 0 0 width total)))))
+    (when content
+      (a2ui-canvas-layout--shift content (+ cx pad) (+ cy inset cs inset)))
+    (setf (a2ui-canvas-node-children card) (delq nil (list content close)))
+    (cons card total)))
+
+(defun a2ui-canvas-layout--interactive (root)
+  "Return the (KEY TYPE BOX) entries under ROOT, in document order."
+  (let (out)
+    (a2ui-canvas-layout-walk
+     root (lambda (n) (dolist (entry (a2ui-canvas-layout-node-interactive n))
+                        (push entry out))))
+    (nreverse out)))
+
+(cl-defun a2ui-canvas-layout-surface (surface width &key measure theme fonts local images modal)
   "Lay out SURFACE at WIDTH logical pixels and return its draw list.
 The width is at most `a2ui-canvas-max-width'.  MEASURE is the
 measurer, called as (MEASURE TEXT FONT WIDTH) for [W H BASELINE
@@ -701,6 +1538,16 @@ default).  FONTS is a plist with :prose and :code font specs (see
 `a2ui-canvas-layout-face-spec'); it defaults to
 `a2ui-canvas-layout-default-fonts'.
 
+LOCAL, when non-nil, gives view state, such as the selected tab: it
+is called as (LOCAL KEY DEFAULT).  IMAGES, when non-nil, says what an
+Image shows: it is called with the image's URL and returns (image
+HANDLE W H) for a decoded picture W by H pixels, `loading', `ask'
+for a link and a button that fetches it, or nil for a link only.
+Without it, an Image is a link.  MODAL, when non-nil, is the open
+Modal, a plist with :key (the key of its Modal component), :id (that
+component's id), :content (the id of its content) and :scope.  The
+Modal's card is drawn centred over a scrim that covers the surface.
+
 The result is a plist:
 
   :width W :height H  the size of the surface
@@ -709,10 +1556,15 @@ The result is a plist:
   :ops OPS            a vector of (BOX . OP); BOX is [X Y W H] and
                       bounds what OP paints
   :interactive LIST   (KEY TYPE BOX) for each interactive component,
-                      in document order, for focus and hit testing"
+                      or part of one, in document order, for focus
+                      and hit testing; while a Modal is open, only
+                      those of its card
+  :modal NODE         the ModalCard node of the open Modal, or nil"
   (let* ((a2ui-canvas-layout--measure (or measure #'a2ui-canvas-layout-module-measure))
          (a2ui-canvas-layout--theme (or theme a2ui-canvas-layout-default-theme))
          (a2ui-canvas-layout--fonts (or fonts (a2ui-canvas-layout-default-fonts)))
+         (a2ui-canvas-layout--local local)
+         (a2ui-canvas-layout--images images)
          (width (max 1 (min width a2ui-canvas-max-width)))
          (margin (a2ui-canvas-layout--metric :margin))
          (root (a2ui-canvas-layout--build surface "root" nil))
@@ -720,19 +1572,18 @@ The result is a plist:
                      (+ (* 2 margin)
                         (a2ui-canvas-layout--place root margin margin (max 1 (- width (* 2 margin)))))
                    0))
-         ops interactive)
+         (card (and root modal
+                    (let ((placed (a2ui-canvas-layout--modal surface modal width height)))
+                      (setq height (cdr placed))
+                      (car placed))))
+         ops)
     (when root
       (a2ui-canvas-layout--emit-node root (lambda (box op) (push (cons box op) ops)))
-      (a2ui-canvas-layout-walk
-       root (lambda (n)
-              (when-let* ((c (a2ui-canvas-node-component n))
-                          (type (car (member (gethash "component" c)
-                                             a2ui-canvas-layout-interactive-types))))
-                (push (list (a2ui-canvas-node-key n) type
-                            (or (a2ui-canvas-layout--prop n :hit) (a2ui-canvas-node-box n)))
-                      interactive)))))
-    (list :width width :height height :root root
-          :ops (vconcat (nreverse ops)) :interactive (nreverse interactive))))
+      (when card
+        (a2ui-canvas-layout--emit-node card (lambda (box op) (push (cons box op) ops)))))
+    (list :width width :height height :root root :modal card
+          :ops (vconcat (nreverse ops))
+          :interactive (and root (a2ui-canvas-layout--interactive (or card root))))))
 
 (provide 'a2ui-canvas-layout)
 ;;; a2ui-canvas-layout.el ends here

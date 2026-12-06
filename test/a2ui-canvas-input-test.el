@@ -134,10 +134,11 @@ Its posn is on the strip that holds Y, in the selected window."
         (mapcar #'vui-key-at (sort seen #'<))))))
 
 (ert-deftest a2ui-canvas-input-focus-order-matches-vui ()
-  ;; The basic fixtures whose components the canvas lays out, and a
-  ;; form with nesting and a template.
+  ;; The basic fixtures with more than one control, and a form with
+  ;; nesting and a template.
   (dolist (messages (append (mapcar #'a2ui-canvas-input-test--catalog
-                                    '("Button" "CheckBox" "TextField" "Row" "DateTimeInput"))
+                                    '("Button" "CheckBox" "TextField" "Row" "DateTimeInput"
+                                      "ChoicePicker" "Slider" "Tabs" "Modal" "AudioPlayer"))
                             (list (a2ui-canvas-input-test--form-messages))))
     (a2ui-canvas-view-test--with-stubs
       (let ((a2ui-vui-auto-show t)
@@ -223,6 +224,10 @@ Its posn is on the strip that holds Y, in the selected window."
                          ("<backtab>" . a2ui-canvas-focus-previous)
                          ("RET" . a2ui-canvas-activate)
                          ("SPC" . a2ui-canvas-press)
+                         ("<left>" . a2ui-canvas-left)
+                         ("<right>" . a2ui-canvas-right)
+                         ("<up>" . a2ui-canvas-up)
+                         ("<down>" . a2ui-canvas-down)
                          ("<escape>" . a2ui-canvas-close-modal)
                          ("M-w" . a2ui-canvas-copy)
                          ("C-c C-t" . a2ui-surface-toggle-renderer)
@@ -253,7 +258,7 @@ Its posn is on the strip that holds Y, in the selected window."
       (let ((action (car (last (a2ui-canvas-input-test--actions)))))
         (should (equal (gethash "name" action) "pick"))
         (should (equal (gethash "label" (gethash "context" action)) "Pear")))
-      ;; RET on a field is not supported yet, and sends nothing.
+      ;; RET on a field is not supported yet (story R6), and sends nothing.
       (a2ui-canvas-set-focus view "name@")
       (should-error (a2ui-canvas-activate) :type 'user-error)
       (should (= (length (a2ui-canvas-input-test--actions)) 2)))))
@@ -288,20 +293,22 @@ Its posn is on the strip that holds Y, in the selected window."
 
 (ert-deftest a2ui-canvas-input-escape-closes-modal ()
   (a2ui-canvas-input-test--with-view (view (a2ui-canvas-input-test--catalog "Modal"))
-    (let ((canvas (current-buffer)))
+    (let ((buffers (buffer-list)))
       (a2ui-canvas-set-focus view "open@")
       (a2ui-canvas-activate)
-      ;; The trigger opens the Modal and sends nothing.
+      ;; The trigger opens the Modal in the canvas, and sends nothing.
       (should-not (a2ui-canvas-input-test--actions))
-      (let ((modal (a2ui-canvas-view-modal view)))
-        (should (buffer-live-p modal))
-        (with-current-buffer canvas
-          (a2ui-canvas-close-modal))
-        (should-not (buffer-live-p modal))
-        (should-not (a2ui-canvas-view-modal view))
-        ;; With no Modal open, ESC does nothing.
-        (with-current-buffer canvas
-          (a2ui-canvas-close-modal))))))
+      (should (equal (plist-get (a2ui-canvas-view-modal view) :id) "modal"))
+      (should (equal (buffer-list) buffers))
+      (should (eq (key-binding (kbd "<escape>")) #'a2ui-canvas-close-modal))
+      (a2ui-canvas-close-modal)
+      (should-not (a2ui-canvas-view-modal view))
+      (should-not (plist-get (a2ui-canvas-view-layout view) :modal))
+      ;; Focus goes back to the trigger.
+      (should (equal (a2ui-canvas-view-focus view) "open@"))
+      ;; With no Modal open, ESC does nothing.
+      (a2ui-canvas-close-modal)
+      (should-not (a2ui-canvas-view-modal view)))))
 
 (ert-deftest a2ui-canvas-input-toggle-renderer-stub ()
   (a2ui-canvas-input-test--with-view (_view (a2ui-canvas-input-test--catalog "Button"))

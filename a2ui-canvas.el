@@ -54,8 +54,14 @@
 ;;   `link' colour, and point stays on the line of its strip, so
 ;;   Emacs scrolls to it.
 ;; - RET and SPC press a Button or toggle a CheckBox, as a click does.
-;;   A click is hit-tested against the layout's boxes, at the pixel
-;;   that `posn-image' and `posn-object-x-y' give.
+;;   RET also opens a menu ChoicePicker or a DateTimeInput's picker,
+;;   as vui does.  The arrow keys step a Slider, switch Tabs, and move
+;;   between a ChoicePicker's options.  A click is hit-tested against
+;;   the layout's boxes, at the pixel that `posn-image' and
+;;   `posn-object-x-y' give.  A click on a Slider's track sets it.
+;; - A Modal opens as a card over the surface, with a scrim under it.
+;;   Focus stays in the card.  ESC, the card's close button and a
+;;   click on the scrim close it.
 ;; - The mode sets `track-mouse', and a mouse movement marks the
 ;;   interactive node under the mouse.  Only the strips of the old
 ;;   and the new mark are repainted.
@@ -82,6 +88,10 @@
 ;; - (a2ui-canvas-paint TARGET W H SCALE OPS &optional CLIP) paints
 ;;   the draw list OPS, scaled by SCALE.  The ops are listed in the
 ;;   module's source.
+;; - (a2ui-canvas-image BYTES) decodes an image into a handle, or nil,
+;;   and (a2ui-canvas-image-size HANDLE) gives its (W . H).  PNG
+;;   always decodes; JPEG, GIF and WebP when the module was built
+;;   with gdk-pixbuf (see (a2ui-canvas-image-formats)).
 ;; - (a2ui-canvas-buffer W H) makes a module-owned pixel buffer, a
 ;;   target for tests and benchmarks on any Emacs.
 ;; - (a2ui-canvas-write-png TARGET W H FILE) and
@@ -127,7 +137,7 @@ them.  emacs-module.h is found as for the raster module: see
   :type '(repeat string)
   :group 'a2ui-canvas)
 
-(defconst a2ui-canvas--module-version 1
+(defconst a2ui-canvas--module-version 2
   "The interface version the native canvas module must report.
 It is A2UI_CANVAS_MODULE_VERSION in module/a2ui-canvas-module.c; a
 module built from another version is not used.")
@@ -153,6 +163,9 @@ module built from another version is not used.")
 (declare-function a2ui-canvas-buffer nil (w h))
 (declare-function a2ui-canvas-write-png nil (target w h file))
 (declare-function a2ui-canvas-pixel nil (target x y))
+(declare-function a2ui-canvas-image nil (bytes))
+(declare-function a2ui-canvas-image-size nil (handle))
+(declare-function a2ui-canvas-image-formats nil ())
 
 (defun a2ui-canvas--directory ()
   "Return the directory of a2ui's files, which holds module/."
@@ -211,18 +224,29 @@ emacs-module.h with canvas support."
 
 ;;;;; Compiling it
 
+(defconst a2ui-canvas--module-pixbuf "gdk-pixbuf-2.0"
+  "The optional pkg-config package the module decodes JPEG, GIF and WebP with.")
+
 (defun a2ui-canvas--pkg-config-flags ()
-  "Return the C flags and libraries of Cairo and Pango, from pkg-config."
+  "Return the C flags and libraries of Cairo and Pango, from pkg-config.
+When pkg-config also finds gdk-pixbuf, its flags and
+-DA2UI_HAVE_PIXBUF are added, and the module decodes more image
+formats than PNG."
   (unless (executable-find "pkg-config")
     (user-error "The canvas module needs pkg-config; install it"))
-  (condition-case err
-      (split-string-and-unquote
-       (mapconcat #'identity
-                  (apply #'process-lines "pkg-config" "--cflags" "--libs"
-                         a2ui-canvas--module-packages)
-                  " "))
-    (error (user-error "Pkg-config found no Cairo or Pango development files: %s"
-                       (error-message-string err)))))
+  (let ((pixbuf (eql 0 (call-process "pkg-config" nil nil nil "--exists"
+                                     a2ui-canvas--module-pixbuf))))
+    (condition-case err
+        (append
+         (and pixbuf '("-DA2UI_HAVE_PIXBUF"))
+         (split-string-and-unquote
+          (mapconcat #'identity
+                     (apply #'process-lines "pkg-config" "--cflags" "--libs"
+                            (append a2ui-canvas--module-packages
+                                    (and pixbuf (list a2ui-canvas--module-pixbuf))))
+                     " ")))
+      (error (user-error "Pkg-config found no Cairo or Pango development files: %s"
+                         (error-message-string err))))))
 
 (declare-function compilation-mode "compile" (&optional name-of-mode))
 
@@ -325,8 +349,11 @@ pixels per logical pixel the strips are painted at.  LAYOUT is the
 last result of `a2ui-canvas-layout-surface', and NODES a table from
 the key of each of its interactive nodes to the node.  FOCUS and
 HOVER are the keys of the focused and the hovered node, or nil.
-MODAL is the buffer of the Modal a Button opened, or nil.  THEME
-and FONTS are cached from the faces until the next rebuild."
+MODAL is the open Modal, drawn as a card over the surface, or nil:
+a plist with :key, :id, :content and :scope, as
+`a2ui-canvas-layout-surface' takes it, and :return, the key that had
+focus before it opened.  THEME and FONTS are cached from the faces
+until the next rebuild."
   session surface-id buffer width scale strips layout nodes
   focus hover modal timer theme fonts)
 
@@ -476,9 +503,23 @@ A click on a hot spot is the key sequence of this id and the
 click, so `a2ui-canvas-mode-map' binds the mouse events after it
 too.")
 
-(defun a2ui-canvas--help-echo (node)
-  "Return the tooltip of interactive NODE."
-  (let ((label (or (a2ui-canvas-layout--prop node :label) "")))
+(defun a2ui-canvas--help-echo (node &optional key)
+  "Return the tooltip of interactive NODE, or of its part KEY."
+  (let* ((part (and key (a2ui-canvas-layout-part node key)))
+         (label (or (pcase (nth 1 part)
+                      ('option (plist-get (nth 3 part) :label))
+                      ('tab (plist-get (nth 3 part) :title))
+                      ('filter "Filter the options")
+                      ('minus "Smaller")
+                      ('plus "Larger")
+                      ('value (format "%s to %s; click to set, ←/→ step, RET to type"
+                                      (a2ui-canvas-layout--prop node :lo)
+                                      (a2ui-canvas-layout--prop node :hi))))
+                    (pcase (a2ui-canvas-layout--prop node :command)
+                      (`(url ,url) url)
+                      (`(close) "Close"))
+                    (a2ui-canvas-layout--prop node :label)
+                    "")))
     (if (string-empty-p label)
         (a2ui-canvas-node-type node)
       label)))
@@ -497,7 +538,7 @@ strip's width."
                       a2ui-canvas--area
                       (list 'pointer 'hand
                             'help-echo (if-let* ((node (gethash key (a2ui-canvas-view-nodes view))))
-                                           (a2ui-canvas--help-echo node)
+                                           (a2ui-canvas--help-echo node key)
                                          "")))
                 map))))
     (nreverse map)))
@@ -638,20 +679,24 @@ fails keeps nil ops, and the next render paints it."
                     (setf (a2ui-canvas-view-theme view) (a2ui-canvas-theme frame))))
          (fonts (or (a2ui-canvas-view-fonts view)
                     (setf (a2ui-canvas-view-fonts view) (a2ui-canvas--fonts frame))))
-         (layout (a2ui-canvas-layout-surface surface (a2ui-canvas--width view window)
-                                             :measure a2ui-canvas-measure-function
-                                             :theme theme :fonts fonts))
+         (layout (a2ui-canvas-layout-surface
+                  surface (a2ui-canvas--width view window)
+                  :measure a2ui-canvas-measure-function
+                  :theme theme :fonts fonts
+                  :local (lambda (key default) (a2ui-vui-local surface key default))
+                  :images (lambda (url) (a2ui-canvas--image-for surface url))
+                  :modal (a2ui-canvas--live-modal view surface)))
          (width (plist-get layout :width))
          (height (plist-get layout :height))
          (old (a2ui-canvas-view-strips view))
          (nodes (make-hash-table :test 'equal))
          strips)
-    (when-let* ((root (plist-get layout :root)))
-      (let ((interactive (mapcar #'car (plist-get layout :interactive))))
+    (dolist (root (list (plist-get layout :root) (plist-get layout :modal)))
+      (when root
         (a2ui-canvas-layout-walk
          root (lambda (node)
-                (when (member (a2ui-canvas-node-key node) interactive)
-                  (puthash (a2ui-canvas-node-key node) node nodes))))))
+                (dolist (entry (a2ui-canvas-layout-node-interactive node))
+                  (puthash (car entry) node nodes))))))
     (setf (a2ui-canvas-view-layout view) layout
           (a2ui-canvas-view-nodes view) nodes
           strips (a2ui-canvas--strips view width height scale)
@@ -730,6 +775,72 @@ painted, as after a paint that failed while the buffer was hidden."
                  (not (seq-some (lambda (strip) (null (nth 2 strip)))
                                 (a2ui-canvas-view-strips view))))
       (a2ui-canvas-schedule view))))
+
+;;;;; Images
+
+;; An Image follows the rules of vui's: `a2ui-vui-inline-images',
+;; `a2ui-vui-image-hosts' and `a2ui-vui-image-max-bytes' decide what
+;; is fetched, and vui's cache of fetched bytes is shared.  The
+;; module decodes the bytes, and the handles are kept here by URL.
+
+(defvar a2ui-canvas--images (make-hash-table :test 'equal)
+  "Decoded images by URL: (TOKEN . RESULT).
+TOKEN is the string of bytes RESULT was decoded from, or `data' for a
+data: URL, whose bytes cannot change.  RESULT is (image HANDLE W H),
+or nil when the bytes do not decode.")
+
+(defconst a2ui-canvas--image-cache-size 64
+  "How many decoded images to keep; the cache is emptied when full.")
+
+(defun a2ui-canvas--decode-image (url token bytes)
+  "Return (image HANDLE W H) for BYTES fetched from URL, or nil.
+TOKEN is as in `a2ui-canvas--images'.  Bytes over
+`a2ui-vui-image-max-bytes' are not decoded."
+  (let ((hit (gethash url a2ui-canvas--images)))
+    (if (and hit (eq (car hit) token))
+        (cdr hit)
+      (when (fboundp 'a2ui-canvas-image)
+        (let ((result (when-let* (((stringp bytes))
+                                  ((<= (length bytes) a2ui-vui-image-max-bytes))
+                                  (handle (ignore-errors (a2ui-canvas-image bytes))))
+                        (let ((size (a2ui-canvas-image-size handle)))
+                          (list 'image handle (car size) (cdr size))))))
+          (when (>= (hash-table-count a2ui-canvas--images) a2ui-canvas--image-cache-size)
+            (clrhash a2ui-canvas--images))
+          (puthash url (cons token result) a2ui-canvas--images)
+          result)))))
+
+(defun a2ui-canvas--image-arrived (surface)
+  "Show the image fetched for SURFACE, in vui and on the canvas."
+  (a2ui-vui-refresh surface)
+  (when-let* ((view (a2ui-canvas-view (a2ui-surface-session surface) (a2ui-surface-id surface))))
+    (a2ui-canvas-schedule view)))
+
+(defun a2ui-canvas--fetch-image (surface url)
+  "Fetch the image at URL in the background, then render SURFACE again."
+  (a2ui-vui--fetch-image url surface #'a2ui-canvas--image-arrived))
+
+(defun a2ui-canvas--image-for (surface url)
+  "Return what an Image of URL on SURFACE shows now.
+The value is as `a2ui-canvas-layout-surface' takes it from its
+image function: (image HANDLE W H), `loading', `ask' or nil.  An
+http(s) URL that may be fetched without asking is fetched here."
+  (when a2ui-vui-inline-images
+    (cond
+     ((string-prefix-p "data:" url)
+      (a2ui-canvas--decode-image url 'data (and (not (eq (car (gethash url a2ui-canvas--images))
+                                                         'data))
+                                                (a2ui-vui--data-url-bytes url))))
+     ((not (string-match-p "\\`https?://" url)) nil)
+     (t
+      (let ((data (a2ui-vui--cached-image url)))
+        (cond ((stringp data) (a2ui-canvas--decode-image url data data))
+              ((eq data 'loading) 'loading)
+              ((eq data 'failed) nil)
+              ((a2ui-vui--fetch-allowed-p url)
+               (a2ui-canvas--fetch-image surface url)
+               'loading)
+              (t 'ask)))))))
 
 ;;;;; Input
 
@@ -848,70 +959,350 @@ See `a2ui-canvas-focus-next'."
   (interactive "p")
   (a2ui-canvas-focus-next (- (or n 1))))
 
+;;;;;; Activation
+
+(defun a2ui-canvas--path (c scope what)
+  "Return the data path C's value is bound to in SCOPE.
+Signal a `user-error' naming WHAT when C's value is not bound."
+  (or (a2ui-binding-path c "value" scope)
+      (user-error "This %s is not bound to the data model" what)))
+
+(defun a2ui-canvas--open-url (url)
+  "Open URL after asking, as vui's links do."
+  (condition-case err
+      (a2ui-open-url url)
+    (a2ui-error (message "%s" (error-message-string err)))))
+
 (defun a2ui-canvas--press (view node)
   "Press Button NODE of VIEW, as vui does.
 A Modal's trigger opens the Modal and sends nothing.  A Button whose
 checks fail sends nothing: it shows why, and from then on every
 input shows its failures.  Any other Button runs its action, with
-its context resolved in NODE's scope."
+its context resolved in NODE's scope.  A Button the layout made
+itself, such as a Modal's Open button, runs its :command instead."
   (let* ((surface (a2ui-canvas--surface view))
          (c (a2ui-canvas-node-component node))
-         (scope (a2ui-canvas-node-scope node))
-         (modal (a2ui-render-modal-of surface (gethash "id" c))))
-    (if modal
-        (setf (a2ui-canvas-view-modal view)
-              (a2ui-vui-open-modal surface (gethash "id" modal) (gethash "content" modal) scope))
-      (if-let* ((failures (a2ui-render-submit-failures c surface scope)))
-          (progn
-            (a2ui-canvas-schedule view)
-            (message "%s" (string-join failures " ")))
-        (a2ui-dispatch-action surface c scope)))))
+         (scope (a2ui-canvas-node-scope node)))
+    (pcase (a2ui-canvas-layout--prop node :command)
+      (`(modal ,modal) (a2ui-canvas-open-modal view modal scope))
+      (`(url ,url) (a2ui-canvas--open-url url))
+      (`(show-image ,url)
+       (when (y-or-n-p (format "Agent wants to show the image at %s; fetch it? " url))
+         (a2ui-canvas--fetch-image surface url)
+         (a2ui-canvas-render view)))
+      (`(close) (a2ui-canvas--close-modal view))
+      (_
+       (if-let* ((modal (a2ui-render-modal-of surface (gethash "id" c))))
+           (a2ui-canvas-open-modal view modal scope)
+         (if-let* ((failures (a2ui-render-submit-failures c surface scope)))
+             (progn
+               (a2ui-canvas-schedule view)
+               (message "%s" (string-join failures " ")))
+           (a2ui-dispatch-action surface c scope)))))))
 
 (defun a2ui-canvas--toggle (view node)
   "Toggle CheckBox NODE of VIEW, writing its new value to the data model."
   (let* ((surface (a2ui-canvas--surface view))
          (c (a2ui-canvas-node-component node))
          (scope (a2ui-canvas-node-scope node))
-         (path (or (a2ui-binding-path c "value" scope)
-                   (user-error "This check box is not bound to the data model"))))
+         (path (a2ui-canvas--path c scope "check box")))
     (a2ui-render-write surface path
                        (a2ui-bool (not (a2ui-true-p (a2ui-resolve-prop c "value" surface scope)))))))
 
-(defun a2ui-canvas--activate (view node)
-  "Activate NODE of VIEW: press a Button, toggle a CheckBox."
-  (pcase (a2ui-canvas-node-type node)
-    ("Button" (a2ui-canvas--press view node))
-    ("CheckBox" (a2ui-canvas--toggle view node))
-    (type (user-error "A %s cannot be used on the canvas yet; %s shows the surface in vui"
-                      type (substitute-command-keys "\\[a2ui-surface-toggle-renderer]")))))
+;;;;;;; ChoicePicker
 
-(defun a2ui-canvas-activate ()
-  "Activate the focused component: press a Button, toggle a CheckBox."
-  (interactive)
-  (let ((view (a2ui-canvas--current-view)))
-    (a2ui-canvas--activate view (or (a2ui-canvas-focused-node view)
-                                    (user-error "Nothing has focus; TAB moves to a control")))))
+(defun a2ui-canvas--selected (surface c scope)
+  "Return the values ChoicePicker C on SURFACE in SCOPE has selected now."
+  (a2ui-render-selection (a2ui-resolve-prop c "value" surface scope)))
 
-(defun a2ui-canvas-press ()
-  "Toggle the focused CheckBox or press the focused Button.
-When neither has focus, scroll as \\`SPC' does in `special-mode'."
-  (interactive)
-  (let* ((view (a2ui-canvas--current-view))
-         (node (a2ui-canvas-focused-node view)))
-    (if (and node (member (a2ui-canvas-node-type node) '("Button" "CheckBox")))
-        (a2ui-canvas--activate view node)
-      (call-interactively #'scroll-up-command))))
+(defun a2ui-canvas--choose (view node value)
+  "Choose option VALUE of ChoicePicker NODE of VIEW.
+With several choices, it toggles VALUE and keeps the options'
+order.  With one, VALUE becomes the choice."
+  (let* ((surface (a2ui-canvas--surface view))
+         (c (a2ui-canvas-node-component node))
+         (scope (a2ui-canvas-node-scope node))
+         (path (a2ui-canvas--path c scope "choice"))
+         (selected (a2ui-canvas--selected surface c scope)))
+    (a2ui-render-write
+     surface path
+     (vconcat (if (a2ui-canvas-layout--prop node :multi)
+                  (cl-loop for (v . _) in (a2ui-canvas-layout--prop node :options)
+                           when (if (equal v value) (not (member v selected)) (member v selected))
+                           collect v)
+                (list value))))))
+
+(defun a2ui-canvas--choose-from-menu (view node)
+  "Ask for the option of menu ChoicePicker NODE of VIEW, as vui does."
+  (let* ((surface (a2ui-canvas--surface view))
+         (c (a2ui-canvas-node-component node))
+         (scope (a2ui-canvas-node-scope node))
+         (path (a2ui-canvas--path c scope "choice"))
+         (options (a2ui-canvas-layout--prop node :options))
+         (label (a2ui-render-string c "label" surface scope))
+         (choice (completing-read (format "%s: " (if (string-empty-p label) "Choose" label))
+                                  (mapcar #'cdr options) nil t nil nil
+                                  (cdr (assoc (car (a2ui-canvas--selected surface c scope))
+                                              options))))
+         (chosen (rassoc choice options)))
+    (when chosen
+      (a2ui-render-write surface path (vector (car chosen))))))
+
+(defun a2ui-canvas--step-menu (view node n)
+  "Choose the option N places after the current one of menu NODE of VIEW.
+A negative N goes back.  The choice stops at the first and the last
+option."
+  (let* ((surface (a2ui-canvas--surface view))
+         (c (a2ui-canvas-node-component node))
+         (scope (a2ui-canvas-node-scope node))
+         (options (a2ui-canvas-layout--prop node :options))
+         (i (cl-position (car (a2ui-canvas--selected surface c scope)) options
+                         :key #'car :test #'equal))
+         (j (cond (i (+ i n)) ((> n 0) (1- n)) (t (+ (length options) n)))))
+    (when options
+      (a2ui-render-write surface (a2ui-canvas--path c scope "choice")
+                         (vector (car (nth (max 0 (min (1- (length options)) j)) options)))))))
+
+(defun a2ui-canvas--filter (view node)
+  "Read the filter of ChoicePicker NODE of VIEW, and show only what matches."
+  (let* ((surface (a2ui-canvas--surface view))
+         (c (a2ui-canvas-node-component node))
+         (label (a2ui-render-string c "label" surface (a2ui-canvas-node-scope node)))
+         (text (read-string (format "Filter %s: " (if (string-empty-p label) "options" label))
+                            (a2ui-canvas-layout--prop node :filter))))
+    (a2ui-vui-set-local surface (concat (a2ui-canvas-node-key node) "/filter") (string-trim text))
+    (a2ui-canvas-render view)))
+
+;;;;;;; Slider
+
+(defun a2ui-canvas--slider-value (surface node)
+  "Return the value of Slider NODE on SURFACE now."
+  (or (a2ui-number (a2ui-resolve-prop (a2ui-canvas-node-component node) "value" surface
+                                      (a2ui-canvas-node-scope node)))
+      (a2ui-canvas-layout--prop node :lo)))
+
+(defun a2ui-canvas--slider-set (view node value)
+  "Set Slider NODE of VIEW to VALUE, kept between its ends."
+  (let ((lo (a2ui-canvas-layout--prop node :lo))
+        (hi (a2ui-canvas-layout--prop node :hi)))
+    (a2ui-render-write (a2ui-canvas--surface view)
+                       (a2ui-canvas--path (a2ui-canvas-node-component node)
+                                          (a2ui-canvas-node-scope node) "slider")
+                       (a2ui-render-tidy-number (min hi (max lo value))))))
+
+(defun a2ui-canvas--slide (view node n)
+  "Move Slider NODE of VIEW by N steps; a negative N moves it down."
+  (let* ((value (a2ui-canvas--slider-value (a2ui-canvas--surface view) node))
+         (step (a2ui-render-slider-step (a2ui-canvas-layout--prop node :lo)
+                                        (a2ui-canvas-layout--prop node :hi) value)))
+    (a2ui-canvas--slider-set view node (+ value (* n step)))))
+
+(defun a2ui-canvas--slider-read (view node)
+  "Ask for the value of Slider NODE of VIEW, as vui does."
+  (let ((lo (a2ui-canvas-layout--prop node :lo))
+        (hi (a2ui-canvas-layout--prop node :hi)))
+    (a2ui-canvas--slider-set view node
+                             (read-number (format "Value (%s–%s): " lo hi)
+                                          (a2ui-canvas--slider-value (a2ui-canvas--surface view)
+                                                                     node)))))
+
+(defun a2ui-canvas-slider-value-at (node x)
+  "Return the value of Slider NODE at surface pixel X on its track.
+It is a whole number of steps from the low end."
+  (pcase-let* ((`[,tx ,_ ,tw ,_] (a2ui-canvas-layout--prop node :track))
+               (r (a2ui-canvas-layout--metric :slider-thumb))
+               (lo (a2ui-canvas-layout--prop node :lo))
+               (hi (a2ui-canvas-layout--prop node :hi))
+               (fraction (min 1.0 (max 0.0 (/ (float (- x tx r)) (max 1 (- tw (* 2 r)))))))
+               (step (a2ui-render-slider-step lo hi (a2ui-canvas-layout--prop node :value))))
+    (if (and (numberp step) (> step 0))
+        (+ lo (* step (round (/ (* fraction (- hi lo)) step))))
+      lo)))
+
+;;;;;;; DateTimeInput and Tabs
+
+(defun a2ui-canvas--pick-date (view node)
+  "Ask for the date or time of DateTimeInput NODE of VIEW, as vui does.
+The picker is `org-read-date'.  A choice outside the input's min and
+max is refused with a message."
+  (let* ((surface (a2ui-canvas--surface view))
+         (c (a2ui-canvas-node-component node))
+         (scope (a2ui-canvas-node-scope node))
+         (path (a2ui-canvas--path c scope "date input"))
+         (kind (a2ui-render-datetime-kind c))
+         (value (a2ui-render-string c "value" surface scope))
+         (time (and (not (string-empty-p value)) (a2ui-render-parse-datetime value)))
+         (lo (a2ui-stringify (a2ui-resolve-prop c "min" surface scope)))
+         (hi (a2ui-stringify (a2ui-resolve-prop c "max" surface scope)))
+         (label (a2ui-render-string c "label" surface scope))
+         (iso (a2ui-render-read-datetime
+               (format "%s: " (if (string-empty-p label) "Date" label)) kind time)))
+    ;; ISO 8601 strings of one kind sort as their times do.
+    (cond ((and (not (string-empty-p lo)) (string< iso lo))
+           (message "Choose %s or later" lo))
+          ((and (not (string-empty-p hi)) (string< hi iso))
+           (message "Choose %s or earlier" hi))
+          (t (a2ui-render-write surface path iso)))))
+
+(defun a2ui-canvas--select-tab (view node index)
+  "Show tab INDEX of Tabs NODE of VIEW, and focus its title.
+INDEX wraps around.  The selected tab is view state, as in vui:
+nothing goes to the agent."
+  (let* ((surface (a2ui-canvas--surface view))
+         (key (a2ui-canvas-node-key node))
+         (n (mod index (max 1 (length (a2ui-canvas-layout--prop node :titles))))))
+    (a2ui-vui-set-local surface key n)
+    (a2ui-canvas-render view)
+    (a2ui-canvas-set-focus view (format "%s/tab/%d" key n))))
+
+;;;;;;; Modal
+
+(defun a2ui-canvas-open-modal (view modal scope)
+  "Open Modal component MODAL of VIEW's surface, its content in SCOPE.
+The content shows on a card over the surface, under which a scrim
+dims the rest.  Focus moves into the card and stays there until
+\\[a2ui-canvas-close-modal] closes it."
+  (setf (a2ui-canvas-view-modal view)
+        (list :key (a2ui-render-key modal scope) :id (gethash "id" modal)
+              :content (gethash "content" modal) :scope scope
+              :return (a2ui-canvas-view-focus view))
+        (a2ui-canvas-view-hover view) nil)
+  (a2ui-canvas-render view)
+  (a2ui-canvas-set-focus view (car (a2ui-canvas-focus-keys view))))
+
+(defun a2ui-canvas--live-modal (view surface)
+  "Return VIEW's open Modal, if SURFACE still has its Modal component.
+Otherwise close it and return nil.  The content is read again, as
+the agent may have changed it."
+  (when-let* ((modal (a2ui-canvas-view-modal view)))
+    (let ((c (a2ui-surface-component surface (plist-get modal :id))))
+      (if (and c (equal (gethash "component" c) "Modal"))
+          (plist-put modal :content (gethash "content" c))
+        (setf (a2ui-canvas-view-modal view) nil)))))
+
+(defun a2ui-canvas--close-modal (view)
+  "Close VIEW's open Modal, and give focus back to what had it before.
+Return non-nil when a Modal was open."
+  (when-let* ((modal (a2ui-canvas-view-modal view)))
+    (setf (a2ui-canvas-view-modal view) nil
+          (a2ui-canvas-view-hover view) nil)
+    (a2ui-canvas-render view)
+    (let ((back (plist-get modal :return)))
+      (a2ui-canvas-set-focus view (and (member back (a2ui-canvas-focus-keys view)) back)))
+    t))
 
 (defun a2ui-canvas-close-modal ()
-  "Close the Modal that a Button of this surface opened, if one is open."
+  "Close the Modal open on this surface, if one is open."
+  (interactive)
+  (a2ui-canvas--close-modal (a2ui-canvas--current-view)))
+
+;;;;;;; Dispatch
+
+(defun a2ui-canvas--activate (view node &optional key)
+  "Activate NODE of VIEW, or its part KEY, as RET does.
+A Button is pressed, a link opened, a CheckBox toggled, a menu or a
+date picker asks for a value, an option is chosen, a Slider's
+buttons step it and its track asks for a value, and a tab is shown."
+  (let ((part (and key (a2ui-canvas-layout-part node key))))
+    (pcase (a2ui-canvas-node-type node)
+      ((or "Button" "Link") (a2ui-canvas--press view node))
+      ("ModalClose" (a2ui-canvas--close-modal view))
+      ("CheckBox" (a2ui-canvas--toggle view node))
+      ("ChoicePicker"
+       (pcase (nth 1 part)
+         ('option (a2ui-canvas--choose view node (plist-get (nth 3 part) :value)))
+         ('filter (a2ui-canvas--filter view node))
+         (_ (a2ui-canvas--choose-from-menu view node))))
+      ("Slider"
+       (pcase (nth 1 part)
+         ('minus (a2ui-canvas--slide view node -1))
+         ('plus (a2ui-canvas--slide view node 1))
+         (_ (a2ui-canvas--slider-read view node))))
+      ("DateTimeInput" (a2ui-canvas--pick-date view node))
+      ("Tabs" (when part (a2ui-canvas--select-tab view node (plist-get (nth 3 part) :index))))
+      (type (user-error "A %s cannot be used on the canvas yet; %s shows the surface in vui"
+                        type (substitute-command-keys "\\[a2ui-surface-toggle-renderer]"))))))
+
+(defun a2ui-canvas--pressable-p (node key)
+  "Return non-nil when \\`SPC' activates NODE or its part KEY.
+That is a Button, a link, a CheckBox, an option, a tab, and a
+Slider's - and + buttons: what a press changes at once."
+  (pcase (a2ui-canvas-node-type node)
+    ((or "Button" "Link" "CheckBox" "ModalClose" "Tabs") t)
+    ("ChoicePicker" (eq (nth 1 (a2ui-canvas-layout-part node key)) 'option))
+    ("Slider" (memq (nth 1 (a2ui-canvas-layout-part node key)) '(minus plus)))))
+
+(defun a2ui-canvas-activate ()
+  "Activate the focused component, or the focused part of one.
+See `a2ui-canvas--activate'."
   (interactive)
   (let* ((view (a2ui-canvas--current-view))
-         (buffer (a2ui-canvas-view-modal view)))
-    (setf (a2ui-canvas-view-modal view) nil)
-    (when (buffer-live-p buffer)
-      (dolist (window (get-buffer-window-list buffer nil t))
-        (quit-window nil window))
-      (kill-buffer buffer))))
+         (node (or (a2ui-canvas-focused-node view)
+                   (user-error "Nothing has focus; TAB moves to a control"))))
+    (a2ui-canvas--activate view node (a2ui-canvas-view-focus view))))
+
+(defun a2ui-canvas-press ()
+  "Press the focused Button, toggle the focused CheckBox or option.
+It also shows the focused tab, and steps a Slider by its focused
+- or + button.  When none of these has focus, scroll as \\`SPC'
+does in `special-mode'."
+  (interactive)
+  (let* ((view (a2ui-canvas--current-view))
+         (node (a2ui-canvas-focused-node view))
+         (key (a2ui-canvas-view-focus view)))
+    (if (and node (a2ui-canvas--pressable-p node key))
+        (a2ui-canvas--activate view node key)
+      (call-interactively #'scroll-up-command))))
+
+;;;;;;; Arrow keys
+
+(defun a2ui-canvas--arrow (n vertical fallback)
+  "Move inside the focused Slider, ChoicePicker or Tabs by N.
+VERTICAL is non-nil for the up and down keys, which Tabs leave
+alone.  A Slider steps, a menu ChoicePicker chooses the next or the
+previous option, focus moves between the options of other pickers,
+and the next or the previous tab shows.  Elsewhere, call FALLBACK
+interactively."
+  (let* ((view (a2ui-canvas--current-view))
+         (node (a2ui-canvas-focused-node view))
+         (key (a2ui-canvas-view-focus view))
+         (part (and node (a2ui-canvas-layout-part node key))))
+    (pcase (and node (a2ui-canvas-node-type node))
+      ;; Up raises a Slider, as right does.
+      ("Slider" (a2ui-canvas--slide view node (if vertical (- n) n)))
+      ((and "Tabs" (guard (and part (not vertical))))
+       (a2ui-canvas--select-tab view node (+ n (plist-get (nth 3 part) :index))))
+      ((and "ChoicePicker" (guard (null part)))
+       (a2ui-canvas--step-menu view node n))
+      ((and "ChoicePicker" (guard (eq (nth 1 part) 'option)))
+       (let* ((keys (cl-loop for (k role) in (a2ui-canvas-layout--prop node :parts)
+                             when (eq role 'option) collect k))
+              (i (cl-position key keys :test #'equal)))
+         (a2ui-canvas-set-focus view (nth (max 0 (min (1- (length keys)) (+ i n))) keys))))
+      (_ (call-interactively fallback)))))
+
+(defun a2ui-canvas-left ()
+  "Step the focused Slider down, or go to the previous tab or option."
+  (interactive)
+  (a2ui-canvas--arrow -1 nil #'backward-char))
+
+(defun a2ui-canvas-right ()
+  "Step the focused Slider up, or go to the next tab or option."
+  (interactive)
+  (a2ui-canvas--arrow 1 nil #'forward-char))
+
+(defun a2ui-canvas-up ()
+  "Step the focused Slider up, or go to the previous option.
+Elsewhere, move up a line."
+  (interactive)
+  (a2ui-canvas--arrow -1 t #'previous-line))
+
+(defun a2ui-canvas-down ()
+  "Step the focused Slider down, or go to the next option.
+Elsewhere, move down a line."
+  (interactive)
+  (a2ui-canvas--arrow 1 t #'next-line))
+
 
 (defun a2ui-canvas--node-text (view node)
   "Return the text of NODE of VIEW that \\[a2ui-canvas-copy] copies."
@@ -921,7 +1312,11 @@ When neither has focus, scroll as \\`SPC' does in `special-mode'."
             (user-error "This field hides its text")
           (a2ui-render-string c "value" (a2ui-canvas--surface view)
                               (a2ui-canvas-node-scope node)))
-      (or (a2ui-canvas-layout--prop node :label) ""))))
+      (let ((part (a2ui-canvas-layout-part node (a2ui-canvas-view-focus view))))
+        (or (plist-get (nth 3 part) :label)
+            (plist-get (nth 3 part) :title)
+            (a2ui-canvas-layout--prop node :label)
+            "")))))
 
 (defun a2ui-canvas-copy ()
   "Copy the text of the focused component to the kill ring.
@@ -965,22 +1360,38 @@ box holds the pixel.  Nil means no interactive node is there."
           (setq hit key))))
     hit))
 
+(defun a2ui-canvas--in-box-p (box x y)
+  "Return non-nil when BOX holds surface pixel X Y."
+  (pcase-let ((`[,bx ,by ,bw ,bh] box))
+    (and (<= bx x) (< x (+ bx bw)) (<= by y) (< y (+ by bh)))))
+
 (defun a2ui-canvas-mouse-click (event)
   "Focus and activate the component under the click EVENT.
-A Button is pressed, a CheckBox toggled.  A click where no
-interactive component is does nothing."
+The click does what RET does (see `a2ui-canvas--activate'), but a
+click on a Slider's track sets the value under it, and a click on a
+TextField only focuses it.  While a Modal is open, a click on the
+scrim around its card closes it.  A click where no interactive
+component is does nothing else."
   (interactive "e")
   (let ((window (posn-window (event-start event))))
     (when (and (windowp window) (window-live-p window))
       (select-window window)))
   (when-let* ((view (a2ui-canvas--event-view event))
               ((a2ui-canvas-view-layout view))
-              (xy (a2ui-canvas--event-xy view event))
-              (key (a2ui-canvas-hit view (car xy) (cdr xy)))
-              (node (gethash key (a2ui-canvas-view-nodes view))))
-    (a2ui-canvas-set-focus view key)
-    (when (member (a2ui-canvas-node-type node) '("Button" "CheckBox"))
-      (a2ui-canvas--activate view node))))
+              (xy (a2ui-canvas--event-xy view event)))
+    (let* ((key (a2ui-canvas-hit view (car xy) (cdr xy)))
+           (node (and key (gethash key (a2ui-canvas-view-nodes view))))
+           (card (plist-get (a2ui-canvas-view-layout view) :modal)))
+      (cond
+       ((and card (not (a2ui-canvas--in-box-p (a2ui-canvas-node-box card) (car xy) (cdr xy))))
+        (a2ui-canvas--close-modal view))
+       (node
+        (a2ui-canvas-set-focus view key)
+        (pcase (list (a2ui-canvas-node-type node) (nth 1 (a2ui-canvas-layout-part node key)))
+          (`("TextField" ,_) nil)
+          (`("Slider" value)
+           (a2ui-canvas--slider-set view node (a2ui-canvas-slider-value-at node (car xy))))
+          (_ (a2ui-canvas--activate view node key))))))))
 
 (defun a2ui-canvas-mouse-move (event)
   "Mark the interactive component under the mouse movement EVENT.
@@ -1013,6 +1424,10 @@ Hot spots of a strip's :map prefix their mouse events with
   "S-<tab>" #'a2ui-canvas-focus-previous
   "RET" #'a2ui-canvas-activate
   "SPC" #'a2ui-canvas-press
+  "<left>" #'a2ui-canvas-left
+  "<right>" #'a2ui-canvas-right
+  "<up>" #'a2ui-canvas-up
+  "<down>" #'a2ui-canvas-down
   "<escape>" #'a2ui-canvas-close-modal
   "M-w" #'a2ui-canvas-copy
   "C-c C-t" #'a2ui-surface-toggle-renderer
@@ -1063,8 +1478,10 @@ An existing `on-change-fn' keeps being called."
   "Major mode of buffers that show an A2UI surface on canvas strips.
 Each buffer line is one strip of the surface.  \\`g' repaints it.
 TAB and S-TAB move the focus, RET and SPC press a Button or toggle a
-CheckBox, and a click does the same.  \\`M-w' copies the focused
-component's text, and \\[a2ui-canvas-close-modal] closes an open Modal.
+CheckBox, and a click does the same.  RET opens a menu or a date
+picker, and the arrow keys step a Slider, switch Tabs and move
+between options.  \\`M-w' copies the focused component's text, and
+\\[a2ui-canvas-close-modal] closes an open Modal.
 
 \\{a2ui-canvas-mode-map}"
   (setq-local line-spacing 0
