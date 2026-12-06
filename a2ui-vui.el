@@ -869,14 +869,17 @@ same way, with no field: views showing nothing under it are left."
 (defun a2ui-vui--on-change (session surface-id)
   "Re-render the views of SURFACE-ID in SESSION, showing new surfaces.
 A new surface goes to the session's `display-fn' when it has one, and
-to a buffer of its own otherwise.  A write confined to
-`a2ui-change-path' shows no surface that is not shown already."
+to `a2ui-show-surface' otherwise, which picks the renderer.  A write
+confined to `a2ui-change-path' shows no surface that is not shown
+already.  A surface that another renderer shows is left to it."
   (let* ((write (a2ui-vui--change session surface-id))
          (elsewhere (a2ui-vui--bump-extra session surface-id write)))
     (if-let* ((view (a2ui-vui--view session surface-id)))
         (funcall (cdr view) write)
+      ;; A surface another renderer shows is that renderer's.
       (when (and a2ui-vui-auto-show (not elsewhere) (not a2ui-change-path)
-                 (a2ui-session-surface session surface-id))
+                 (a2ui-session-surface session surface-id)
+                 (not (a2ui-render-shown-p session surface-id)))
         (if-let* ((display (a2ui-session-display-fn session)))
             (funcall display surface-id)
           (a2ui-show-surface session surface-id))))))
@@ -961,9 +964,12 @@ A model waiting for a press on it is told the surface was closed."
     (a2ui-delete-surface a2ui-vui-session a2ui-vui-surface-id)
     (kill-buffer)))
 
+(declare-function a2ui-surface-toggle-renderer "a2ui-canvas" ())
+
 (defvar-keymap a2ui-surface-mode-map
   :doc "Keymap for buffers showing an A2UI surface."
-  "C-c C-k" #'a2ui-surface-delete)
+  "C-c C-k" #'a2ui-surface-delete
+  "C-c C-t" #'a2ui-surface-toggle-renderer)
 
 (define-minor-mode a2ui-surface-mode
   "Minor mode for buffers showing an A2UI surface.
@@ -1030,13 +1036,14 @@ Insertion at either edge of a view is outside it."
       (vui-text "└─" :face 'a2ui-rule))
      (vui-newline))))
 
-(defun a2ui-vui-insert-surface (session surface-id &optional position properties)
-  "Show SURFACE-ID of SESSION inside the current buffer, at POSITION.
+(defun a2ui-vui-insert-inline (session surface-id &optional position properties)
+  "Show SURFACE-ID of SESSION inside the current buffer, at POSITION, with vui.
 POSITION defaults to point.  The surface is live, as in its own
 buffer, and the rest of the buffer stays editable.  PROPERTIES, a
 plist, go on its text after every render, e.g. (gptel ignore) to keep
 it out of a gptel prompt.  Return the vui instance; `vui-unmount'
-removes the surface again."
+removes the surface again.  `a2ui-insert-surface' calls this when
+vui is the renderer."
   (a2ui-vui-attach session)
   (advice-add 'widget-before-change :around #'a2ui-vui--outside-inline-edit)
   (setq a2ui-vui--inline-p t)
@@ -1048,7 +1055,7 @@ removes the surface again."
                       pos)))
 
 (defun a2ui-vui-unload-function ()
-  "Remove the advice `a2ui-vui-insert-surface' installs."
+  "Remove the advice `a2ui-vui-insert-inline' installs."
   (advice-remove 'widget-before-change #'a2ui-vui--outside-inline-edit)
   nil)
 
@@ -1152,23 +1159,55 @@ none is available, allowing `display-buffer' to try its other actions."
       (display-buffer-use-some-window
        buffer (cons (cons 'some-window (lambda (_buffer _alist) target)) alist)))))
 
-(defun a2ui-show-surface (session surface-id)
-  "Display SURFACE-ID of SESSION in its buffer, mounting it if needed.
+(defun a2ui-vui-mount (session surface-id buffer)
+  "Render SURFACE-ID of SESSION with vui into BUFFER, and return BUFFER.
+Whatever BUFFER showed before is erased.  BUFFER is not displayed."
+  (a2ui-vui-attach session)
+  (with-current-buffer buffer
+    (setq a2ui-vui-session session
+          a2ui-vui-surface-id surface-id)
+    (vui-render (vui-component 'a2ui-vui-surface-view
+                               :session session :surface-id surface-id)
+                buffer)
+    (a2ui-surface-mode 1))
+  buffer)
+
+(defun a2ui-vui-show-surface (session surface-id)
+  "Display SURFACE-ID of SESSION in its vui buffer, mounting it if needed.
 Use `a2ui-vui-display-action', unless `display-buffer-alist' overrides
-it.  Return the buffer."
+it.  Return the buffer.  `a2ui-show-surface' calls this when vui is
+the renderer."
   (a2ui-vui-attach session)
   (let ((buffer (car (a2ui-vui--view session surface-id))))
     (unless (buffer-live-p buffer)
-      (setq buffer (get-buffer-create (a2ui-vui--buffer-name surface-id)))
-      (with-current-buffer buffer
-        (setq a2ui-vui-session session
-              a2ui-vui-surface-id surface-id)
-        (vui-render (vui-component 'a2ui-vui-surface-view
-                                   :session session :surface-id surface-id)
-                    buffer)
-        (a2ui-surface-mode 1)))
+      (setq buffer (a2ui-vui-mount session surface-id
+                                   (get-buffer-create (a2ui-vui--buffer-name surface-id)))))
     (display-buffer buffer a2ui-vui-display-action)
     buffer))
+
+(defun a2ui-vui--shows (session surface-id)
+  "Tell `a2ui-render-view-functions' where vui shows SURFACE-ID of SESSION."
+  (let ((buffer (car (a2ui-vui--view session surface-id))))
+    (cond ((buffer-live-p buffer) buffer)
+          ((seq-some (lambda (view) (equal (car view) surface-id))
+                     (gethash session a2ui-vui--extra-views))
+           'inline))))
+
+(add-hook 'a2ui-render-view-functions #'a2ui-vui--shows)
+
+(cl-defmethod a2ui-render-inline-bounds ((instance vui-instance))
+  "Return (START . END), the region of vui INSTANCE, or nil."
+  (vui--inline-bounds instance))
+
+;;;; The renderer dispatcher
+
+;; `a2ui' holds the dispatcher, which picks a renderer through
+;; `a2ui-renderer'.  The old names stay, as aliases of it, so callers
+;; that use them get the chosen renderer.
+(autoload 'a2ui-display-surface "a2ui")
+(autoload 'a2ui-insert-surface "a2ui")
+(defalias 'a2ui-show-surface #'a2ui-display-surface)
+(defalias 'a2ui-vui-insert-surface #'a2ui-insert-surface)
 
 ;;;; Obsolete names
 

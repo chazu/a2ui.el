@@ -319,10 +319,22 @@ Its posn is on the strip that holds Y, in the selected window."
       (a2ui-canvas-close-modal)
       (should-not (a2ui-canvas-view-modal view)))))
 
-(ert-deftest a2ui-canvas-input-toggle-renderer-stub ()
-  (a2ui-canvas-input-test--with-view (_view (a2ui-canvas-input-test--catalog "Button"))
-    (should (commandp #'a2ui-surface-toggle-renderer))
-    (should-error (a2ui-surface-toggle-renderer) :type 'user-error)))
+(ert-deftest a2ui-canvas-input-toggle-renderer ()
+  ;; C-c C-t shows the surface with vui, in the same buffer.  The
+  ;; tests in test/a2ui-renderer-test.el cover the rest.
+  (a2ui-canvas-input-test--with-view (view (a2ui-canvas-input-test--catalog "Button"))
+    (let ((buffer (current-buffer)))
+      (should (commandp #'a2ui-surface-toggle-renderer))
+      (should (eq (lookup-key a2ui-surface-mode-map (kbd "C-c C-t"))
+                  #'a2ui-surface-toggle-renderer))
+      (unwind-protect
+          (progn
+            (a2ui-surface-toggle-renderer)
+            (should-not a2ui-canvas--view)
+            (should-not (a2ui-canvas-view (a2ui-canvas-view-session view) "s"))
+            (should (eq (car (a2ui-vui--view (a2ui-canvas-view-session view) "s")) buffer))
+            (should (derived-mode-p 'vui-mode)))
+        (kill-buffer buffer)))))
 
 ;;;; Mouse
 

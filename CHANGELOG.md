@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- New canvas renderer for Emacs 32. It draws a whole surface as pixels into canvas images, with a native module that measures text with Pango and paints with Cairo. Every component of the basic and Emacs catalogs draws on it, Modals included. Colours and fonts come from your faces. Build the module with `make canvas-module` or `M-x a2ui-canvas-module-compile`. Without the module, in a terminal or before Emacs 32, surfaces stay text, as before.
+- The new option `a2ui-renderer` chooses the renderer: `auto` (the canvas where the frame can show it, else vui), `canvas` (says why when it falls back to vui) or `vui`. The choice applies to surface buffers, and to inline surfaces in gptel and agent-shell, which become read-only canvas lines in the chat.
+- `C-c C-t` (`a2ui-surface-toggle-renderer`) shows the surface at point in the other renderer, in the same buffer or at the same place in a chat. The data model is kept, and only the focus is lost.
+- Inside a canvas surface, isearch, the region and screen readers do not work, because its text is pixels. `M-w` copies the focused component's text, and `C-c C-t` shows the surface as text.
+- New options for the canvas: `a2ui-canvas-hidpi`, `a2ui-canvas-max-width` and `a2ui-canvas-strip-height`.
+- For package authors: `a2ui-show-surface` and `a2ui-insert-surface` pick the renderer. `a2ui-vui-insert-surface` is now another name for `a2ui-insert-surface`, which returns a vui instance or a canvas view. Use `a2ui-render-inline-bounds` for the region of either, not `vui--inline-bounds`. `a2ui-vui-show-surface` and `a2ui-vui-insert-inline` always use vui. `a2ui-render-view-functions` tells which renderer shows a surface.
+
 ## 0.4.0 (2026-11-15)
 
 - An AG-UI agent's shared state is mirrored read-only at `/agui/state` in each of its surfaces, so a Table, Chart, Sparkline or list bound there follows `STATE_SNAPSHOT` and `STATE_DELTA` live. The agent can't write `/agui` (its updates there are refused with a `VALIDATION_FAILED` saying why), inputs can't bind there, and you can't edit it. It is left out of the data model sent with actions and of saved UIs. Views showing nothing of the state aren't rendered again when it changes.

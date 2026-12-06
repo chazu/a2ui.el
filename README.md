@@ -34,12 +34,14 @@ Let AI agents draw native, interactive UI in Emacs: forms, tables, diffs and pic
 - **Saved UIs**: agents can save named surfaces in a repository folder, list them, and recall them in a later conversation with their field values intact, or with new values filled in.
 - **Knowing when an agent waits**: while an agent waits for your button press or an AG-UI interrupt waits for your answer, the mode line says so, and you're told if its surface is off screen. `M-x a2ui-goto-waiting` takes you there.
 - **No agent required**: `a2ui-replay-file` renders a file of A2UI messages.
+- **Pixel surfaces on Emacs 32 (optional)**: with a small native module, a whole surface draws as anti-aliased pixels on canvas images, in your theme's faces and fonts, with Retina output where Emacs supports it. Without the module, or in a terminal, surfaces stay text. See [The canvas renderer](#the-canvas-renderer-emacs-32).
 
 ## Requirements
 
 - Emacs 29.1 or later
 - [vui.el](https://github.com/d12frosted/vui.el) from MELPA. **NOTE** The older `1.4.0` on MELPA-stable is not enough. When I have tidied this project up enough to not be an embarrassing slop-bucket, I will ask the maintainer for a new release. Until then, don't use melpa-stable.
 - `curl` 7.76 or later, for talking to AG-UI agents
+- Optional, for [the canvas renderer](#the-canvas-renderer-emacs-32): Emacs 32 with canvas images in a graphical frame, a C compiler, `pkg-config`, and the development files of Cairo and Pango
 - For a given agent: [gptel](https://github.com/karthink/gptel), [agent-shell](https://github.com/xenodium/agent-shell), Claude Code or Codex, as below
 
 ## Installation
@@ -303,7 +305,59 @@ An inline surface is as live as one in its own buffer: fields, buttons and data 
 
 **Modals** always open their content in a popup window, `*a2ui: SURFACE-ID/MODAL-ID*`, wherever the surface itself is. `a2ui-vui-modal-display-action` says how the popup is displayed.
 
-**Anywhere else.** A session's `display-fn`, called with the id of each new surface, decides where it goes; the inline options above are built on it. `a2ui-vui-insert-surface` draws a live surface at a position in any buffer (see [For package authors](#for-package-authors)).
+**Anywhere else.** A session's `display-fn`, called with the id of each new surface, decides where it goes; the inline options above are built on it. `a2ui-insert-surface` draws a live surface at a position in any buffer (see [For package authors](#for-package-authors)).
+
+Each of these places uses the renderer that `a2ui-renderer` chooses (see below).
+
+## The canvas renderer (Emacs 32)
+
+a2ui.el has two renderers. The vui renderer draws a surface as text, and works everywhere. The canvas renderer draws a whole surface as pixels into Emacs 32 canvas images. A small C module measures text with Pango and paints with Cairo. Lisp does the layout, the focus and the input. Colours and fonts come from your faces, so a surface follows your theme. Both renderers use the same data model, actions and checks.
+
+**Build the module.** The module is never shipped compiled. In a checkout, run:
+
+```sh
+make canvas-module
+```
+
+Or run `M-x a2ui-canvas-module-compile` in Emacs. Both need a C compiler, `pkg-config`, and the development files of Cairo and Pango. When `pkg-config` finds gdk-pixbuf, Images can also be JPEG, GIF and WebP. When it finds librsvg, Diagrams paint on the canvas too. On macOS with Homebrew, `brew install cairo pango gdk-pixbuf librsvg pkg-config` gives all of them. The module is written next to a2ui's Lisp files, and loads the next time a surface is shown. After you update a2ui.el, build the module again.
+
+**Choose the renderer.** `a2ui-renderer` decides which renderer shows a new surface:
+
+| Value | Renderer |
+|---|---|
+| `auto` (default) | The canvas when the frame can show it, else vui |
+| `canvas` | The canvas, with a message that says why when it falls back to vui |
+| `vui` | Always vui |
+
+The canvas needs Emacs 32 with canvas images, a graphical frame and the module, at the right version. `(a2ui-canvas-unavailable-reason)` tells you what is missing. The choice applies everywhere: surface buffers, and inline surfaces in gptel and agent-shell. An inline canvas surface is a stack of read-only lines in the chat buffer, and its keys work while point is on it.
+
+**Switch one surface.** `C-c C-t` (`a2ui-surface-toggle-renderer`) shows the surface at point in the other renderer, in the same buffer or the same place in a chat. The data model is kept, so only the focus is lost. `M-x a2ui-surface-toggle-renderer` does the same in an inline vui surface.
+
+**Keys on a canvas surface.**
+
+| Key | Action |
+|---|---|
+| `TAB` / `S-TAB` | Move the focus between controls |
+| `RET` / `SPC` | Press a Button or toggle a CheckBox. `RET` also opens a picker or a date prompt |
+| Arrow keys | Step a Slider, switch Tabs, move between options |
+| Typing | Edits the focused TextField in place, with the usual editing keys |
+| `C-c '` | Edit the focused field in a buffer of its own, for long text |
+| `M-w` | Copy the text of the focused component |
+| `ESC` | Close an open Modal |
+| `C-c C-t` | Show the surface with vui |
+| Mouse | A click acts as `RET` does on what is under it |
+
+**What you lose on a canvas.** Text inside a canvas surface is pixels, not buffer text. So isearch, `occur`, the region and screen readers do not work inside it. `M-w` copies the text of the focused component. `C-c C-t` shows the surface as text with vui when you need the rest.
+
+**Options.**
+
+| Option | Default | Purpose |
+|---|---|---|
+| `a2ui-renderer` | `auto` | Which renderer shows new surfaces: `auto`, `canvas` or `vui` |
+| `a2ui-canvas-hidpi` | `auto` | Paint at the screen's scale for sharp text on HiDPI screens. `auto` turns it on for Cairo builds (GTK, pgtk) and off on macOS, whose Emacs shows a scaled canvas at the wrong size. Set it to `t` on an Emacs that has the fix |
+| `a2ui-canvas-max-width` | `960` | The widest a surface gets, in logical pixels. A wider window shows it at this width |
+| `a2ui-canvas-strip-height` | `128` | The height of one canvas strip, in logical pixels. A change repaints only the strips it touches |
+| `a2ui-canvas-module-compile-flags` | `-O2 -fPIC -shared` | Flags `a2ui-canvas-module-compile` gives the compiler |
 
 ## Configuration
 
@@ -338,7 +392,7 @@ An inline surface is as live as one in its own buffer: fields, buttons and data 
 | `a2ui-show-log` | Every A2UI message in and out, as pretty JSON |
 | `a2ui-agui-show-log` | Raw AG-UI traffic, one event per line |
 
-In a surface buffer:
+In a vui surface buffer:
 
 | Key | Action |
 |---|---|
@@ -349,6 +403,7 @@ In a surface buffer:
 | `g` | Re-render |
 | `q` | Bury the buffer |
 | `C-c C-k` | Delete the surface; a model waiting in `a2ui_await_action` is told it was closed, and an AG-UI interrupt is cancelled |
+| `C-c C-t` | Show the surface in the other renderer: see [The canvas renderer](#the-canvas-renderer-emacs-32) |
 
 In a long-text edit buffer, `C-c C-c` saves and `C-c C-k` cancels. A Modal's popup closes with `C-c C-k` (or `C-c C-c`); edits in it go to the surface's data like any other.
 
@@ -373,6 +428,8 @@ In a long-text edit buffer, `C-c C-c` saves and `C-c C-k` cancels. A Modal's pop
 | `a2ui-agui-render-retries` | `2` | Times in a row a failed render or tool call is sent straight back |
 | `a2ui-agui-tools` | all four | Which of `update_a2ui`, `save_a2ui`, `list_a2ui` and `recall_a2ui` AG-UI agents get |
 | `a2ui-agui-curl-program` | `"curl"` | The curl executable |
+| `a2ui-renderer` | `auto` | `auto` draws surfaces on canvas images where the frame can show them, `canvas` says why when it can't, `vui` always draws text |
+| `a2ui-canvas-hidpi`, `a2ui-canvas-max-width`, `a2ui-canvas-strip-height` | `auto`, `960`, `128` | The canvas renderer's scale, widest surface and strip height (see [The canvas renderer](#the-canvas-renderer-emacs-32)) |
 | `a2ui-vui-width` | `60` | Width of rules and wrapped rows |
 | `a2ui-vui-field-width` | `30` | Width of text fields |
 | `a2ui-vui-display-action` | main editing area | Where standalone surfaces appear; `display-buffer-alist` rules take precedence |
@@ -403,9 +460,11 @@ To offer the A2UI tools in another host, make an `a2ui-tools-host` and pass tool
                                   (my-send-to-agent (a2ui-json-encode message))))))
   (a2ui-vui-attach session)               ; show surfaces as they appear
   (a2ui-apply-message session json-text)  ; feed messages from anywhere
-  (a2ui-vui-insert-surface session "form") ; or draw one at point, in any buffer
+  (a2ui-insert-surface session "form")    ; or draw one at point, in any buffer
   (a2ui-catalog-digest (a2ui-catalog 'emacs)))  ; for the model's prompt
 ```
+
+`a2ui-show-surface` and `a2ui-insert-surface` pick the renderer through `a2ui-renderer`. The old name `a2ui-vui-insert-surface` is the same function. `a2ui-insert-surface` returns a vui instance or a canvas view, and `(a2ui-render-inline-bounds VIEW)` gives the region of either. `a2ui-vui-show-surface`, `a2ui-vui-insert-inline`, `a2ui-canvas-show-surface` and `a2ui-canvas-insert-surface` use one renderer directly.
 
 New components and functions are registered per catalog:
 
@@ -423,13 +482,16 @@ The files:
 | `a2ui-core.el` | A2UI as pure data: sessions, surfaces, JSON Pointer, functions, validation |
 | `a2ui-render.el` | What components mean, for any renderer: children, labels, Markdown, checks, writes |
 | `a2ui-vui.el` | The vui.el renderer and the basic catalog's components |
+| `a2ui-canvas.el` | The canvas renderer: the module loader, surface buffers and inline strips, theme, focus and input |
+| `a2ui-canvas-layout.el` | The canvas renderer's layout: surface to boxes to a draw list |
+| `module/a2ui-canvas-module.c` | The native module: Pango text measurement and Cairo painting |
 | `a2ui-emacs.el` | The Emacs catalog |
 | `a2ui-tools.el` | The A2UI tools, defined once for every host |
 | `a2ui-gptel.el` | gptel adapter |
 | `a2ui-mcp.el` | MCP server (HTTP) inside Emacs |
 | `a2ui-agent-shell.el` | agent-shell adapter |
 | `a2ui-agui.el` | The AG-UI client |
-| `a2ui.el` | User commands and logs |
+| `a2ui.el` | User commands, logs, and the choice of renderer |
 
 `DESIGN.md` explains the architecture and the decisions behind it.
 
