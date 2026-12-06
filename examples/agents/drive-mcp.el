@@ -48,7 +48,7 @@
          (button (or (seq-find (lambda (c)
                                  (string-match-p "approve\\|accept\\|merge\\|yes"
                                                  (downcase (concat (gethash "id" c) " "
-                                                                   (a2ui-vui-label surface (gethash "child" c) nil)))))
+                                                                   (a2ui-render-label surface (gethash "child" c) nil)))))
                                buttons)
                      (car buttons)))
          (key (cond (button (concat (gethash "id" button) "@"))

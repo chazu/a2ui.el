@@ -8,3 +8,7 @@
 /a2ui-raster-module.dylib
 /a2ui-raster-module.dll
 /a2ui-raster-module.*.new
+/a2ui-canvas-module.so
+/a2ui-canvas-module.dylib
+/a2ui-canvas-module.dll
+/a2ui-canvas-module.*.new

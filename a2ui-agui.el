@@ -1119,7 +1119,7 @@ ERRORS lists messages, oldest first; the payload counts only without."
   "Return INTERRUPT's expiresAt as a Lisp time, or nil if it does not parse."
   (let ((text (gethash "expiresAt" interrupt)))
     (and (stringp text)
-         (ignore-errors (encode-time (iso8601-parse text))))))
+         (ignore-errors (encode-time (iso8601-parse text t))))))
 
 (defun a2ui-agui--button (id label name variant iid)
   "Return a Button ID with LABEL sending event NAME about interrupt IID.
@@ -1220,7 +1220,10 @@ and Reject buttons.  Each counts as waiting until it is answered."
                      (a2ui-obj "version" "v0.9"
                                "updateComponents" (a2ui-obj "surfaceId" sid "components" (vconcat (car parts)))))))
         (when expires
-          (push (run-at-time expires nil #'a2ui-agui--expire agent iid)
+          ;; A number is seconds from now for `run-at-time', and
+          ;; `encode-time' can return a number, so pass the delay.
+          (push (run-at-time (max 0 (float-time (time-subtract expires nil)))
+                             nil #'a2ui-agui--expire agent iid)
                 (a2ui-agui-agent-timers agent)))
         (a2ui-waiting-add (list 'agui agent iid) session sid))))
   (a2ui-agui--text agent "status" (format "[%d interrupt(s) waiting for you]" (length interrupts))))
@@ -1621,6 +1624,10 @@ and then shows the state as it is by then.  See
   "Delete the state viewer shown in the buffer being killed."
   (when-let* ((session (bound-and-true-p a2ui-vui-session)))
     (a2ui-delete-surface session a2ui-agui--state-surface-id)))
+
+;; It stays when `a2ui-surface-toggle-renderer' changes the buffer's
+;; major mode.
+(put 'a2ui-agui--state-buffer-killed 'permanent-local-hook t)
 
 ;;;###autoload
 (defun a2ui-agui-show-state (&optional agent)

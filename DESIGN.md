@@ -10,6 +10,8 @@ Oct 19, 2026 · @Chaz Straney
 - **vui renderer** (`a2ui-vui.el`): turns a surface into a vui.el component tree and routes user input back into the data model and out as actions.
 - **AG-UI transport** (`a2ui-agui.el`): an SSE client for AG-UI agents that pulls A2UI payloads out of the run stream and sends actions back as the next run.
 
+A second, optional renderer came later: the **canvas renderer** (`a2ui-canvas.el`) draws a whole surface as pixels into Emacs 32 canvas images, with a C module. See [Canvas renderer layer](#canvas-renderer-layer-a2ui-canvasel).
+
 v0.1 is "simple but useful" when one AG-UI agent can show a form in Emacs, the user fills it in with normal editing keys, presses a button, and the agent receives the values. Everything beyond that loop is later.
 
 ## Goals and non-goals
@@ -46,6 +48,9 @@ Messages flow down from agent to buffer; actions flow back up the same path. Oth
 | `a2ui-vui.el` | core, vui.el | \~600 lines + catalog files |
 | `a2ui-agui.el` | core, curl | \~500 lines |
 | `a2ui.el` | all three; user commands and defaults | \~150 lines |
+| `a2ui-render.el` | core; what components mean for any renderer | |
+| `a2ui-canvas.el`, `a2ui-canvas-layout.el` | core, render, vui; the canvas renderer | |
+| `module/a2ui-canvas-module.c` | Cairo, Pango; built on the user's machine | |
 
 ## Core protocol layer (a2ui-core.el)
 
@@ -123,7 +128,7 @@ Each surface is one vui component that re-renders from `root` whenever the core 
       (vui-text "Waiting for agent…" :face 'shadow))))
 ```
 
-`a2ui-show-surface` mounts this with `vui-mount` into a buffer named `*a2ui: <surfaceId>*`. Transport callbacks arrive on process filters, so the change hook re-enters vui through `vui-with-async-context`.
+`a2ui-vui-show-surface` mounts this into a buffer named `*a2ui: <surfaceId>*`. `a2ui-show-surface` calls it when vui is the renderer (see [Canvas renderer layer](#canvas-renderer-layer-a2ui-canvasel)). Transport callbacks arrive on process filters, so the change hook re-enters vui through `vui-with-async-context`.
 
 **Component dispatch**
 
@@ -160,6 +165,109 @@ No root yet means a placeholder. Missing children render as placeholders. Unreso
 **Faces and theme**
 
 Components use a small set of `a2ui-*` faces inheriting from standard ones (`button`, `widget-field`, `error`, `shadow`, `bold`). `theme.primaryColor` is ignored by default (Emacs themes win); `theme.agentDisplayName` shows in the header line so the user always knows which agent drew the surface.
+
+## Canvas renderer layer (a2ui-canvas.el)
+
+Dec 5, 2026. The full design and the prototype's measurements are in the canvas renderer design, story S-a3a1 (intended path `docs/canvas-renderer.md`). This section records what was built.
+
+**The layers**
+
+```
+a2ui-core.el            sessions, data model, actions, checks
+a2ui-render.el          what components mean, for any renderer
+a2ui-vui.el             the text renderer, the fallback
+a2ui-canvas.el          the canvas renderer: views, strips, theme, input
+a2ui-canvas-layout.el   surface -> node tree -> boxes -> draw list
+module/a2ui-canvas-module.c   Pango measure, Cairo paint, images, SVG
+a2ui.el                 the choice of renderer, and the dispatcher
+```
+
+Lisp owns the scene, the layout, the focus and the input. The module measures text and paints a draw list, and keeps no state between calls. A surface is a stack of canvas strips, one per buffer line, each `a2ui-canvas-strip-height` logical pixels tall. A render lays the surface out again, cuts the draw list into strips, and repaints only the strips whose ops changed. The surface is at most `a2ui-canvas-max-width` pixels wide. `a2ui-canvas-hidpi` paints at the screen's scale where the backend keeps `:scale`.
+
+**Building the module**
+
+`make canvas-module` in a checkout, or `M-x a2ui-canvas-module-compile`, compiles `module/a2ui-canvas-module.c` with `pkg-config --cflags --libs cairo pangocairo`. They add gdk-pixbuf (`-DA2UI_HAVE_PIXBUF`) and librsvg (`-DA2UI_HAVE_RSVG`) when `pkg-config` finds them. The module goes next to the Lisp files as `a2ui-canvas-module` plus `module-file-suffix`, and loads on first use. Eldev ships `module/` as source. No binary is packaged. CI has no module, so the tests stub `a2ui-canvas-paint` and `canvas-refresh`, and module tests skip.
+
+**Choosing a renderer**
+
+`a2ui-canvas-available-p` is true when the frame is graphical, Emacs has canvas images and `canvas-refresh`, and the module is loaded at the interface version Lisp expects. `a2ui-canvas-unavailable-reason` names the first of these that fails. The user option `a2ui-renderer` is `auto` (canvas when available, else vui), `canvas` (canvas, with a message and vui when it is not available) or `vui`. `a2ui-choose-renderer` applies it.
+
+**The dispatcher**
+
+`a2ui.el` holds two dispatchers. Every caller goes through them, so agent-shell, gptel, the MCP tools, AG-UI and rat-kingdom get the chosen renderer with no change of their own:
+
+- `a2ui-display-surface` shows a surface in a buffer of its own. A surface that a renderer shows already keeps its buffer and renderer. Otherwise it calls `a2ui-canvas-show-surface` or `a2ui-vui-show-surface`. `a2ui-show-surface` is an alias.
+- `a2ui-insert-surface` shows a surface inside another buffer, at a position. It calls `a2ui-canvas-insert-surface` or `a2ui-vui-insert-inline`. `a2ui-vui-insert-surface` is an alias. It returns a canvas view or a vui instance, and the generic function `a2ui-render-inline-bounds` gives the region of either.
+
+`a2ui-vui.el` defines both aliases, with autoloads to `a2ui`, so code that loads only `a2ui-vui` keeps working.
+
+**Two listeners, one owner per surface**
+
+Both renderers chain onto the session's `on-change-fn`, as `a2ui-vui-attach` always did, and each ignores the surfaces it did not mount. The dispatcher attaches vui in any case, because vui's listener shows new surfaces: it calls the session's `display-fn`, or `a2ui-show-surface`. The renderers tell each other what they show through `a2ui-render-view-functions` in `a2ui-render.el`. Each function returns the buffer of a renderer's own view of a surface, `inline` when the renderer shows it only inside other buffers, or nil. vui's listener does not show a surface that another renderer shows. `a2ui-render-surface-buffer` finds a surface's buffer in either renderer, for `a2ui-list-surfaces` and `a2ui-goto-waiting`.
+
+**Inline surfaces**
+
+In a chat buffer, `a2ui-canvas-insert-surface` puts the strips between two markers as read-only lines. The lines carry the view as their `a2ui-canvas-view` property, and a keymap as their `keymap` property: `a2ui-canvas-mode-map` without its `special-mode` parent, whose keys such as `g` and `q` would act on the whole chat buffer. While a field is edited, the keymap also has the keys of `a2ui-canvas-field-mode-map`, instead of a minor mode that would take every key of the buffer. A render replaces the region, and keeps point and each window's point and start before the region, at the same line in it, or at the same distance after it. Point follows the focus only when it is in the region already, so an agent's update does not pull point out of the prompt. An inline view whose text is gone from its buffer is forgotten. One whose surface is deleted leaves a line that says so. Inline surfaces have no hover mark, because the chat buffer does not track the mouse.
+
+**Switching renderers**
+
+`a2ui-surface-toggle-renderer` (`C-c C-t` in both renderers' surface buffers and on inline strips) mounts the surface in the other renderer, in the same buffer or at the same place in a chat. The data model lives in the core, and view state (the selected tab, a ChoicePicker's filter, a chart's focused datum) lives in vui's store, which both renderers read. So only the focus is lost. A surface buffer changes its major mode (`a2ui-canvas-mode` and `vui-mode`), which kills buffer-local variables. Hooks that must stay, such as AG-UI's state viewer's `kill-buffer-hook`, are marked `permanent-local-hook`. The switch to the canvas needs a frame that can show it, and says why when it cannot.
+
+**Known losses**
+
+Text inside a canvas surface is pixels. isearch, `occur`, the region and screen readers (VoiceOver cannot read a canvas) do not work there. IME composition in fields shows the composed text at the caret on NS, but needs more checks. `M-w` copies the focused component's text, and `C-c C-t` switches one surface to vui.
+
+**Tests**
+
+`test/a2ui-renderer-test.el` covers the choice, the old names, vui when the canvas is unavailable, and, with `a2ui-canvas-unavailable-reason` stubbed to nil: `a2ui-show-surface` mounting the canvas, a new surface shown on the canvas through vui's listener, inline strips with their properties and keys, inline updates, focus, field editing and clicks, a deleted surface, removed text, and switching both ways, in a buffer and inline, with the data model kept. On an Emacs 32 NS frame with the module, a script outside the tests checked the same paths with real canvases on Dec 5, 2026: every strip painted, and both switches worked.
+
+### Canvas renderer: benchmarks
+
+Dec 5, 2026. Two scripts repeat the measurements of the design's prototype (sections 1.1 and 1.2 of the canvas renderer design) against the real layout and module. Each prints a table in the format of its section.
+
+- `benchmarks/a2ui-canvas-bench.el` times the batch cases. Run `make canvas-module`, then `eldev emacs --batch -l benchmarks/a2ui-canvas-bench.el`. Without the module, it says so and exits with status 1. Its surface is the prototype's scene in the basic catalog, laid out at 800 px. The scene has 50 components, 55 draw ops and 36 text runs, and is 646 px tall.
+- `M-x a2ui-canvas-surface-bench` in `examples/canvas-surface.el` times the GUI cases on the demo surface, at 1x and 2x. With `A2UI_CANVAS_BENCH` set to a directory, it writes `bench.txt` there and exits. The commentary gives the shell command. The demo surface is 840 by 830 px in 7 strips.
+
+Both scripts byte-compile the a2ui functions in memory first, so the numbers are for byte code, as the prototype's were. The machine is the prototype's: Emacs 32.0.50 (emacs-plus@32, NS, Apple Silicon, `frame-scale-factor` 2.0). The prose font in batch is "Sans Serif 13px". This check did not find out whether this Emacs build has the NS canvas patch. So the GUI table compares with the prototype's stock column. Over four batch runs and two GUI runs, most numbers stayed within 5%. The batch cases that lay out again varied by up to 20%: the warm layout took 0.26 to 0.32 ms.
+
+**Batch (section 1.1), this machine against the prototype**
+
+| Step | Prototype 1x | Here 1x (800x646) | Prototype 2x | Here 2x (1600x1292) |
+| --- | --- | --- | --- | --- |
+| Layout, cold measure cache | 1.1 to 1.4 ms (29 calls) | 0.5 ms (46 calls) | same | same |
+| Layout, warm cache | 0.06 ms | 0.32 ms | same | same |
+| Measure all runs, one call each | 0.22 ms (35 runs) | 0.22 ms (36 runs) | same | same |
+| Measure all runs, one batched call | 0.21 ms | not in the module | same | same |
+| C: full paint, text included | 0.59 ms | 0.63 ms | 0.89 ms | 0.88 ms |
+| C: hover (relayout, ops in the damage rect, clipped paint) | 0.09 ms | 0.29 ms | 0.09 ms | 0.30 ms |
+| C: hover, the renderer's way (strip ops, paint one 128 px strip) | none | 0.45 ms | none | 0.52 ms |
+| C: keystroke in a field (relayout, clipped paint) | 0.07 ms | 0.36 ms | 0.08 ms | 0.38 ms |
+
+**On the real frame (section 1.2), this machine against the prototype's stock column**
+
+Each time covers the work, `canvas-refresh` and `(redisplay t)`. The prototype's whole-surface figures are for one 1600x1442 canvas. The renderer has no whole-surface canvas, so its rows about one are left out.
+
+| Step | Prototype, stock 2x | Here 1x (840x830 device) | Here 2x (1680x1660 device) |
+| --- | --- | --- | --- |
+| Full paint: lay out, paint and refresh every strip | 36 ms (one canvas, no layout) | 16.6 ms | 36.2 ms |
+| Refresh only, every strip | 34 ms (13.5 ms at 1x, 800x721) | 14.5 ms | 32.8 ms |
+| Refresh only, one strip | none | 3.1 ms | 5.7 ms |
+| Redisplay, nothing changed | 0.05 ms | 0.05 ms | 0.02 ms |
+| Hover: repaint and refresh the strip of one Button | 7.3 ms | 2.7 ms | 5.9 ms |
+| Data change: lay out, repaint and refresh one strip | none | 4.6 ms | 8.0 ms |
+| Keystroke in a field: edit, repaint and refresh its strip | 34 ms (one canvas) | 5.0 ms | 8.5 ms |
+| Scroll one line through the strips | 0.4 ms | 1.5 ms | 1.6 ms |
+| A 30 Hz timer, full repaint per tick, 60 ticks | 2.09 s | 1.99 s | 2.17 s |
+| A 30 Hz timer, one data change per tick, 60 ticks | none | 1.97 s | 1.98 s |
+
+**What got slower than the prototype, and why**
+
+- A warm layout takes 0.32 ms against 0.06 ms. The prototype walked a ready tree of plists with literal strings. The real layout builds its node tree from the A2UI components on every layout. It resolves each prop and binding, parses the Markdown of each Text into spans, and finds labels, check failures and keys through `a2ui-render`. Timed alone, the build is about 60% of a warm layout, placing 25% and emitting the draw list 15%. The scene also has 50 components against 40. The batch hover and keystroke cases lay out again, so they are slower by the same 0.25 ms. Their clipped paints take 0.01 to 0.02 ms, as in the prototype. In the renderer, a hover does not lay out again: it repaints the strip from the last layout.
+- Scrolling one line takes 1.5 ms against 0.4 ms. That is mostly a difference in the measurement. The prototype called `scroll-up` ten times on a short buffer and ignored the errors, so some runs did nothing. Here, the prototype's method scrolls in 6 of 10 runs. The prototype also had no mode line, no cursor and no hot-spot maps. With all of that copied, this surface scrolls in 0.46 ms. The example scrolls in every run, alternately up and down, and that costs 1.2 ms a run in the same conditions. This check did not find why a run that scrolls back up costs more.
+- The 30 Hz timer with a full repaint per tick takes 2.17 s at 2x against 2.09 s. The canvases here have 21% more device pixels, and each tick lays the surface out. Per device pixel, the refresh is faster than in the prototype: about 12 ns against 14.5 ns at 2x, and 21 ns against 23 ns at 1x.
+- A keystroke in a field costs 8.5 ms at 2x. That is faster than the prototype's keystroke on one whole-surface canvas (34 ms), but above the design's estimate of about 7 ms with strips. The hover row shows the strip itself costs 5.9 ms. The other 2.6 ms is Lisp: the command loop and the hidden field buffer, the write to the data model and its checks, a layout of the 41-component demo surface, and the strip ops of all 7 strips, compared with `equal`.
+
+Everything else is as fast as in the prototype, or faster. The cold layout is about twice as fast as the prototype's. Both modules cache font descriptions, and this check did not find the cause. The full paint and the measurements are the same within noise. The conclusions of the design stand: the NS refresh, not the paint or the layout, is most of each frame, and strips keep a hover or a keystroke under 9 ms at 2x.
 
 ## Catalogs
 
