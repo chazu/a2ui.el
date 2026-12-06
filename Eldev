@@ -6,9 +6,11 @@
 (setf eldev-project-main-file "a2ui.el")
 
 ;; The catalog schemas ship with the package; the core reads them to
-;; validate components.  So does the native raster module's C source,
-;; which `a2ui-raster-module-compile' builds on the user's machine (no
-;; binary is ever packaged, and nothing here needs a C compiler).
+;; validate components.  So do the C sources of the native modules in
+;; module/, which `a2ui-raster-module-compile' and
+;; `a2ui-canvas-module-compile' (or `make canvas-module') build on the
+;; user's machine (no binary is ever packaged, and nothing here needs
+;; a C compiler).
 ;; Benchmarks, example agents and scripts don't.
 (setf eldev-files-to-package
       `(:and (:or ,eldev-files-to-package "catalogs/" "module/")
