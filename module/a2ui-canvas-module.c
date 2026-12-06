@@ -35,8 +35,25 @@
      [line X1 Y1 X2 Y2 COLOUR LINE-WIDTH]
      [path CMDS FILL STROKE LINE-WIDTH]   CMDS: [M x y L x y C x1 y1 x2 y2 x y Z]
      [text X Y WIDTH FONT COLOUR STRING]  WIDTH 0: no wrapping
+     [rich X Y WIDTH FONT COLOUR STRING SPANS]
      [clip X Y W H]  [unclip]
      [translate DX DY]  [untranslate]
+
+   A rich op is a text op with styled runs.  SPANS is a vector of
+   [START END ATTRS], where START and END are character indices into
+   STRING, and ATTRS is a plist with any of these keys:
+
+     :colour ARGB          the text's colour
+     :background ARGB      the colour behind the text
+     :weight SYMBOL        an Emacs face weight, such as bold or light
+     :slant SYMBOL         italic, oblique (reverse- forms too) or normal
+     :underline t-or-ARGB  a single underline, in the colour if given
+     :strike-through t-or-ARGB
+     :family STRING        a font family
+     :scale NUMBER         the size against FONT's size
+     :link ID              ignored here: Lisp maps clicks to it
+
+   Later spans win where spans overlap.  Other keys are ignored.
 
    Clips and translations nest: each unclip or untranslate closes the
    innermost open clip or translate, and it must be of its own kind.
@@ -74,7 +91,7 @@
 
 /* Bump with a2ui-canvas.el's `a2ui-canvas--module-version' whenever
    the Lisp interface changes.  */
-#define A2UI_CANVAS_MODULE_VERSION 1
+#define A2UI_CANVAS_MODULE_VERSION 2
 
 /* The largest side of a module buffer, in device pixels.  */
 #define MAX_SIDE 32768
@@ -87,10 +104,12 @@
 
 int plugin_is_GPL_compatible;
 
-static emacs_value Qnil, Qt, Qerror, Qlist, Qvector, Qcdr, Qplist_get,
-  Qdata_width, Qdata_height, Quser_ptr, Qinteger,
-  Qrect, Qrrect, Qline, Qpath, Qtext, Qclip, Qunclip, Qtranslate,
-  Quntranslate, QM, QL, QC, QZ;
+static emacs_value Qnil, Qt, Qerror, Qlist, Qvector, Qcar, Qcdr, Qplist_get,
+  Qsymbol_name, Qdata_width, Qdata_height, Quser_ptr, Qinteger, Qstring,
+  Qrect, Qrrect, Qline, Qpath, Qtext, Qrich, Qclip, Qunclip, Qtranslate,
+  Quntranslate, QM, QL, QC, QZ,
+  Kcolour, Kbackground, Kweight, Kslant, Kunderline, Kstrike_through,
+  Kfamily, Kscale;
 
 static PangoFontMap *fontmap;
 static PangoContext *measure_context;
@@ -337,6 +356,225 @@ set_font_options (PangoContext *context)
   cairo_font_options_destroy (fo);
 }
 
+/* Rich text.  */
+
+/* Emacs face weights and their Pango weights.  */
+static const struct
+{
+  const char *name;
+  PangoWeight weight;
+} weights[] = {
+  { "thin", PANGO_WEIGHT_THIN },
+  { "ultra-light", PANGO_WEIGHT_ULTRALIGHT },
+  { "extra-light", PANGO_WEIGHT_ULTRALIGHT },
+  { "light", PANGO_WEIGHT_LIGHT },
+  { "semi-light", PANGO_WEIGHT_SEMILIGHT },
+  { "demi-light", PANGO_WEIGHT_SEMILIGHT },
+  { "book", PANGO_WEIGHT_BOOK },
+  { "normal", PANGO_WEIGHT_NORMAL },
+  { "regular", PANGO_WEIGHT_NORMAL },
+  { "medium", PANGO_WEIGHT_MEDIUM },
+  { "semi-bold", PANGO_WEIGHT_SEMIBOLD },
+  { "demi-bold", PANGO_WEIGHT_SEMIBOLD },
+  { "demibold", PANGO_WEIGHT_SEMIBOLD },
+  { "bold", PANGO_WEIGHT_BOLD },
+  { "extra-bold", PANGO_WEIGHT_ULTRABOLD },
+  { "ultra-bold", PANGO_WEIGHT_ULTRABOLD },
+  { "heavy", PANGO_WEIGHT_HEAVY },
+  { "black", PANGO_WEIGHT_HEAVY },
+  { "ultra-heavy", PANGO_WEIGHT_ULTRAHEAVY },
+};
+
+/* The name of symbol V as a new string, or NULL with an error
+   pending.  The caller frees it.  */
+static char *
+symbol_name (emacs_env *env, emacs_value v)
+{
+  emacs_value name = env->funcall (env, Qsymbol_name, 1, &v);
+  if (pending (env))
+    return NULL;
+  return get_string (env, name);
+}
+
+/* Insert ATTR over bytes START to END of LIST.  */
+static void
+insert_attr (PangoAttrList *list, PangoAttribute *attr, guint start,
+             guint end)
+{
+  attr->start_index = start;
+  attr->end_index = end;
+  pango_attr_list_insert (list, attr);
+}
+
+/* Insert the colour ARGB as a foreground (or, with BACKGROUND, a
+   background) colour, with its alpha when it is not opaque.  */
+static void
+insert_colour (PangoAttrList *list, uint32_t argb, bool background,
+               guint start, guint end)
+{
+  guint16 r = ((argb >> 16) & 255) * 257, g = ((argb >> 8) & 255) * 257,
+    b = (argb & 255) * 257, a = ((argb >> 24) & 255) * 257;
+  insert_attr (list, (background ? pango_attr_background_new (r, g, b)
+                      : pango_attr_foreground_new (r, g, b)),
+               start, end);
+  if (a != 65535)
+    insert_attr (list, (background ? pango_attr_background_alpha_new (a)
+                        : pango_attr_foreground_alpha_new (a)),
+                 start, end);
+}
+
+/* Insert a line, an underline or a strike-through, from VALUE: t, or
+   an ARGB colour for the line.  */
+static bool
+insert_line (emacs_env *env, PangoAttrList *list, emacs_value value,
+             bool underline, guint start, guint end)
+{
+  insert_attr (list, (underline
+                      ? pango_attr_underline_new (PANGO_UNDERLINE_SINGLE)
+                      : pango_attr_strikethrough_new (TRUE)),
+               start, end);
+  if (env->eq (env, env->type_of (env, value), Qinteger))
+    {
+      uint32_t c;
+      if (!get_colour (env, value, &c, NULL))
+        return false;
+      guint16 r = ((c >> 16) & 255) * 257, g = ((c >> 8) & 255) * 257,
+        b = (c & 255) * 257;
+      insert_attr (list, (underline ? pango_attr_underline_color_new (r, g, b)
+                          : pango_attr_strikethrough_color_new (r, g, b)),
+                   start, end);
+    }
+  return !pending (env);
+}
+
+/* Insert the attributes of plist ATTRS over bytes START to END.  */
+static bool
+insert_attrs (emacs_env *env, PangoAttrList *list, emacs_value attrs,
+              guint start, guint end)
+{
+  emacs_value tail = attrs;
+  while (env->is_not_nil (env, tail))
+    {
+      emacs_value key = env->funcall (env, Qcar, 1, &tail);
+      if (pending (env))
+        return false;
+      tail = env->funcall (env, Qcdr, 1, &tail);
+      if (pending (env))
+        return false;
+      emacs_value value = env->funcall (env, Qcar, 1, &tail);
+      if (pending (env))
+        return false;
+      tail = env->funcall (env, Qcdr, 1, &tail);
+      if (pending (env))
+        return false;
+      if (!env->is_not_nil (env, value))
+        continue;
+      if (env->eq (env, key, Kcolour) || env->eq (env, key, Kbackground))
+        {
+          uint32_t c;
+          if (!get_colour (env, value, &c, NULL))
+            return false;
+          insert_colour (list, c, env->eq (env, key, Kbackground), start, end);
+        }
+      else if (env->eq (env, key, Kweight) || env->eq (env, key, Kslant))
+        {
+          char *name = symbol_name (env, value);
+          if (!name)
+            return false;
+          if (env->eq (env, key, Kweight))
+            {
+              for (size_t i = 0; i < G_N_ELEMENTS (weights); i++)
+                if (!strcmp (name, weights[i].name))
+                  {
+                    insert_attr (list, pango_attr_weight_new (weights[i].weight),
+                                 start, end);
+                    break;
+                  }
+            }
+          else
+            {
+              const char *s = name;
+              if (!strncmp (s, "reverse-", 8))
+                s += 8;
+              PangoStyle style = (!strcmp (s, "italic") ? PANGO_STYLE_ITALIC
+                                  : !strcmp (s, "oblique") ? PANGO_STYLE_OBLIQUE
+                                  : PANGO_STYLE_NORMAL);
+              insert_attr (list, pango_attr_style_new (style), start, end);
+            }
+          free (name);
+        }
+      else if (env->eq (env, key, Kunderline)
+               || env->eq (env, key, Kstrike_through))
+        {
+          if (!insert_line (env, list, value, env->eq (env, key, Kunderline),
+                            start, end))
+            return false;
+        }
+      else if (env->eq (env, key, Kfamily))
+        {
+          if (!env->eq (env, env->type_of (env, value), Qstring))
+            continue;
+          char *family = get_string (env, value);
+          if (!family)
+            return false;
+          insert_attr (list, pango_attr_family_new (family), start, end);
+          free (family);
+        }
+      else if (env->eq (env, key, Kscale))
+        {
+          double scale;
+          if (!get_number (env, value, &scale))
+            return false;
+          if (scale > 0)
+            insert_attr (list, pango_attr_scale_new (scale), start, end);
+        }
+    }
+  return true;
+}
+
+/* Give layout L the attributes of SPANS, a vector of [START END
+   ATTRS] over the characters of TEXT.  */
+static bool
+apply_spans (emacs_env *env, PangoLayout *l, const char *text,
+             emacs_value spans)
+{
+  ptrdiff_t n = env->vec_size (env, spans);
+  if (pending (env))
+    return false;
+  glong length = g_utf8_strlen (text, -1);
+  PangoAttrList *list = pango_attr_list_new ();
+  for (ptrdiff_t i = 0; i < n; i++)
+    {
+      emacs_value span = env->vec_get (env, spans, i);
+      if (pending (env))
+        break;
+      ptrdiff_t size = env->vec_size (env, span);
+      if (pending (env))
+        break;
+      if (size < 3)
+        {
+          fail (env, "A span is [START END ATTRS]");
+          break;
+        }
+      intmax_t from, to;
+      if (!get_int (env, env->vec_get (env, span, 0), &from)
+          || !get_int (env, env->vec_get (env, span, 1), &to))
+        break;
+      from = from < 0 ? 0 : from > length ? length : from;
+      to = to < from ? from : to > length ? length : to;
+      if (from == to)
+        continue;
+      guint start = g_utf8_offset_to_pointer (text, from) - text;
+      guint end = g_utf8_offset_to_pointer (text, to) - text;
+      if (!insert_attrs (env, list, env->vec_get (env, span, 2), start, end))
+        break;
+    }
+  if (!pending (env))
+    pango_layout_set_attributes (l, list);
+  pango_attr_list_unref (list);
+  return !pending (env);
+}
+
 static PangoLayout *
 make_layout (PangoContext *context, const char *font, const char *text,
              double width)
@@ -352,18 +590,19 @@ make_layout (PangoContext *context, const char *font, const char *text,
   return l;
 }
 
-/* The layout of TEXT FONT WIDTH, from the arguments of a measuring
-   call; *TEXTP gets the text, which the caller frees.  */
+/* The layout of TEXT FONT WIDTH, styled by SPANS unless SPANS is
+   NULL or nil; *TEXTP gets the text, which the caller frees.  */
 static PangoLayout *
-measure_layout (emacs_env *env, emacs_value *args, char **textp)
+measure_layout (emacs_env *env, emacs_value text_v, emacs_value font_v,
+                emacs_value width_v, emacs_value *spans, char **textp)
 {
   double width;
-  if (!get_number (env, args[2], &width))
+  if (!get_number (env, width_v, &width))
     return NULL;
-  char *text = get_string (env, args[0]);
+  char *text = get_string (env, text_v);
   if (!text)
     return NULL;
-  char *font = get_string (env, args[1]);
+  char *font = get_string (env, font_v);
   if (!font)
     {
       free (text);
@@ -371,8 +610,29 @@ measure_layout (emacs_env *env, emacs_value *args, char **textp)
     }
   PangoLayout *l = make_layout (measure_context, font, text, width);
   free (font);
+  if (spans && env->is_not_nil (env, *spans)
+      && !apply_spans (env, l, text, *spans))
+    {
+      g_object_unref (l);
+      free (text);
+      return NULL;
+    }
   *textp = text;
   return l;
+}
+
+/* [W H BASELINE LINES] of layout L.  */
+static emacs_value
+metrics (emacs_env *env, PangoLayout *l)
+{
+  int w, h;
+  pango_layout_get_pixel_size (l, &w, &h);
+  int base = PANGO_PIXELS (pango_layout_get_baseline (l));
+  int lines = pango_layout_get_line_count (l);
+  emacs_value v[4] = { env->make_integer (env, w), env->make_integer (env, h),
+                       env->make_integer (env, base),
+                       env->make_integer (env, lines) };
+  return make_vector (env, 4, v);
 }
 
 /* (a2ui-canvas-measure TEXT FONT WIDTH) => [W H BASELINE LINES] */
@@ -381,31 +641,43 @@ Fmeasure (emacs_env *env, ptrdiff_t n, emacs_value *args, void *data)
 {
   (void) n, (void) data;
   char *text;
-  PangoLayout *l = measure_layout (env, args, &text);
+  PangoLayout *l = measure_layout (env, args[0], args[1], args[2], NULL, &text);
   if (!l)
     return Qnil;
-  int w, h;
-  pango_layout_get_pixel_size (l, &w, &h);
-  int base = PANGO_PIXELS (pango_layout_get_baseline (l));
-  int lines = pango_layout_get_line_count (l);
+  emacs_value v = metrics (env, l);
   g_object_unref (l);
   free (text);
-  emacs_value v[4] = { env->make_integer (env, w), env->make_integer (env, h),
-                       env->make_integer (env, base),
-                       env->make_integer (env, lines) };
-  return make_vector (env, 4, v);
+  return v;
 }
 
-/* (a2ui-canvas-index-at TEXT FONT WIDTH X Y) => a character index */
+/* (a2ui-canvas-measure-rich TEXT SPANS FONT WIDTH) => [W H BASELINE LINES] */
+static emacs_value
+Fmeasure_rich (emacs_env *env, ptrdiff_t n, emacs_value *args, void *data)
+{
+  (void) n, (void) data;
+  char *text;
+  PangoLayout *l = measure_layout (env, args[0], args[2], args[3], &args[1],
+                                   &text);
+  if (!l)
+    return Qnil;
+  emacs_value v = metrics (env, l);
+  g_object_unref (l);
+  free (text);
+  return v;
+}
+
+/* (a2ui-canvas-index-at TEXT FONT WIDTH X Y &optional SPANS)
+   => a character index */
 static emacs_value
 Findex_at (emacs_env *env, ptrdiff_t n, emacs_value *args, void *data)
 {
-  (void) n, (void) data;
+  (void) data;
   double x, y;
   if (!get_number (env, args[3], &x) || !get_number (env, args[4], &y))
     return Qnil;
   char *text;
-  PangoLayout *l = measure_layout (env, args, &text);
+  PangoLayout *l = measure_layout (env, args[0], args[1], args[2],
+                                   n > 5 ? &args[5] : NULL, &text);
   if (!l)
     return Qnil;
   int index, trailing;
@@ -430,7 +702,7 @@ Fcaret (emacs_env *env, ptrdiff_t n, emacs_value *args, void *data)
   if (!get_int (env, args[3], &index))
     return Qnil;
   char *text;
-  PangoLayout *l = measure_layout (env, args, &text);
+  PangoLayout *l = measure_layout (env, args[0], args[1], args[2], NULL, &text);
   if (!l)
     return Qnil;
   glong length = g_utf8_strlen (text, -1);
@@ -564,13 +836,14 @@ build_path (emacs_env *env, cairo_t *cr, emacs_value cmds)
   return true;
 }
 
+/* Paint a text op, or with RICH a rich op.  */
 static bool
 paint_text (emacs_env *env, cairo_t *cr, PangoContext *context,
-            emacs_value op, ptrdiff_t size)
+            emacs_value op, ptrdiff_t size, bool rich)
 {
   double p[3];
   uint32_t colour;
-  if (size < 7)
+  if (size < (rich ? 8 : 7))
     {
       fail (env, "Too few fields in a draw op");
       return false;
@@ -588,6 +861,13 @@ paint_text (emacs_env *env, cairo_t *cr, PangoContext *context,
       return false;
     }
   PangoLayout *l = make_layout (context, font, text, p[2]);
+  if (rich && !apply_spans (env, l, text, env->vec_get (env, op, 7)))
+    {
+      g_object_unref (l);
+      free (font);
+      free (text);
+      return false;
+    }
   set_colour (cr, colour);
   cairo_move_to (cr, p[0], p[1]);
   pango_cairo_show_layout (cr, l);
@@ -654,7 +934,9 @@ paint_op (emacs_env *env, cairo_t *cr, PangoContext *context,
       return fill_stroke (env, cr, FIELD (2), FIELD (3), FIELD (4));
     }
   else if (env->eq (env, k, Qtext))
-    return paint_text (env, cr, context, op, size);
+    return paint_text (env, cr, context, op, size, false);
+  else if (env->eq (env, k, Qrich))
+    return paint_text (env, cr, context, op, size, true);
   else if (env->eq (env, k, Qclip) || env->eq (env, k, Qtranslate))
     {
       bool clip = env->eq (env, k, Qclip);
@@ -855,8 +1137,11 @@ emacs_module_init (struct emacs_runtime *runtime)
   Qerror = global (env, "error");
   Qlist = global (env, "list");
   Qvector = global (env, "vector");
+  Qcar = global (env, "car");
   Qcdr = global (env, "cdr");
   Qplist_get = global (env, "plist-get");
+  Qsymbol_name = global (env, "symbol-name");
+  Qstring = global (env, "string");
   Qdata_width = global (env, ":data-width");
   Qdata_height = global (env, ":data-height");
   Quser_ptr = global (env, "user-ptr");
@@ -866,6 +1151,7 @@ emacs_module_init (struct emacs_runtime *runtime)
   Qline = global (env, "line");
   Qpath = global (env, "path");
   Qtext = global (env, "text");
+  Qrich = global (env, "rich");
   Qclip = global (env, "clip");
   Qunclip = global (env, "unclip");
   Qtranslate = global (env, "translate");
@@ -874,6 +1160,14 @@ emacs_module_init (struct emacs_runtime *runtime)
   QL = global (env, "L");
   QC = global (env, "C");
   QZ = global (env, "Z");
+  Kcolour = global (env, ":colour");
+  Kbackground = global (env, ":background");
+  Kweight = global (env, ":weight");
+  Kslant = global (env, ":slant");
+  Kunderline = global (env, ":underline");
+  Kstrike_through = global (env, ":strike-through");
+  Kfamily = global (env, ":family");
+  Kscale = global (env, ":scale");
 
   fontmap = pango_cairo_font_map_get_default ();
   measure_context = pango_font_map_create_context (fontmap);
@@ -888,10 +1182,16 @@ emacs_module_init (struct emacs_runtime *runtime)
          "Return [W H BASELINE LINES] of TEXT in FONT, in logical pixels.\n"
          "FONT is a Pango font description string.  WIDTH is the width\n"
          "to wrap at, or 0 for no wrapping.\n\n(fn TEXT FONT WIDTH)");
-  defun (env, "a2ui-canvas-index-at", 5, 5, Findex_at,
+  defun (env, "a2ui-canvas-measure-rich", 4, 4, Fmeasure_rich,
+         "Return [W H BASELINE LINES] of TEXT styled by SPANS, in FONT.\n"
+         "SPANS is a vector of [START END ATTRS], as in a rich draw op.\n"
+         "FONT and WIDTH are as for `a2ui-canvas-measure'.\n\n"
+         "(fn TEXT SPANS FONT WIDTH)");
+  defun (env, "a2ui-canvas-index-at", 5, 6, Findex_at,
          "Return the character index of TEXT nearest to X, Y.\n"
-         "TEXT, FONT and WIDTH are as for `a2ui-canvas-measure'.\n\n"
-         "(fn TEXT FONT WIDTH X Y)");
+         "TEXT, FONT and WIDTH are as for `a2ui-canvas-measure'.  SPANS,\n"
+         "when non-nil, styles TEXT as in a rich draw op.\n\n"
+         "(fn TEXT FONT WIDTH X Y &optional SPANS)");
   defun (env, "a2ui-canvas-caret", 4, 4, Fcaret,
          "Return [X Y H] of a caret before character INDEX of TEXT.\n"
          "TEXT, FONT and WIDTH are as for `a2ui-canvas-measure'.\n\n"

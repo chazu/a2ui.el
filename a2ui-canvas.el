@@ -54,8 +54,11 @@
 ;;   `link' colour, and point stays on the line of its strip, so
 ;;   Emacs scrolls to it.
 ;; - RET and SPC press a Button or toggle a CheckBox, as a click does.
-;;   A click is hit-tested against the layout's boxes, at the pixel
-;;   that `posn-image' and `posn-object-x-y' give.
+;;   A control of another catalog, such as a Diff's Accept button or
+;;   a Section's heading, does what its :activate function does.  A
+;;   click is hit-tested against the layout's boxes, at the pixel
+;;   that `posn-image' and `posn-object-x-y' give.  A click on a link
+;;   in styled text, such as an Org link in OrgText, opens the link.
 ;; - The mode sets `track-mouse', and a mouse movement marks the
 ;;   interactive node under the mouse.  Only the strips of the old
 ;;   and the new mark are repainted.
@@ -81,7 +84,11 @@
 ;; - (a2ui-canvas-measure TEXT FONT WIDTH) => [W H BASELINE LINES].
 ;;   FONT is a Pango font description string, such as "Sans 13px".
 ;;   WIDTH 0 means no wrapping.
-;; - (a2ui-canvas-index-at TEXT FONT WIDTH X Y) => a character index.
+;; - (a2ui-canvas-measure-rich TEXT SPANS FONT WIDTH) => the same, for
+;;   TEXT styled by SPANS, a vector of [START END ATTRS] as in the
+;;   `rich' op.
+;; - (a2ui-canvas-index-at TEXT FONT WIDTH X Y &optional SPANS) => a
+;;   character index.  SPANS styles TEXT as in a `rich' op.
 ;; - (a2ui-canvas-caret TEXT FONT WIDTH INDEX) => [X Y H].
 ;; - (a2ui-canvas-paint TARGET W H SCALE OPS &optional CLIP) paints
 ;;   the draw list OPS, scaled by SCALE.  The ops are listed in the
@@ -131,7 +138,7 @@ them.  emacs-module.h is found as for the raster module: see
   :type '(repeat string)
   :group 'a2ui-canvas)
 
-(defconst a2ui-canvas--module-version 1
+(defconst a2ui-canvas--module-version 2
   "The interface version the native canvas module must report.
 It is A2UI_CANVAS_MODULE_VERSION in module/a2ui-canvas-module.c; a
 module built from another version is not used.")
@@ -151,7 +158,8 @@ module built from another version is not used.")
 (declare-function a2ui-canvas-module-version nil ())
 (declare-function a2ui-canvas-module-canvas-supported nil ())
 (declare-function a2ui-canvas-measure nil (text font width))
-(declare-function a2ui-canvas-index-at nil (text font width x y))
+(declare-function a2ui-canvas-measure-rich nil (text spans font width))
+(declare-function a2ui-canvas-index-at nil (text font width x y &optional spans))
 (declare-function a2ui-canvas-caret nil (text font width index))
 (declare-function a2ui-canvas-paint nil (target w h scale ops &optional clip))
 (declare-function a2ui-canvas-buffer nil (w h))
@@ -363,16 +371,8 @@ input method composes at point, or nil."
 
 (defun a2ui-canvas--colour (spec &optional frame)
   "Return colour SPEC as an opaque ARGB fixnum, or nil.
-SPEC is a colour name or a colour spec such as \"#rrggbb\".  It is
-parsed with `color-values-from-color-spec' first, which needs no
-frame, and with `color-values' on FRAME after that."
-  (when (and (stringp spec) (not (string-prefix-p "unspecified" spec)))
-    (when-let* ((rgb (or (color-values-from-color-spec spec)
-                         (ignore-errors (color-values spec frame)))))
-      (logior #xFF000000
-              (ash (ash (nth 0 rgb) -8) 16)
-              (ash (ash (nth 1 rgb) -8) 8)
-              (ash (nth 2 rgb) -8)))))
+See `a2ui-canvas-layout-colour', which does the work on FRAME."
+  (a2ui-canvas-layout-colour spec frame))
 
 (defun a2ui-canvas--face-colour (face attribute &optional frame)
   "Return the ARGB colour of FACE's ATTRIBUTE on FRAME, or nil.
@@ -490,8 +490,12 @@ click, so `a2ui-canvas-mode-map' binds the mouse events after it
 too.")
 
 (defun a2ui-canvas--help-echo (node)
-  "Return the tooltip of interactive NODE."
-  (let ((label (or (a2ui-canvas-layout--prop node :label) "")))
+  "Return the tooltip of interactive NODE.
+It is NODE's :help-echo, else its label or text, else its type."
+  (let ((label (or (a2ui-canvas-layout--prop node :help-echo)
+                   (a2ui-canvas-layout--prop node :label)
+                   (a2ui-canvas-layout--prop node :string)
+                   "")))
     (if (string-empty-p label)
         (a2ui-canvas-node-type node)
       label)))
@@ -660,11 +664,10 @@ fails keeps nil ops, and the next render paints it."
          (nodes (make-hash-table :test 'equal))
          strips)
     (when-let* ((root (plist-get layout :root)))
-      (let ((interactive (mapcar #'car (plist-get layout :interactive))))
-        (a2ui-canvas-layout-walk
-         root (lambda (node)
-                (when (member (a2ui-canvas-node-key node) interactive)
-                  (puthash (a2ui-canvas-node-key node) node nodes))))))
+      (a2ui-canvas-layout-walk
+       root (lambda (node)
+              (when (a2ui-canvas-layout-focus-type node)
+                (puthash (a2ui-canvas-node-key node) node nodes)))))
     (setf (a2ui-canvas-view-layout view) layout
           (a2ui-canvas-view-nodes view) nodes)
     (a2ui-canvas--field-update view)
@@ -897,35 +900,48 @@ its context resolved in NODE's scope."
     (a2ui-render-write surface path
                        (a2ui-bool (not (a2ui-true-p (a2ui-resolve-prop c "value" surface scope)))))))
 
+(defun a2ui-canvas--activatable-p (node)
+  "Return non-nil when RET, SPC and a click activate NODE.
+That is a Button, a CheckBox, or a part with an :activate function."
+  (or (a2ui-canvas-layout--prop node :activate)
+      (member (a2ui-canvas-node-type node) '("Button" "CheckBox"))))
+
 (defun a2ui-canvas--activate (view node)
   "Activate NODE of VIEW: press a Button, toggle a CheckBox.
-A longText TextField opens its edit buffer.  Any other TextField is
-edited in place."
-  (pcase (a2ui-canvas-node-type node)
-    ("Button" (a2ui-canvas--press view node))
-    ("CheckBox" (a2ui-canvas--toggle view node))
-    ("TextField" (if (a2ui-canvas-layout--prop node :long)
-                     (a2ui-canvas--edit-text view node)
-                   (a2ui-canvas--field-update view)
-                   (a2ui-canvas--paint-changed view)))
-    (type (user-error "A %s cannot be used on the canvas yet; %s shows the surface in vui"
-                      type (substitute-command-keys "\\[a2ui-surface-toggle-renderer]")))))
+A part with an :activate function, such as a control of the Emacs
+catalog, calls it, and VIEW renders again, for state the data model
+does not hold.  A longText TextField opens its edit buffer.  Any
+other TextField is edited in place."
+  (if-let* ((activate (a2ui-canvas-layout--prop node :activate)))
+      (progn (funcall activate)
+             (a2ui-canvas-schedule view))
+    (pcase (a2ui-canvas-node-type node)
+      ("Button" (a2ui-canvas--press view node))
+      ("CheckBox" (a2ui-canvas--toggle view node))
+      ("TextField" (if (a2ui-canvas-layout--prop node :long)
+                       (a2ui-canvas--edit-text view node)
+                     (a2ui-canvas--field-update view)
+                     (a2ui-canvas--paint-changed view)))
+      (type (user-error "A %s cannot be used on the canvas yet; %s shows the surface in vui"
+                        type (substitute-command-keys "\\[a2ui-surface-toggle-renderer]"))))))
 
 (defun a2ui-canvas-activate ()
   "Activate the focused component: press a Button, toggle a CheckBox.
-On a longText field, edit its value in a buffer of its own."
+A control of the Emacs catalog, such as a Section heading or a Diff
+hunk toggle, does what a click on it does.  On a longText field, edit
+its value in a buffer of its own."
   (interactive)
   (let ((view (a2ui-canvas--current-view)))
     (a2ui-canvas--activate view (or (a2ui-canvas-focused-node view)
                                     (user-error "Nothing has focus; TAB moves to a control")))))
 
 (defun a2ui-canvas-press ()
-  "Toggle the focused CheckBox or press the focused Button.
-When neither has focus, scroll as \\`SPC' does in `special-mode'."
+  "Toggle the focused CheckBox or press the focused Button or control.
+When none has focus, scroll as \\`SPC' does in `special-mode'."
   (interactive)
   (let* ((view (a2ui-canvas--current-view))
          (node (a2ui-canvas-focused-node view)))
-    (if (and node (member (a2ui-canvas-node-type node) '("Button" "CheckBox")))
+    (if (and node (a2ui-canvas--activatable-p node))
         (a2ui-canvas--activate view node)
       (call-interactively #'scroll-up-command))))
 
@@ -948,7 +964,9 @@ When neither has focus, scroll as \\`SPC' does in `special-mode'."
             (user-error "This field hides its text")
           (a2ui-render-string c "value" (a2ui-canvas--surface view)
                               (a2ui-canvas-node-scope node)))
-      (or (a2ui-canvas-layout--prop node :label) ""))))
+      (or (a2ui-canvas-layout--prop node :label)
+          (a2ui-canvas-layout--prop node :string)
+          ""))))
 
 (defun a2ui-canvas-copy ()
   "Copy the text of the focused component to the kill ring.
@@ -992,25 +1010,64 @@ box holds the pixel.  Nil means no interactive node is there."
           (setq hit key))))
     hit))
 
+(defun a2ui-canvas--span-at (spans index)
+  "Return the :link of the span of SPANS that holds character INDEX, or nil."
+  (cl-loop for span across spans
+           when (and (<= (aref span 0) index) (< index (aref span 1)))
+           thereis (plist-get (aref span 2) :link)))
+
+(defun a2ui-canvas-link-at (view x y)
+  "Return the link id of the text under surface pixel X Y of VIEW, or nil.
+The text is that of a node whose spans carry a :link.  The module's
+`a2ui-canvas-index-at' maps the pixel to a character index of the
+wrapped text, and the index gives the span.  The index is the caret
+place nearest the pixel, so the character before it counts too."
+  (when-let* ((root (plist-get (a2ui-canvas-view-layout view) :root)))
+    (catch 'found
+      (a2ui-canvas-layout-walk
+       root
+       (lambda (node)
+         (when-let* ((spans (a2ui-canvas-layout--prop node :spans))
+                     ((cl-some (lambda (span) (plist-get (aref span 2) :link)) spans)))
+           (pcase-let ((`[,bx ,by ,bw ,bh] (a2ui-canvas-node-box node)))
+             (when (and (<= bx x) (< x (+ bx bw)) (<= by y) (< y (+ by bh)))
+               (let ((index (a2ui-canvas-index-at (a2ui-canvas-layout--prop node :string)
+                                                  (a2ui-canvas-layout--prop node :font)
+                                                  bw (- x bx) (- y by) spans)))
+                 (throw 'found (or (a2ui-canvas--span-at spans index)
+                                   (a2ui-canvas--span-at spans (1- index))))))))))
+      nil)))
+
+(defun a2ui-canvas--follow-link (link)
+  "Open LINK, a URL from a link span, after asking, as vui's links do."
+  (condition-case err
+      (a2ui-open-url link)
+    (a2ui-error (message "%s" (error-message-string err)))))
+
 (defun a2ui-canvas-mouse-click (event)
   "Focus and activate the component under the click EVENT.
-A Button is pressed, a CheckBox toggled.  A click in a TextField
-puts its caret at the character under the mouse.  A click where no
-interactive component is does nothing."
+A Button is pressed, a CheckBox toggled, and a control of the Emacs
+catalog does what RET does on it.  A click in a TextField puts its
+caret at the character under the mouse.  A click on a link in styled
+text opens the link.  A click anywhere else does nothing."
   (interactive "e")
   (let ((window (posn-window (event-start event))))
     (when (and (windowp window) (window-live-p window))
       (select-window window)))
   (when-let* ((view (a2ui-canvas--event-view event))
               ((a2ui-canvas-view-layout view))
-              (xy (a2ui-canvas--event-xy view event))
-              (key (a2ui-canvas-hit view (car xy) (cdr xy)))
+              (xy (a2ui-canvas--event-xy view event)))
+    (if-let* ((key (a2ui-canvas-hit view (car xy) (cdr xy)))
               (node (gethash key (a2ui-canvas-view-nodes view))))
-    (a2ui-canvas-set-focus view key)
-    (cond ((member (a2ui-canvas-node-type node) '("Button" "CheckBox"))
-           (a2ui-canvas--activate view node))
-          ((equal key (a2ui-canvas-view-field-key view))
-           (a2ui-canvas--field-click view node (car xy) (cdr xy))))))
+        (progn
+          (a2ui-canvas-set-focus view key)
+          (cond ((a2ui-canvas--activatable-p node)
+                 (a2ui-canvas--activate view node))
+                ((equal key (a2ui-canvas-view-field-key view))
+                 (a2ui-canvas--field-click view node (car xy) (cdr xy)))))
+      (when-let* ((link (and (fboundp 'a2ui-canvas-index-at)
+                             (a2ui-canvas-link-at view (car xy) (cdr xy)))))
+        (a2ui-canvas--follow-link link)))))
 
 (defun a2ui-canvas-mouse-move (event)
   "Mark the interactive component under the mouse movement EVENT.

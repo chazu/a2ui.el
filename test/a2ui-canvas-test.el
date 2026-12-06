@@ -135,6 +135,84 @@ The buffer starts white."
     (should (= (a2ui-canvas-pixel target 1 1) a2ui-canvas-test--white))
     (should (= (a2ui-canvas-pixel target 99 39) a2ui-canvas-test--white))))
 
+(defun a2ui-canvas-test--find (target x0 y0 x1 y1 pred)
+  "Return non-nil when a pixel of TARGET in X0..X1, Y0..Y1 meets PRED.
+The ends are left out."
+  (cl-loop for y from y0 below y1
+           thereis (cl-loop for x from x0 below x1
+                            thereis (funcall pred (a2ui-canvas-pixel target x y)))))
+
+(defun a2ui-canvas-test--reddish-p (pixel)
+  "Return non-nil when PIXEL is mostly red."
+  (and (> (logand (ash pixel -16) 255) 160)
+       (< (logand (ash pixel -8) 255) 90)
+       (< (logand pixel 255) 90)))
+
+(defun a2ui-canvas-test--bluish-p (pixel)
+  "Return non-nil when PIXEL is mostly blue."
+  (and (< (logand (ash pixel -16) 255) 90)
+       (< (logand (ash pixel -8) 255) 90)
+       (> (logand pixel 255) 160)))
+
+(ert-deftest a2ui-canvas-paint-rich ()
+  ;; A rich op paints each span in its own colour and background.
+  (skip-unless (a2ui-canvas-test--module-p))
+  (let* ((font "Sans Bold 28px")
+         (text "MMMMMMMMMM")
+         (half (aref (a2ui-canvas-measure "MMMMM" font 0) 0))
+         (size (a2ui-canvas-measure text font 0))
+         (w (+ 8 (aref size 0))) (h (+ 8 (aref size 1)))
+         (target (a2ui-canvas-test--paint
+                  w h 1
+                  (vector `[rich 4 4 0 ,font ,a2ui-canvas-test--black ,text
+                                 [[0 5 (:colour ,a2ui-canvas-test--red :link "x")]
+                                  [5 10 (:background ,a2ui-canvas-test--blue
+                                         :underline t :weight bold :slant italic)]]]))))
+    ;; Red glyphs on the left half, none on the right.
+    (should (a2ui-canvas-test--find target 4 4 (+ 4 half) (- h 4) #'a2ui-canvas-test--reddish-p))
+    (should-not (a2ui-canvas-test--find target (+ 6 half) 4 (- w 4) (- h 4)
+                                        #'a2ui-canvas-test--reddish-p))
+    ;; A blue background behind the right half, none behind the left.
+    (should (a2ui-canvas-test--find target (+ 6 half) 4 (- w 4) (- h 4)
+                                    #'a2ui-canvas-test--bluish-p))
+    (should-not (a2ui-canvas-test--find target 4 4 (- (+ 4 half) 2) (- h 4)
+                                        #'a2ui-canvas-test--bluish-p))
+    ;; Malformed spans are errors, not crashes.
+    (should-error (a2ui-canvas-paint target w h 1 (vector `[rich 0 0 0 ,font 0 "ab" [[0]]])))
+    (should-error (a2ui-canvas-paint target w h 1 (vector `[rich 0 0 0 ,font 0 "ab"])))
+    ;; Indices past the text are clamped, and an empty span is ignored.
+    (should (eq t (a2ui-canvas-paint target w h 1
+                                     (vector `[rich 0 0 0 ,font 0 "ab" [[1 99 (:colour 0)]
+                                                                        [1 1 (:scale 2)]]]))))))
+
+(ert-deftest a2ui-canvas-measure-rich ()
+  (skip-unless (a2ui-canvas-test--module-p))
+  (let* ((font a2ui-canvas-test--font)
+         (text "Hello world")
+         (plain (a2ui-canvas-measure text font 0))
+         (big (a2ui-canvas-measure-rich text [[0 5 (:scale 2.0)]] font 0))
+         (styled (a2ui-canvas-measure-rich text [[0 11 (:colour 0 :underline t)]] font 0)))
+    ;; Spans that change no size measure as plain text, and no spans too.
+    (should (equal styled plain))
+    (should (equal (a2ui-canvas-measure-rich text [] font 0) plain))
+    ;; A larger span makes the text wider and taller.
+    (should (> (aref big 0) (aref plain 0)))
+    (should (> (aref big 1) (aref plain 1)))
+    ;; Wrapping works as for plain text.
+    (should (> (aref (a2ui-canvas-measure-rich text [[0 5 (:scale 2.0)]] font 40) 3) 1))))
+
+(ert-deftest a2ui-canvas-index-at-spans ()
+  ;; SPANS styles the text that a pixel is mapped into.
+  (skip-unless (a2ui-canvas-test--module-p))
+  (let* ((font a2ui-canvas-test--font)
+         (text "abcdefghij")
+         (x (aref (a2ui-canvas-measure "abc" font 0) 0))
+         (plain (a2ui-canvas-index-at text font 0 x 2))
+         (big (a2ui-canvas-index-at text font 0 x 2 [[0 3 (:scale 3.0)]])))
+    (should (= plain 3))
+    (should (< big plain))
+    (should (= (a2ui-canvas-index-at text font 0 x 2 nil) plain))))
+
 (ert-deftest a2ui-canvas-paint-errors ()
   (skip-unless (a2ui-canvas-test--module-p))
   (let ((target (a2ui-canvas-buffer 10 10)))
