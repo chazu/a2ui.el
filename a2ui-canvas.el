@@ -76,6 +76,21 @@
 ;;   editing commands there.  Each command writes the value to the
 ;;   data model, and the field is painted with a caret and the region.
 ;;
+;; Charts, Heatmaps and Diagrams (section 9 of the design):
+;;
+;; - The layout paints them with draw ops, so a chart whose data
+;;   changes repaints only the strips it covers.
+;; - When one has focus, the keys of its vui commands in `a2ui-emacs'
+;;   (n, p, the arrows, <home>, <end> and ?) move the focus between
+;;   its data, which has a ring in the `link' colour, and RET sends
+;;   its action for the focused datum.  A click sends it for the
+;;   datum under the mouse, found as vui finds it, with
+;;   `a2ui-chart-hit' or `a2ui-chart-heatmap-hit'.
+;; - A Diagram the module cannot paint, because it was built without
+;;   librsvg, is a native SVG image on a buffer line of its own,
+;;   between two strips.  A strip then ends at the image's top, and
+;;   the next starts at its bottom.
+;;
 ;; The module's source is module/a2ui-canvas-module.c.  Build it with
 ;; `make canvas-module' in a checkout, or with
 ;; M-x a2ui-canvas-module-compile, which needs a C compiler,
@@ -100,12 +115,18 @@
 ;; - (a2ui-canvas-paint TARGET W H SCALE OPS &optional CLIP) paints
 ;;   the draw list OPS, scaled by SCALE.  The ops are listed in the
 ;;   module's source.
-;; - (a2ui-canvas-image BYTES) decodes an image into a handle, or nil,
-;;   and (a2ui-canvas-image-size HANDLE) gives its (W . H).  PNG
-;;   always decodes; JPEG, GIF and WebP when the module was built
-;;   with gdk-pixbuf (see (a2ui-canvas-image-formats)).
-;; - (a2ui-canvas-buffer W H) makes a module-owned pixel buffer, a
-;;   target for tests and benchmarks on any Emacs.
+;; - (a2ui-canvas-image BYTES) decodes an image into a handle for an
+;;   `image' op, or returns nil.  PNG always decodes; JPEG, GIF and
+;;   WebP when the module was built with gdk-pixbuf (see
+;;   (a2ui-canvas-image-formats)).
+;; - (a2ui-canvas-buffer W H &optional PIXELS) makes a module-owned
+;;   pixel buffer, a target for tests and benchmarks on any Emacs, and
+;;   the handle of an `image' op.  PIXELS, ARGB fixnums, fill it.
+;; - (a2ui-canvas-svg STRING) parses an SVG document with librsvg and
+;;   returns the handle of an `svg' op.  It needs a module built with
+;;   librsvg: see (a2ui-canvas-module-svg-supported).
+;; - (a2ui-canvas-image-size HANDLE) => (W . H), for a handle of any
+;;   of these three kinds.
 ;; - (a2ui-canvas-write-png TARGET W H FILE) and
 ;;   (a2ui-canvas-pixel TARGET X Y) read a target back.
 ;;
@@ -124,6 +145,7 @@
 (require 'a2ui-raster)
 (require 'a2ui-canvas-layout)
 (require 'a2ui-vui)
+(require 'a2ui-emacs)
 
 (defgroup a2ui-canvas nil
   "The canvas renderer of A2UI surfaces."
@@ -157,6 +179,11 @@ module built from another version is not used.")
 (defconst a2ui-canvas--module-packages '("cairo" "pangocairo")
   "The pkg-config packages the canvas module is built against.")
 
+(defconst a2ui-canvas--module-svg-package "librsvg-2.0"
+  "The pkg-config package that lets the canvas module paint SVG.
+The module is built with it, and with -DA2UI_HAVE_RSVG, when
+pkg-config finds it.")
+
 (defconst a2ui-canvas--directory
   (and (or load-file-name buffer-file-name)
        (file-name-directory (or load-file-name buffer-file-name)))
@@ -173,11 +200,13 @@ module built from another version is not used.")
 (declare-function a2ui-canvas-index-at nil (text font width x y &optional spans))
 (declare-function a2ui-canvas-caret nil (text font width index))
 (declare-function a2ui-canvas-paint nil (target w h scale ops &optional clip))
-(declare-function a2ui-canvas-buffer nil (w h))
+(declare-function a2ui-canvas-buffer nil (w h &optional pixels))
+(declare-function a2ui-canvas-svg nil (string))
+(declare-function a2ui-canvas-image-size nil (handle))
+(declare-function a2ui-canvas-module-svg-supported nil ())
 (declare-function a2ui-canvas-write-png nil (target w h file))
 (declare-function a2ui-canvas-pixel nil (target x y))
 (declare-function a2ui-canvas-image nil (bytes))
-(declare-function a2ui-canvas-image-size nil (handle))
 (declare-function a2ui-canvas-image-formats nil ())
 
 (defun a2ui-canvas--directory ()
@@ -244,19 +273,24 @@ emacs-module.h with canvas support."
   "Return the C flags and libraries of Cairo and Pango, from pkg-config.
 When pkg-config also finds gdk-pixbuf, its flags and
 -DA2UI_HAVE_PIXBUF are added, and the module decodes more image
-formats than PNG."
+formats than PNG.  When pkg-config finds librsvg too, its flags and
+-DA2UI_HAVE_RSVG are added, so the module can paint SVG."
   (unless (executable-find "pkg-config")
     (user-error "The canvas module needs pkg-config; install it"))
   (let ((pixbuf (eql 0 (call-process "pkg-config" nil nil nil "--exists"
-                                     a2ui-canvas--module-pixbuf))))
+                                     a2ui-canvas--module-pixbuf)))
+        (svg (eql 0 (call-process "pkg-config" nil nil nil "--exists"
+                                  a2ui-canvas--module-svg-package))))
     (condition-case err
         (append
          (and pixbuf '("-DA2UI_HAVE_PIXBUF"))
+         (and svg (list "-DA2UI_HAVE_RSVG"))
          (split-string-and-unquote
           (mapconcat #'identity
                      (apply #'process-lines "pkg-config" "--cflags" "--libs"
                             (append a2ui-canvas--module-packages
-                                    (and pixbuf (list a2ui-canvas--module-pixbuf))))
+                                    (and pixbuf (list a2ui-canvas--module-pixbuf))
+                                    (and svg (list a2ui-canvas--module-svg-package))))
                      " ")))
       (error (user-error "Pkg-config found no Cairo or Pango development files: %s"
                          (error-message-string err))))))
@@ -268,8 +302,10 @@ formats than PNG."
 The C compiler is $CC, or else cc, gcc or clang.  It gets
 `a2ui-canvas-module-compile-flags', the directory of emacs-module.h
 \(see `a2ui-raster-module-include-directories'), and the flags of
-Cairo and Pango from pkg-config.  The module is written next to
-a2ui's Lisp files, named for `module-file-suffix', and loaded.  It
+Cairo and Pango from pkg-config, and those of librsvg when
+pkg-config finds it, so Diagrams paint on the canvas.  The module is
+written next to a2ui's Lisp files, named for `module-file-suffix',
+and loaded.  It
 paints canvas images on Emacs 32 and later, when built against
 Emacs 32's emacs-module.h.  On older Emacsen it loads, and only
 paints into its own buffers.  A module loaded already stays in use
@@ -374,7 +410,11 @@ the key of the field, or nil when no field is edited.  FIELD-MODEL
 is the value the field had in the data model when the hidden buffer
 last took it or wrote it.  FIELD-SCROLL is how many pixels the text
 is scrolled left so the caret shows, and FIELD-COMPOSING the text an
-input method composes at point, or nil."
+input method composes at point, or nil.
+
+A strip whose OPS are (native . X) is a line that shows a native
+image, SPEC, X pixels from the left, in place of canvas strips: see
+:slots in `a2ui-canvas-layout-surface'."
   session surface-id buffer width scale strips layout nodes
   focus hover modal timer theme fonts
   field field-key field-model (field-scroll 0) field-composing)
@@ -601,10 +641,14 @@ A surface without strips shows a waiting message."
         (insert (propertize "Waiting for agent…" 'face 'shadow))
       (dotimes (i count)
         (unless (= i 0) (insert "\n"))
-        (insert (propertize (a2ui-canvas--placeholder view i count)
-                            'display (car (aref strips i))
-                            'a2ui-canvas-strip i
-                            'rear-nonsticky t))))
+        (let ((strip (aref strips i)))
+          (when (and (a2ui-canvas--native-p strip) (> (cdr (nth 2 strip)) 0))
+            (insert (propertize " " 'display `(space :width (,(cdr (nth 2 strip))))
+                                'a2ui-canvas-strip i 'rear-nonsticky t)))
+          (insert (propertize (a2ui-canvas--placeholder view i count)
+                              'display (car strip)
+                              'a2ui-canvas-strip i
+                              'rear-nonsticky t)))))
     (goto-char (point-min))
     (forward-line (1- line))
     (pcase-dolist (`(,window . ,start) windows)
@@ -613,31 +657,78 @@ A surface without strips shows a waiting message."
                                                (point))
                         t))))
 
+(defun a2ui-canvas--native-p (strip)
+  "Return non-nil when STRIP is a line with a native image, not a canvas."
+  (eq (car-safe (nth 2 strip)) 'native))
+
+(defun a2ui-canvas--cuts (height slots)
+  "Return (Y0 H SLOT) for each line of a surface HEIGHT pixels high.
+SLOTS are the layout's :slots, (Y H SPEC X) by Y.  Each slot is a
+line of its own, and SLOT is it; the rest is cut into canvas strips
+of at most `a2ui-canvas-strip-height' pixels, whose SLOT is nil.  A
+slot that overlaps the one before it is left out."
+  (let ((step (max 1 a2ui-canvas-strip-height)) (y 0) (cuts nil))
+    (cl-flet ((fill-to (top)
+                (while (< y top)
+                  (let ((h (min step (- top y))))
+                    (push (list y h nil) cuts)
+                    (setq y (+ y h))))))
+      (dolist (slot slots)
+        (when (and (>= (car slot) y) (> (nth 1 slot) 0))
+          (fill-to (car slot))
+          (push (list y (nth 1 slot) slot) cuts)
+          (setq y (+ y (nth 1 slot)))))
+      (fill-to height))
+    (nreverse cuts)))
+
 (defun a2ui-canvas--strips (view width height scale)
   "Return the strips of VIEW's surface of WIDTH by HEIGHT at SCALE.
 VIEW's layout is the new one, but its width and scale are the old.
-A strip keeps its spec when the width, the scale, its own height and
-its :map stay the same.  Otherwise it gets a new spec, whose ops are
-nil, so that it is painted.  A new map needs a new spec, because the
-map is part of the key of Emacs's image cache."
+A strip keeps its spec when the width, the scale, its top, its own
+height and its :map stay the same.  Otherwise it gets a new spec,
+whose ops are nil, so that it is painted.  A new map needs a new
+spec, because the map is part of the key of Emacs's image cache.  A
+slot of the layout is a native line, (SPEC Y0 (native . X))."
   (let* ((old (a2ui-canvas-view-strips view))
          (same (and (eql width (a2ui-canvas-view-width view))
                     (eql scale (a2ui-canvas-view-scale view))))
-         (step (max 1 a2ui-canvas-strip-height))
-         (count (if (> height 0) (ceiling height step) 0))
-         (strips (make-vector count nil)))
-    (dotimes (i count)
-      (let* ((y0 (* i step))
-             (h (min step (- height y0)))
-             (map (a2ui-canvas--strip-map view y0 width h))
-             (strip (and same old (< i (length old)) (aref old i))))
-        (aset strips i
-              (if (and strip
-                       (eql (plist-get (cdar strip) :data-height) (ceiling (* h scale)))
-                       (equal (plist-get (cdar strip) :map) map))
-                  strip
-                (list (a2ui-canvas--spec width h scale map) y0 nil)))))
+         (cuts (if (> height 0)
+                   (a2ui-canvas--cuts height (plist-get (a2ui-canvas-view-layout view) :slots))
+                 nil))
+         (strips (make-vector (length cuts) nil)))
+    (cl-loop
+     for (y0 h slot) in cuts for i from 0
+     do (let ((strip (and same old (< i (length old)) (aref old i))))
+          (aset strips i
+                (if slot
+                    (let ((ops (cons 'native (nth 3 slot))))
+                      (if (and strip (eql (nth 1 strip) y0) (equal (car strip) (nth 2 slot))
+                               (equal (nth 2 strip) ops))
+                          strip
+                        (list (nth 2 slot) y0 ops)))
+                  (let ((map (a2ui-canvas--strip-map view y0 width h)))
+                    (if (and strip (not (a2ui-canvas--native-p strip))
+                             (eql (nth 1 strip) y0)
+                             (eql (plist-get (cdar strip) :data-height) (ceiling (* h scale)))
+                             (equal (plist-get (cdar strip) :map) map))
+                        strip
+                      (list (a2ui-canvas--spec width h scale map) y0 nil)))))))
     strips))
+
+(defun a2ui-canvas--strip-height (view index)
+  "Return the height of strip INDEX of VIEW, in logical pixels."
+  (let ((strips (a2ui-canvas-view-strips view)))
+    (- (if (< (1+ index) (length strips))
+           (nth 1 (aref strips (1+ index)))
+         (plist-get (a2ui-canvas-view-layout view) :height))
+       (nth 1 (aref strips index)))))
+
+(defun a2ui-canvas--strip-index (view y)
+  "Return the index of VIEW's strip that holds surface pixel row Y, or nil."
+  (let ((strips (a2ui-canvas-view-strips view)) (found nil))
+    (dotimes (i (length strips))
+      (when (<= (nth 1 (aref strips i)) y) (setq found i)))
+    found))
 
 ;;;;; Rendering
 
@@ -697,13 +788,15 @@ fails keeps nil ops, and the next render paints it."
                     (setf (a2ui-canvas-view-theme view) (a2ui-canvas-theme frame))))
          (fonts (or (a2ui-canvas-view-fonts view)
                     (setf (a2ui-canvas-view-fonts view) (a2ui-canvas--fonts frame))))
-         (layout (a2ui-canvas-layout-surface
-                  surface (a2ui-canvas--width view window)
-                  :measure a2ui-canvas-measure-function
-                  :theme theme :fonts fonts
-                  :local (lambda (key default) (a2ui-vui-local surface key default))
-                  :images (lambda (url) (a2ui-canvas--image-for surface url))
-                  :modal (a2ui-canvas--live-modal view surface)))
+         (layout (let ((a2ui-canvas-layout-redraw-function
+                        (lambda () (a2ui-canvas-schedule view))))
+                   (a2ui-canvas-layout-surface
+                    surface (a2ui-canvas--width view window)
+                    :measure a2ui-canvas-measure-function
+                    :theme theme :fonts fonts
+                    :local (lambda (key default) (a2ui-vui-local surface key default))
+                    :images (lambda (url) (a2ui-canvas--image-for surface url))
+                    :modal (a2ui-canvas--live-modal view surface))))
          (width (plist-get layout :width))
          (height (plist-get layout :height))
          (old (a2ui-canvas-view-strips view))
@@ -730,7 +823,8 @@ fails keeps nil ops, and the next render paints it."
       (when (and window (seq-some (lambda (s) (null (nth 2 s))) strips))
         (redisplay t)))
     (a2ui-canvas--paint-changed view)
-    (a2ui-canvas--follow-focus view)))
+    (a2ui-canvas--follow-focus view)
+    (a2ui-canvas--update-keymap view)))
 
 (defun a2ui-canvas--paint-changed (view)
   "Repaint the strips of VIEW whose ops changed since their last paint.
@@ -738,16 +832,18 @@ The ops are those of VIEW's last layout, then the hover mark and the
 focus ring.  The layout is not done again."
   (let* ((layout (a2ui-canvas-view-layout view))
          (width (a2ui-canvas-view-width view))
-         (height (plist-get layout :height))
          (scale (a2ui-canvas-view-scale view))
          (background (plist-get (a2ui-canvas-view-theme view) :background))
          (ops (vconcat (plist-get layout :ops) (a2ui-canvas--decorations view))))
-    (seq-doseq (strip (a2ui-canvas-view-strips view))
-      (let* ((y0 (nth 1 strip))
-             (h (min (max 1 a2ui-canvas-strip-height) (- height y0)))
-             (strip-ops (a2ui-canvas--strip-ops ops y0 width h background)))
-        (unless (equal strip-ops (nth 2 strip))
-          (a2ui-canvas--paint-strip strip strip-ops width h scale))))))
+    (let ((strips (a2ui-canvas-view-strips view)))
+      (dotimes (i (length strips))
+        (let ((strip (aref strips i)))
+          (unless (a2ui-canvas--native-p strip)
+            (let* ((y0 (nth 1 strip))
+                   (h (a2ui-canvas--strip-height view i))
+                   (strip-ops (a2ui-canvas--strip-ops ops y0 width h background)))
+              (unless (equal strip-ops (nth 2 strip))
+                (a2ui-canvas--paint-strip strip strip-ops width h scale)))))))))
 
 (defun a2ui-canvas-schedule (view)
   "Render VIEW once, on a zero-delay timer.
@@ -906,6 +1002,13 @@ the `link' colour."
                                 (plist-get a2ui-canvas-layout-default-theme :accent))
                             2))
               out)))
+    (when-let* ((node (a2ui-canvas-focused-node view))
+                ((a2ui-canvas-layout-chart-p node))
+                (index (a2ui-canvas--datum-focus view node))
+                (ring (a2ui-canvas-layout-datum-ring
+                       node index (or (plist-get theme :accent)
+                                      (plist-get a2ui-canvas-layout-default-theme :accent)))))
+      (push ring out))
     (nreverse out)))
 
 (defun a2ui-canvas--follow-focus (view &optional force)
@@ -916,7 +1019,7 @@ FORCE, point moves only when that line changed since the last time."
               (buffer (a2ui-canvas-view-buffer view))
               ((buffer-live-p buffer)))
     (with-current-buffer buffer
-      (let ((line (floor (max 0 (aref (nth 2 entry) 1)) (max 1 a2ui-canvas-strip-height))))
+      (let ((line (or (a2ui-canvas--strip-index view (max 0 (aref (nth 2 entry) 1))) 0)))
         (when (or force (not (eql line a2ui-canvas--focus-line)))
           (setq a2ui-canvas--focus-line line)
           (let ((pos (save-excursion (goto-char (point-min))
@@ -961,7 +1064,8 @@ it is no longer (see `a2ui-canvas-field-mode')."
     (setf (a2ui-canvas-view-focus view) key)
     (a2ui-canvas--field-update view)
     (a2ui-canvas--paint-changed view))
-  (a2ui-canvas--follow-focus view t))
+  (a2ui-canvas--follow-focus view t)
+  (a2ui-canvas--update-keymap view))
 
 (defun a2ui-canvas-focus-next (&optional n)
   "Move the focus to the Nth next interactive component.
@@ -1231,7 +1335,8 @@ does not hold.  Otherwise a Button is pressed, a link opened, a
 CheckBox toggled, a menu or a date picker asks for a value, an
 option is chosen, a Slider's buttons step it and its track asks for
 a value, and a tab is shown.  A longText TextField opens its edit
-buffer, and any other TextField is edited in place."
+buffer, and any other TextField is edited in place.  A Chart, Heatmap
+or Diagram runs its vui command for RET on its focused datum."
   (if-let* ((activate (a2ui-canvas-layout--prop node :activate)))
       (progn (funcall activate)
              (a2ui-canvas-schedule view))
@@ -1256,6 +1361,9 @@ buffer, and any other TextField is edited in place."
            (_ (a2ui-canvas--slider-read view node))))
         ("DateTimeInput" (a2ui-canvas--pick-date view node))
         ("Tabs" (when part (a2ui-canvas--select-tab view node (plist-get (nth 3 part) :index))))
+        ((or "Chart" "Heatmap" "Diagram")
+         (funcall (cdr (a2ui-canvas--node-commands view node)))
+         (a2ui-canvas--paint-changed view))
         (type (user-error "A %s cannot be used on the canvas yet; %s shows the surface in vui"
                           type (substitute-command-keys "\\[a2ui-surface-toggle-renderer]")))))))
 
@@ -1397,7 +1505,8 @@ The strip comes from `posn-image', and its top is added to
          (strip (and spec xy
                      (seq-find (lambda (s) (or (eq (car s) spec) (equal (car s) spec)))
                                (a2ui-canvas-view-strips view)))))
-    (and strip (cons (car xy) (+ (nth 1 strip) (cdr xy))))))
+    (and strip (cons (+ (car xy) (if (a2ui-canvas--native-p strip) (cdr (nth 2 strip)) 0))
+                     (+ (nth 1 strip) (cdr xy))))))
 
 (defun a2ui-canvas-hit (view x y)
   "Return the key of the interactive node of VIEW at surface pixel X Y.
@@ -1455,7 +1564,8 @@ While a Modal is open, only the text in its card counts."
   "Focus and activate the component under the click EVENT.
 The click does what RET does (see `a2ui-canvas--activate'), but a
 click on a Slider's track sets the value under it, and a click in a
-TextField puts its caret at the character under the mouse.  While a
+TextField puts its caret at the character under the mouse.  A click
+on a datum of a Chart, Heatmap or Diagram sends its action.  While a
 Modal is open, a click on the scrim around its card closes it.  A
 click on a link in styled text opens the link.  A click anywhere
 else does nothing."
@@ -1482,6 +1592,9 @@ else does nothing."
              (a2ui-canvas--field-click view node (car xy) (cdr xy))))
           (`("Slider" value)
            (a2ui-canvas--slider-set view node (a2ui-canvas-slider-value-at node (car xy))))
+          ((guard (a2ui-canvas-layout-chart-p node))
+           (when-let* ((index (a2ui-canvas-layout-datum-at node (car xy) (cdr xy))))
+             (a2ui-canvas--datum-act view node index)))
           (_ (when (a2ui-canvas--activatable-p node)
                (a2ui-canvas--activate view node key)))))
        (t
@@ -1501,6 +1614,110 @@ nothing happens while the mouse stays over the same component."
       (unless (equal key (a2ui-canvas-view-hover view))
         (setf (a2ui-canvas-view-hover view) key)
         (a2ui-canvas--paint-changed view)))))
+
+;;;;;; Charts, Heatmaps and Diagrams
+
+;; A chart-like node keeps the focus of its data where vui keeps it,
+;; in the surface's view state at its key plus "/focus", so the
+;; commands of `a2ui-emacs' work on it unchanged.  They move that
+;; focus, and the canvas repaints the strips of the ring that marks
+;; it.
+
+(defvar a2ui-canvas-mode-map)
+
+(defun a2ui-canvas--datum-key (node)
+  "Return the view state key of the focused datum of chart-like NODE."
+  (concat (a2ui-canvas-node-key node) "/focus"))
+
+(defun a2ui-canvas--datum-focus (view node)
+  "Return the index of the focused datum of chart-like NODE of VIEW, or nil."
+  (when-let* ((surface (a2ui-session-surface (a2ui-canvas-view-session view)
+                                             (a2ui-canvas-view-surface-id view))))
+    (let ((index (a2ui-vui-local surface (a2ui-canvas--datum-key node) nil)))
+      (and (integerp index) (< -1 index (a2ui-canvas-layout-datum-count node)) index))))
+
+(defun a2ui-canvas--node-commands (view node)
+  "Return (KEYMAP . RET-COMMAND) of chart-like NODE of VIEW.
+They are the commands vui gives the same component, from
+`a2ui-emacs--chart-commands', `a2ui-emacs--heatmap-commands' or
+`a2ui-emacs--diagram-commands'."
+  (let ((surface (a2ui-canvas--surface view))
+        (c (a2ui-canvas-node-component node))
+        (scope (a2ui-canvas-node-scope node))
+        (fkey (a2ui-canvas--datum-key node))
+        (scene (a2ui-canvas-layout--prop node :scene)))
+    (pcase (a2ui-canvas-node-type node)
+      ("Chart" (a2ui-emacs--chart-commands surface c scope fkey
+                                           (vconcat (plist-get scene :hotspots))))
+      ("Heatmap" (a2ui-emacs--heatmap-commands surface c scope fkey scene))
+      ("Diagram" (a2ui-emacs--diagram-commands surface c scope fkey
+                                               (a2ui-canvas-layout--prop node :spots))))))
+
+(defun a2ui-canvas--command-map (view keymap)
+  "Return the keys of KEYMAP, each running its command and then repainting VIEW.
+Mouse events are left out: the canvas hit-tests clicks itself."
+  (let ((map (make-sparse-keymap)))
+    (map-keymap
+     (lambda (event command)
+       (unless (or (keymapp command) (not (commandp command))
+                   (and (symbolp event) (string-match-p "mouse" (symbol-name event))))
+         (define-key map (vector event)
+                     (lambda ()
+                       (interactive)
+                       (call-interactively command)
+                       (a2ui-canvas--paint-changed view)))))
+     keymap)
+    map))
+
+(defun a2ui-canvas--update-keymap (view)
+  "Give VIEW's buffer the keys of its focused node.
+A focused Chart, Heatmap or Diagram adds its vui keys over
+`a2ui-canvas-mode-map'; anything else leaves that map alone."
+  (let* ((node (a2ui-canvas-focused-node view))
+         (buffer (a2ui-canvas-view-buffer view))
+         (commands (and (a2ui-canvas-layout-chart-p node)
+                        (a2ui-session-surface (a2ui-canvas-view-session view)
+                                              (a2ui-canvas-view-surface-id view))
+                        (a2ui-canvas--node-commands view node))))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (use-local-map (if commands
+                           (make-composed-keymap (a2ui-canvas--command-map view (car commands))
+                                                 a2ui-canvas-mode-map)
+                         a2ui-canvas-mode-map))))))
+
+(defun a2ui-canvas--datum-act (view node index)
+  "Focus datum INDEX of chart-like NODE of VIEW, show it, and send the action.
+That is what a click on the datum does in vui: the action's context
+has the Chart's datum, the Heatmap's cell or the Diagram's nodeId."
+  (let* ((surface (a2ui-canvas--surface view))
+         (c (a2ui-canvas-node-component node))
+         (scope (a2ui-canvas-node-scope node))
+         (scene (a2ui-canvas-layout--prop node :scene)))
+    (a2ui-vui-set-local surface (a2ui-canvas--datum-key node) index)
+    (pcase (a2ui-canvas-node-type node)
+      ("Chart"
+       (let ((spot (nth index (plist-get scene :hotspots))))
+         (message "%s" (a2ui-chart-hotspot-echo spot))
+         (a2ui-emacs--chart-act surface c scope spot)))
+      ("Heatmap"
+       (message "%s" (a2ui-chart-heatmap-cell-text scene index))
+       (a2ui-emacs--heatmap-act surface c scope scene index))
+      ("Diagram"
+       (let ((area (plist-get (aref (a2ui-canvas-layout--prop node :spots) index) :area)))
+         (message "%s" (plist-get area :title))
+         (a2ui-emacs--diagram-act surface c scope area))))
+    (a2ui-canvas--paint-changed view)))
+
+(defun a2ui-canvas-datum-at (view x y)
+  "Return (KEY . INDEX) of the datum of VIEW at surface pixel X Y, or nil.
+KEY is the Chart, Heatmap or Diagram there, and INDEX the datum's
+index in its hotspots, cells or node areas."
+  (when-let* ((key (a2ui-canvas-hit view x y))
+              (node (gethash key (a2ui-canvas-view-nodes view)))
+              ((a2ui-canvas-layout-chart-p node))
+              (index (a2ui-canvas-layout-datum-at node x y)))
+    (cons key index)))
 
 ;;;;;; Fields
 
