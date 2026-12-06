@@ -41,6 +41,7 @@
 (require 'vui)
 (require 'url-parse)
 (require 'a2ui-core)
+(require 'a2ui-render)
 
 (defcustom a2ui-vui-width 60
   "Width in characters of rules drawn by Card and Divider."
@@ -96,22 +97,6 @@ agent."
   :type 'boolean
   :group 'a2ui)
 
-(defface a2ui-heading-1 '((t :inherit (outline-1 bold) :height 1.3))
-  "Face for h1 Text." :group 'a2ui)
-(defface a2ui-heading-2 '((t :inherit (outline-2 bold) :height 1.2))
-  "Face for h2 Text." :group 'a2ui)
-(defface a2ui-heading-3 '((t :inherit (outline-3 bold) :height 1.1))
-  "Face for h3 Text." :group 'a2ui)
-(defface a2ui-heading-4 '((t :inherit (outline-4 bold)))
-  "Face for h4 Text." :group 'a2ui)
-(defface a2ui-heading-5 '((t :inherit (outline-5 bold)))
-  "Face for h5 Text." :group 'a2ui)
-(defface a2ui-caption '((t :inherit shadow))
-  "Face for caption Text." :group 'a2ui)
-(defface a2ui-code '((t :inherit (fixed-pitch font-lock-constant-face)))
-  "Face for inline code in Text." :group 'a2ui)
-(defface a2ui-link '((t :inherit link))
-  "Face for links in Text." :group 'a2ui)
 (defface a2ui-button-primary '((t :inherit (custom-button bold)))
   "Face for primary buttons." :group 'a2ui)
 (defface a2ui-button-inactive '((t :inherit shadow))
@@ -126,24 +111,6 @@ agent."
   "Face for Card and Divider rules." :group 'a2ui)
 (defface a2ui-placeholder '((t :inherit shadow :slant italic))
   "Face for components that have not arrived or cannot be shown." :group 'a2ui)
-
-(defface a2ui-tone-success '((t :inherit success))
-  "Face for text and gauges an agent marks as a success." :group 'a2ui)
-
-(defface a2ui-tone-warning '((t :inherit warning))
-  "Face for text and gauges an agent marks as a warning." :group 'a2ui)
-
-(defface a2ui-tone-error '((t :inherit error))
-  "Face for text and gauges an agent marks as an error." :group 'a2ui)
-
-(defface a2ui-tone-muted '((t :inherit shadow))
-  "Face for text and gauges an agent marks as muted." :group 'a2ui)
-
-(defun a2ui-vui-tone-face (tone)
-  "Return the face for TONE, a string from an agent, or nil."
-  (pcase tone
-    ("success" 'a2ui-tone-success) ("warning" 'a2ui-tone-warning)
-    ("error" 'a2ui-tone-error) ("muted" 'a2ui-tone-muted)))
 
 ;;;; Component registry
 
@@ -184,10 +151,6 @@ A catalog that extends another falls back to its renderers."
   "Return a dim placeholder vnode showing TEXT."
   (vui-text text :face 'a2ui-placeholder))
 
-(defun a2ui-vui-key (component scope)
-  "Return a reconciliation key for COMPONENT rendered in SCOPE."
-  (concat (gethash "id" component) "@" (or scope "")))
-
 (defun a2ui-vui-render (surface id &optional scope)
   "Return the vnode for component ID of SURFACE rendered in SCOPE.
 A component that has not arrived yet renders as a placeholder, as
@@ -200,9 +163,7 @@ renders as nil."
       (a2ui-report-validation-error surface (format "/components/%s" id)
                                     (format "Component %s contains itself" id))
       (a2ui-vui--placeholder (format "[cycle: %s]" id)))
-     ((and (not (eq (gethash "visible" c 'absent) 'absent))
-           (not (a2ui-true-p (a2ui-resolve-prop c "visible" surface scope))))
-      nil)
+     ((not (a2ui-render-visible-p c surface scope)) nil)
      (t
       (let ((type (gethash "component" c))
             (a2ui-vui--rendering (cons (cons id scope) a2ui-vui--rendering)))
@@ -217,19 +178,6 @@ renders as nil."
                                               (error-message-string err)))))
           (a2ui-vui--placeholder (format "[unsupported: %s]" type))))))))
 
-(defun a2ui-vui--template-scopes (surface template scope)
-  "Return the item paths of SURFACE's list that TEMPLATE binds to, in SCOPE."
-  (let* ((path (a2ui-pointer-resolve (gethash "path" template) scope))
-         (items (let ((a2ui--read-function nil)) (a2ui-get surface path)))
-         (base (string-remove-suffix "/" path)))
-    (a2ui-vui--record-shape path items)
-    (cond ((vectorp items)
-           (cl-loop for i below (length items) collect (format "%s/%d" base i)))
-          ((hash-table-p items)
-           (mapcar (lambda (k)
-                     (concat base "/" (string-replace "/" "~1" (string-replace "~" "~0" k))))
-                   (hash-table-keys items))))))
-
 (defun a2ui-vui-children (component surface scope &optional prop)
   "Return vnodes for ChildList PROP of COMPONENT on SURFACE in SCOPE.
 PROP defaults to `children'.
@@ -243,115 +191,7 @@ component once per item of the bound list, each in the item's scope."
                 ((hash-table-p children)
                  (let ((tid (gethash "componentId" children)))
                    (mapcar (lambda (item) (a2ui-vui-render surface tid item))
-                           (a2ui-vui--template-scopes surface children scope))))))))
-
-(defun a2ui-vui-child-ids (component surface scope)
-  "Return (ID . SCOPE) for each child COMPONENT renders on SURFACE in SCOPE."
-  (let ((children (gethash "children" component)))
-    (cond ((vectorp children)
-           (mapcar (lambda (id) (cons id scope)) children))
-          ((hash-table-p children)
-           (let ((tid (gethash "componentId" children)))
-             (mapcar (lambda (item) (cons tid item))
-                     (a2ui-vui--template-scopes surface children scope)))))))
-
-(defun a2ui-vui--string (component prop surface scope)
-  "Resolve PROP of COMPONENT to a display string."
-  (a2ui-stringify (a2ui-resolve-prop component prop surface scope)))
-
-;;;; Text and Markdown
-
-(defconst a2ui-vui--markdown-inline
-  '(("`\\([^`]+\\)`" . a2ui-code)
-    ("\\*\\*\\(.+?\\)\\*\\*" . bold)
-    ("__\\(.+?\\)__" . bold)
-    ("\\*\\([^*\n]+\\)\\*" . italic))
-  "Inline Markdown patterns and the face for group 1 of each.")
-
-(defun a2ui-vui-markdown (text &optional face)
-  "Render the simple Markdown in TEXT as a propertized string.
-Headings, bullets, emphasis, inline code and links are understood;
-everything else stays as it is.  FACE applies beneath the result."
-  (let ((lines
-         (mapcar
-          (lambda (line)
-            (cond
-             ((string-match "\\`\\(#\\{1,6\\}\\)[ \t]+\\(.*\\)\\'" line)
-              (let ((level (min 5 (length (match-string 1 line)))))
-                (propertize (match-string 2 line) 'face
-                            (or face (intern (format "a2ui-heading-%d" level))))))
-             ((string-match "\\`\\([ \t]*\\)[-*+][ \t]+\\(.*\\)\\'" line)
-              (concat (match-string 1 line) "• " (match-string 2 line)))
-             (t line)))
-          (split-string text "\n"))))
-    (let ((result (string-join lines "\n")))
-      (pcase-dolist (`(,re . ,f) a2ui-vui--markdown-inline)
-        (setq result
-              (replace-regexp-in-string
-               re (lambda (m)
-                    (let ((inner (match-string 1 m)))
-                      (add-face-text-property 0 (length inner) f t inner)
-                      inner))
-               result t t)))
-      (setq result
-            (replace-regexp-in-string
-             "\\[\\([^]]+\\)\\](\\([^)]+\\))"
-             (lambda (m)
-               (let ((label (match-string 1 m)))
-                 (add-face-text-property 0 (length label) 'a2ui-link t label)
-                 (propertize label 'help-echo (match-string 2 m))))
-             result t t))
-      (when face
-        (add-face-text-property 0 (length result) face t result))
-      result)))
-
-(defun a2ui-vui--plain (text)
-  "Strip common Markdown markers from TEXT."
-  (substring-no-properties (a2ui-vui-markdown text)))
-
-(defun a2ui-vui--variant-face (variant)
-  "Return the face for Text VARIANT, or nil for body text."
-  (pcase variant
-    ("h1" 'a2ui-heading-1) ("h2" 'a2ui-heading-2) ("h3" 'a2ui-heading-3)
-    ("h4" 'a2ui-heading-4) ("h5" 'a2ui-heading-5)
-    ("caption" 'a2ui-caption)))
-
-(defconst a2ui-vui-icons
-  '(("accountCircle" . "◉") ("add" . "+") ("arrowBack" . "←") ("arrowForward" . "→")
-    ("attachFile" . "⎘") ("calendarToday" . "▦") ("call" . "☎") ("camera" . "◎")
-    ("check" . "✓") ("close" . "✕") ("delete" . "⌫") ("download" . "↓")
-    ("edit" . "✎") ("event" . "▦") ("error" . "⊗") ("fastForward" . "⏩")
-    ("favorite" . "♥") ("favoriteOff" . "♡") ("folder" . "▤") ("help" . "?")
-    ("home" . "⌂") ("info" . "ℹ") ("locationOn" . "⌖") ("lock" . "🔒")
-    ("lockOpen" . "🔓") ("mail" . "✉") ("menu" . "≡") ("moreVert" . "⋮")
-    ("moreHoriz" . "⋯") ("notifications" . "🔔") ("notificationsOff" . "🔕")
-    ("pause" . "⏸") ("payment" . "$") ("person" . "☺") ("phone" . "☎")
-    ("photo" . "▣") ("play" . "▶") ("print" . "⎙") ("refresh" . "↻")
-    ("rewind" . "⏪") ("search" . "⌕") ("send" . "➤") ("settings" . "⚙")
-    ("share" . "⇪") ("shoppingCart" . "🛒") ("skipNext" . "⏭") ("skipPrevious" . "⏮")
-    ("star" . "★") ("starHalf" . "⯪") ("starOff" . "☆") ("stop" . "■")
-    ("upload" . "↑") ("visibility" . "◉") ("visibilityOff" . "○")
-    ("volumeDown" . "🔉") ("volumeMute" . "🔈") ("volumeOff" . "🔇") ("volumeUp" . "🔊")
-    ("warning" . "⚠"))
-  "Glyphs for the basic catalog's icon names.")
-
-(defun a2ui-vui--icon (component surface scope)
-  "Return the glyph string for Icon COMPONENT on SURFACE in SCOPE."
-  (let ((name (a2ui-resolve-prop component "name" surface scope)))
-    (cond ((stringp name) (or (cdr (assoc name a2ui-vui-icons)) (format "[%s]" name)))
-          (t "◆"))))
-
-(defun a2ui-vui-label (surface id scope)
-  "Return a plain label for component ID of SURFACE in SCOPE, for a Button."
-  (let ((c (and (stringp id) (a2ui-surface-component surface id))))
-    (pcase (and c (gethash "component" c))
-      ('nil "…")
-      ("Text" (a2ui-vui--plain (a2ui-vui--string c "text" surface scope)))
-      ("Icon" (a2ui-vui--icon c surface scope))
-      ((or "Row" "Column")
-       (mapconcat (pcase-lambda (`(,cid . ,cscope)) (a2ui-vui-label surface cid cscope))
-                  (a2ui-vui-child-ids c surface scope) " "))
-      (type (format "[%s]" type)))))
+                           (a2ui-render-template-scopes surface children scope))))))))
 
 (defun a2ui-vui--rule ()
   "Return a horizontal rule vnode that fits the current indentation."
@@ -363,50 +203,13 @@ everything else stays as it is.  FACE applies beneath the result."
   (when messages
     (vui-text (string-join messages "; ") :face 'a2ui-error)))
 
-;;;;; Touched inputs
-
-(defvar a2ui-vui--touched (make-hash-table :test 'eq :weakness 'key)
-  "Surface -> hash table of data paths the user has edited.
-The key `:all' means a submit was attempted, so every failing check
-is shown.")
-
-(defun a2ui-vui--touch (surface key)
-  "Record that the user touched KEY, a path or `:all', on SURFACE."
-  (puthash key t (or (gethash surface a2ui-vui--touched)
-                     (puthash surface (make-hash-table :test 'equal) a2ui-vui--touched))))
-
-(defun a2ui-vui--touched-p (surface path)
-  "Return non-nil when failures at PATH on SURFACE should be shown."
-  (when-let* ((table (gethash surface a2ui-vui--touched)))
-    (or (gethash :all table) (and path (gethash path table)))))
-
-(defvar a2ui-vui--writing nil
-  "The field edit being announced, or nil.
-A list (SURFACE PATH KEY FAILURES-FN VIEW); see `a2ui-vui--write'.")
-
 (defun a2ui-vui--write (surface path value &optional key failures-fn)
   "Store VALUE at PATH of SURFACE on behalf of the user.
 KEY and FAILURES-FN are given by a text field as the user types: its
 key, and a function returning the failures it shows now.  Views whose
 last render read nothing at PATH, besides that field showing what is
-already in it, are then not rendered again."
-  (when path
-    (a2ui-vui--touch surface path)
-    (let ((a2ui-vui--writing
-           (and key (list surface (a2ui-vui--canonical (a2ui-pointer-resolve path))
-                          key failures-fn vui--current-instance))))
-      (a2ui-set surface path value))))
-
-(defun a2ui-vui--shown-failures (c surface scope &optional failures-fn)
-  "Return the failing checks of input C to show on SURFACE in SCOPE.
-FAILURES-FN, called with no arguments, returns the failing checks;
-it defaults to C's `checks'.  An input's failures stay hidden until
-the user edits it or a submit is blocked, so a fresh form does not
-open covered in errors."
-  (when (a2ui-vui--touched-p surface (a2ui-binding-path c "value" scope))
-    (if failures-fn
-        (funcall failures-fn)
-      (a2ui-check-failures c surface scope))))
+already in it, are then not rendered again.  See `a2ui-render-write'."
+  (a2ui-render-write surface path value key failures-fn vui--current-instance))
 
 ;;;;; Render dependencies
 
@@ -433,10 +236,6 @@ open covered in errors."
 (defvar a2ui-vui--reader t
   "Who reads the data model now: t, or the key of a field reading its value.")
 
-(defun a2ui-vui--canonical (path)
-  "Return the absolute pointer PATH without empty segments."
-  (concat "/" (string-join (split-string path "/" t) "/")))
-
 (defun a2ui-vui--below-p (path ancestor)
   "Return non-nil when canonical PATH lies strictly under ANCESTOR."
   (and (not (equal path ancestor))
@@ -453,7 +252,7 @@ open covered in errors."
 
 (defun a2ui-vui--record-read (path)
   "Record that the render in progress read PATH."
-  (let ((path (a2ui-vui--canonical path))
+  (let ((path (a2ui-render-canonical-path path))
         (reads (a2ui-vui--deps-reads a2ui-vui--recording)))
     (unless (member a2ui-vui--reader (gethash path reads))
       (push a2ui-vui--reader (gethash path reads)))))
@@ -461,7 +260,7 @@ open covered in errors."
 (defun a2ui-vui--record-shape (path items)
   "Record that the render in progress templated over ITEMS at PATH."
   (when a2ui-vui--recording
-    (puthash (a2ui-vui--canonical path) (a2ui-vui--size items)
+    (puthash (a2ui-render-canonical-path path) (a2ui-vui--size items)
              (a2ui-vui--deps-shapes a2ui-vui--recording))))
 
 (defun a2ui-vui--record-failures (key failures)
@@ -478,6 +277,7 @@ one copy renders the view again, to update the other."
   (declare (indent 0) (debug t))
   `(let ((a2ui-vui--recording (a2ui-vui--deps-make))
          (a2ui--read-function #'a2ui-vui--record-read)
+         (a2ui-render-template-function #'a2ui-vui--record-shape)
          (a2ui-vui--reader t))
      (remhash vui--current-instance a2ui-vui--view-deps)
      (prog1 (progn ,@body)
@@ -485,7 +285,7 @@ one copy renders the view again, to update the other."
 
 (defun a2ui-vui--unaffected-p (view write)
   "Return non-nil when the field edit WRITE changes nothing VIEW shows.
-WRITE is a value of `a2ui-vui--writing'.  When in doubt, as when a
+WRITE is a value of `a2ui-render-writing'.  When in doubt, as when a
 check fails to run, return nil, so the view renders again."
   (ignore-errors (a2ui-vui--unaffected-p-1 view write)))
 
@@ -524,13 +324,13 @@ non-nil, applies to every line."
     (if (cdr lines) (apply #'vui-vstack lines) (car lines))))
 
 (a2ui-define-component basic "Text" (c surface scope)
-  (let ((variant (a2ui-vui--variant-face (gethash "variant" c)))
-        (tone (a2ui-vui-tone-face (a2ui-resolve-prop c "tone" surface scope))))
-    (a2ui-vui--lines (a2ui-vui-markdown (a2ui-vui--string c "text" surface scope)
+  (let ((variant (a2ui-render-variant-face (gethash "variant" c)))
+        (tone (a2ui-render-tone-face (a2ui-resolve-prop c "tone" surface scope))))
+    (a2ui-vui--lines (a2ui-render-markdown (a2ui-render-string c "text" surface scope)
                                         (if (and variant tone) (list tone variant) (or tone variant))))))
 
 (a2ui-define-component basic "Icon" (c surface scope)
-  (vui-text (a2ui-vui--icon c surface scope)))
+  (vui-text (a2ui-render-icon c surface scope)))
 
 (a2ui-define-component basic "Divider" (c _surface _scope)
   (if (equal (gethash "axis" c) "vertical")
@@ -546,33 +346,11 @@ vui composes a wrapped row with multi-line children as plain text,
 which keeps buttons working but drops widgets, so a Row holding any
 of these stacks instead.")
 
-(defun a2ui-vui--some-descendant (pred component surface scope)
-  "Return a component under COMPONENT satisfying PRED, or nil.
-SURFACE and SCOPE are where COMPONENT renders.  Each component is
-visited once in each scope it renders in."
-  (let ((seen (make-hash-table :test 'equal))
-        (stack (list (cons component scope))))
-    (catch 'found
-      (while stack
-        (pcase-let ((`(,c . ,sc) (pop stack)))
-          (dolist (ref (append (a2ui-vui-child-ids c surface sc)
-                               (mapcar (lambda (prop) (cons (gethash prop c) sc))
-                                       '("child" "trigger" "content"))
-                               (cl-loop for tab across (let ((tabs (gethash "tabs" c)))
-                                                         (if (vectorp tabs) tabs []))
-                                        when (hash-table-p tab)
-                                        collect (cons (gethash "child" tab) sc))))
-            (let ((child (and (stringp (car ref)) (a2ui-surface-component surface (car ref)))))
-              (when (and child (not (gethash ref seen)))
-                (puthash ref t seen)
-                (when (funcall pred child) (throw 'found child))
-                (push (cons child (cdr ref)) stack)))))))))
-
 (defun a2ui-vui--widget-free-p (component surface scope)
   "Return non-nil when nothing under COMPONENT renders an editable widget.
 SURFACE and SCOPE are where COMPONENT renders.  A longText field
 renders as text and an Edit button, so it counts as widget-free."
-  (not (a2ui-vui--some-descendant
+  (not (a2ui-render-some-descendant
         (lambda (c)
           (and (member (gethash "component" c) a2ui-vui--field-types)
                (not (equal (gethash "variant" c) "longText"))))
@@ -590,7 +368,7 @@ SCOPE is the item path the children render in."
               (let ((child (a2ui-surface-component surface id)))
                 (or (null child)
                     (member (gethash "component" child) a2ui-vui--single-line-types))))
-            (a2ui-vui-child-ids component surface scope)))
+            (a2ui-render-child-ids component surface scope)))
 
 (defun a2ui-vui--row (c surface scope)
   "Render Row-like C of SURFACE in SCOPE with its children side by side.
@@ -646,16 +424,6 @@ renderer, not to the data model the agent sees."
                            (a2ui-vui-render surface (gethash "child" c) scope)))
    (a2ui-vui--rule)))
 
-(defun a2ui-vui--modal-of (surface id)
-  "Return the Modal of SURFACE whose trigger is component ID, or nil."
-  (catch 'found
-    (maphash (lambda (_ c)
-               (when (and (equal (gethash "component" c) "Modal")
-                          (equal (gethash "trigger" c) id))
-                 (throw 'found c)))
-             (a2ui-surface-components surface))
-    nil))
-
 (defun a2ui-vui--modal-opener (surface modal scope)
   "Return a command opening MODAL of SURFACE, its content in SCOPE."
   (lambda ()
@@ -665,23 +433,20 @@ renderer, not to the data model the agent sees."
 (a2ui-define-component basic "Button" (c surface scope)
   (let* ((variant (gethash "variant" c))
          (failures (a2ui-check-failures c surface scope))
-         (modal (a2ui-vui--modal-of surface (gethash "id" c)))
+         (modal (a2ui-render-modal-of surface (gethash "id" c)))
          (open (and modal (a2ui-vui--modal-opener surface modal scope))))
-    (vui-button (a2ui-vui-label surface (gethash "child" c) scope)
-      :key (a2ui-vui-key c scope)
+    (vui-button (a2ui-render-label surface (gethash "child" c) scope)
+      :key (a2ui-render-key c scope)
       :face (cond ((and failures (not open)) 'a2ui-button-inactive)
                   ((equal variant "primary") 'a2ui-button-primary))
       :no-decoration (equal variant "borderless")
       :help-echo (and failures (not open) (string-join failures "\n"))
       :on-click (lambda ()
-                  ;; Checks are re-run: the data may have changed
-                  ;; since this render.  A Modal's trigger only opens
-                  ;; the modal; it sends nothing.
+                  ;; A Modal's trigger only opens the modal; it
+                  ;; sends nothing.
                   (if-let* (((not open))
-                            (now (a2ui-check-failures c surface scope)))
+                            (now (a2ui-render-submit-failures c surface scope)))
                       (progn
-                        ;; Reveal every input's failures, to show why.
-                        (a2ui-vui--touch surface :all)
                         (a2ui-vui-refresh surface)
                         (message "%s" (string-join now " ")))
                     (if open
@@ -690,14 +455,14 @@ renderer, not to the data model the agent sees."
 
 (a2ui-define-component basic "Tabs" (c surface scope)
   (let* ((tabs (cl-remove-if-not #'hash-table-p (append (gethash "tabs" c) nil)))
-         (key (a2ui-vui-key c scope))
+         (key (a2ui-render-key c scope))
          (selected (min (a2ui-vui-local surface key 0) (max 0 (1- (length tabs)))))
          (select (lambda (n) (a2ui-vui-set-local surface key (mod n (max 1 (length tabs))))))
          (titles (cl-loop for tab in tabs for i from 0
                           collect (let* ((i i)
                                          (prev (lambda () (interactive) (funcall select (1- i))))
                                          (next (lambda () (interactive) (funcall select (1+ i)))))
-                                    (vui-button (a2ui-vui--string tab "title" surface scope)
+                                    (vui-button (a2ui-render-string tab "title" surface scope)
                                       :key (format "%s/tab/%d" key i)
                                       :face (if (= i selected) 'a2ui-tab-selected 'a2ui-tab)
                                       :help-echo "RET shows this tab; left and right switch"
@@ -710,68 +475,22 @@ renderer, not to the data model the agent sees."
        (a2ui-vui--rule)
        (a2ui-vui-render surface (gethash "child" (nth selected tabs)) scope)))))
 
-(defun a2ui-vui--has-parent-p (surface id except)
-  "Return non-nil if a component of SURFACE other than EXCEPT shows ID."
-  (catch 'found
-    (maphash (lambda (_ c)
-               (unless (eq c except)
-                 (let ((children (gethash "children" c))
-                       (tabs (gethash "tabs" c)))
-                   (when (or (equal (gethash "child" c) id)
-                             (equal (gethash "content" c) id)
-                             (and (vectorp children) (seq-contains-p children id))
-                             (and (vectorp tabs)
-                                  (seq-some (lambda (tab) (and (hash-table-p tab) (equal (gethash "child" tab) id)))
-                                            tabs)))
-                     (throw 'found t)))))
-             (a2ui-surface-components surface))
-    nil))
-
 (a2ui-define-component basic "Modal" (c surface scope)
-  (let* ((trigger (gethash "trigger" c))
-         (tc (and (stringp trigger) (a2ui-surface-component surface trigger))))
-    (cond
-     ;; A trigger placed elsewhere opens the modal from there.
-     ((and tc (a2ui-vui--has-parent-p surface trigger c)) nil)
-     ;; A Button trigger opens the modal itself.
-     ((equal (and tc (gethash "component" tc)) "Button")
-      (a2ui-vui-render surface trigger scope))
-     ;; Anything else gets a button of its own beside it.
-     (t (vui-hstack :spacing 1
-                    (a2ui-vui-render surface trigger scope)
-                    (vui-button "Open" :key (concat (a2ui-vui-key c scope) "/open")
-                      :on-click (a2ui-vui--modal-opener surface c scope)))))))
-
-(defun a2ui-vui--text-field-failures (c surface scope)
-  "Return the failures TextField C on SURFACE shows in SCOPE."
-  (a2ui-vui--shown-failures
-   c surface scope
-   (lambda ()
-     (let ((regexp (gethash "validationRegexp" c)))
-       (append (a2ui-check-failures c surface scope)
-               (and (stringp regexp)
-                    (not (a2ui-vui--regexp-matches-p
-                          surface (gethash "id" c) regexp
-                          (a2ui-vui--string c "value" surface scope)))
-                    (list "Invalid format.")))))))
-
-(defun a2ui-vui--regexp-matches-p (surface id regexp value)
-  "Return non-nil when VALUE matches the JavaScript REGEXP.
-A pattern Emacs cannot run, such as one with lookahead, is reported
-to SURFACE's agent as an error in component ID, and passes."
-  (condition-case err
-      (string-match-p (a2ui-js-regex-to-emacs regexp) value)
-    (a2ui-error
-     (a2ui-report-validation-error surface (format "/components/%s/validationRegexp" id)
-                                   (error-message-string err))
-     t)))
+  (let ((trigger (gethash "trigger" c)))
+    (pcase (a2ui-render-modal-placement c surface)
+      ('elsewhere nil)
+      ('button (a2ui-vui-render surface trigger scope))
+      (_ (vui-hstack :spacing 1
+                     (a2ui-vui-render surface trigger scope)
+                     (vui-button "Open" :key (concat (a2ui-render-key c scope) "/open")
+                       :on-click (a2ui-vui--modal-opener surface c scope)))))))
 
 (a2ui-define-component basic "TextField" (c surface scope)
   (let* ((path (a2ui-binding-path c "value" scope))
-         (key (a2ui-vui-key c scope))
-         (failures-fn (lambda () (a2ui-vui--text-field-failures c surface scope)))
+         (key (a2ui-render-key c scope))
+         (failures-fn (lambda () (a2ui-render-text-field-failures c surface scope)))
          ;; Read as the field's own: typing in it changes neither
-         (value (let ((a2ui-vui--reader key)) (a2ui-vui--string c "value" surface scope)))
+         (value (let ((a2ui-vui--reader key)) (a2ui-render-string c "value" surface scope)))
          (failures (let ((a2ui-vui--reader key)) (funcall failures-fn))))
     (a2ui-vui--record-failures key failures)
     (vui-vstack
@@ -790,38 +509,32 @@ to SURFACE's agent as an error in component ID, and passes."
   (let ((path (a2ui-binding-path c "value" scope)))
     (a2ui-vui--input
      c surface scope
-     (vui-checkbox :key (a2ui-vui-key c scope)
+     (vui-checkbox :key (a2ui-render-key c scope)
                    :checked (a2ui-true-p (a2ui-resolve-prop c "value" surface scope))
-                   :label (a2ui-vui--string c "label" surface scope)
+                   :label (a2ui-render-string c "label" surface scope)
                    :on-change (lambda (v) (a2ui-vui--write surface path (a2ui-bool v)))))))
 
 (defun a2ui-vui--label-prefix (c surface scope)
   "Return a \"Label:\" text vnode for C on SURFACE in SCOPE, or nil."
-  (let ((label (a2ui-vui--string c "label" surface scope)))
-    (unless (string-empty-p label)
-      (vui-text (if (string-match-p "[:?]\\'" label) label (concat label ":"))))))
+  (when-let* ((text (a2ui-render-label-text c surface scope)))
+    (vui-text text)))
 
 (defun a2ui-vui--input (c surface scope control)
   "Return CONTROL for input C, with its failing checks shown beneath.
 SURFACE and SCOPE are where C's checks are evaluated."
-  (if-let* ((failures (a2ui-vui--failures (a2ui-vui--shown-failures c surface scope))))
+  (if-let* ((failures (a2ui-vui--failures (a2ui-render-shown-failures c surface scope))))
       (vui-vstack control failures)
     control))
 
-(defun a2ui-vui--selection (value)
-  "Return the selected option values in the StringList VALUE."
-  (cond ((vectorp value) (mapcar #'a2ui-stringify value))
-        ((stringp value) (list value))))
-
 (a2ui-define-component basic "ChoicePicker" (c surface scope)
   (let* ((path (a2ui-binding-path c "value" scope))
-         (selected (a2ui-vui--selection (a2ui-resolve-prop c "value" surface scope)))
+         (selected (a2ui-render-selection (a2ui-resolve-prop c "value" surface scope)))
          (options (cl-loop for o across (or (gethash "options" c) [])
                            when (hash-table-p o)
                            collect (cons (a2ui-stringify (gethash "value" o))
-                                         (a2ui-vui--string o "label" surface scope))))
-         (label (a2ui-vui--string c "label" surface scope))
-         (key (a2ui-vui-key c scope))
+                                         (a2ui-render-string o "label" surface scope))))
+         (label (a2ui-render-string c "label" surface scope))
+         (key (a2ui-render-key c scope))
          (write (lambda (values) (a2ui-vui--write surface path (vconcat values)))))
     (a2ui-vui--input
      c surface scope
@@ -854,18 +567,6 @@ SURFACE and SCOPE are where C's checks are evaluated."
                     :prompt (format "%s: " (if (string-empty-p label) "Choose" label))
                     :on-change (lambda (v) (funcall write (list v)))))))))
 
-(defun a2ui-vui--slider-step (lo hi value)
-  "Return a step for a slider from LO to HI at VALUE.
-Whole-number sliders spanning at least ten step by whole numbers,
-about a twentieth of the range; others by a twentieth."
-  (if (and (integerp lo) (integerp hi) (integerp value) (>= (- hi lo) 10))
-      (max 1 (/ (- hi lo) 20))
-    (/ (- hi lo) 20.0)))
-
-(defun a2ui-vui--tidy-number (n)
-  "Return N with floating-point noise such as 0.30000000000000004 removed."
-  (if (floatp n) (/ (fround (* n 1e10)) 1e10) n))
-
 (defun a2ui-vui--gauge (value lo hi)
   "Return a bar showing where VALUE lies between LO and HI."
   (let* ((width 20)
@@ -879,10 +580,10 @@ about a twentieth of the range; others by a twentieth."
          (lo (or (a2ui-number (gethash "min" c)) 0))
          (hi (or (a2ui-number (gethash "max" c)) 100))
          (value (or (a2ui-number (a2ui-resolve-prop c "value" surface scope)) lo))
-         (step (a2ui-vui--slider-step lo hi value))
-         (key (a2ui-vui-key c scope))
+         (step (a2ui-render-slider-step lo hi value))
+         (key (a2ui-render-key c scope))
          (set (lambda (v) (a2ui-vui--write surface path
-                                            (a2ui-vui--tidy-number (min hi (max lo v))))))
+                                            (a2ui-render-tidy-number (min hi (max lo v))))))
          (down (lambda () (interactive) (funcall set (- value step))))
          (up (lambda () (interactive) (funcall set (+ value step)))))
     (a2ui-vui--input
@@ -900,62 +601,26 @@ about a twentieth of the range; others by a twentieth."
       (vui-text (a2ui-vui--gauge value lo hi) :face 'a2ui-rule)
       (vui-text (format "%s–%s" lo hi) :face 'shadow)))))
 
-(defun a2ui-vui--datetime-kind (c)
-  "Return `date', `time' or `datetime' for DateTimeInput C."
-  (let ((date (a2ui-true-p (gethash "enableDate" c)))
-        (time (a2ui-true-p (gethash "enableTime" c))))
-    (cond ((and date time) 'datetime) (time 'time) (t 'date))))
-
-(defun a2ui-vui--parse-datetime (value)
-  "Return the time in ISO 8601 VALUE, or nil if it does not parse."
-  (ignore-errors
-    (let ((decoded (if (string-match-p "\\`[0-9]\\{2\\}:" value)
-                       (iso8601-parse-time value)
-                     (iso8601-parse value)))
-          (now (decode-time)))
-      (dolist (slot '(0 1 2))
-        (unless (nth slot decoded) (setf (nth slot decoded) 0)))
-      (dolist (slot '(3 4 5))
-        (unless (nth slot decoded) (setf (nth slot decoded) (nth slot now))))
-      (encode-time decoded))))
-
-(defconst a2ui-vui--datetime-formats
-  '((date "%Y-%m-%d" "%a %b %-d, %Y")
-    (time "%H:%M:%S" "%H:%M")
-    (datetime "%Y-%m-%dT%H:%M:%S" "%a %b %-d, %Y %H:%M"))
-  "Per kind: the ISO 8601 format written, then the format displayed.")
-
-(declare-function org-read-date "org"
-                  (&optional with-time to-time from-string prompt default-time
-                             default-input inactive))
-
-(defun a2ui-vui-read-datetime (prompt kind default)
-  "Read a date and/or time with PROMPT and return its ISO 8601 string.
-KIND is `date', `time' or `datetime'; DEFAULT is a time or nil."
-  (require 'org)
-  (let ((time (org-read-date (not (eq kind 'date)) t nil prompt default)))
-    (format-time-string (nth 1 (assq kind a2ui-vui--datetime-formats)) time)))
-
 (a2ui-define-component basic "DateTimeInput" (c surface scope)
   (let* ((path (a2ui-binding-path c "value" scope))
-         (kind (a2ui-vui--datetime-kind c))
-         (value (a2ui-vui--string c "value" surface scope))
-         (time (and (not (string-empty-p value)) (a2ui-vui--parse-datetime value)))
+         (kind (a2ui-render-datetime-kind c))
+         (value (a2ui-render-string c "value" surface scope))
+         (time (and (not (string-empty-p value)) (a2ui-render-parse-datetime value)))
          (lo (a2ui-stringify (a2ui-resolve-prop c "min" surface scope)))
          (hi (a2ui-stringify (a2ui-resolve-prop c "max" surface scope)))
-         (label (a2ui-vui--string c "label" surface scope)))
+         (label (a2ui-render-string c "label" surface scope)))
     (a2ui-vui--input
      c surface scope
      (vui-hstack
       (a2ui-vui--label-prefix c surface scope)
       (vui-button (cond (time (format-time-string
-                               (nth 2 (assq kind a2ui-vui--datetime-formats)) time))
+                               (nth 2 (assq kind a2ui-render-datetime-formats)) time))
                         ((string-empty-p value) "Pick…")
                         (t value))
-        :key (a2ui-vui-key c scope)
+        :key (a2ui-render-key c scope)
         :on-click
         (lambda ()
-          (let ((iso (a2ui-vui-read-datetime
+          (let ((iso (a2ui-render-read-datetime
                       (format "%s: " (if (string-empty-p label) "Date" label)) kind time)))
             ;; ISO 8601 strings of one kind sort as their times do.
             (cond ((and (not (string-empty-p lo)) (string< iso lo))
@@ -982,12 +647,12 @@ KEY is its reconciliation key."
 (defun a2ui-vui--media (c surface scope glyph kind)
   "Render media component C of SURFACE in SCOPE as a link.
 GLYPH marks the link, labelled KIND when C has no description."
-  (let ((url (a2ui-vui--string c "url" surface scope))
-        (description (a2ui-vui--string c "description" surface scope)))
+  (let ((url (a2ui-render-string c "url" surface scope))
+        (description (a2ui-render-string c "description" surface scope)))
     (if (string-empty-p url)
         (a2ui-vui--placeholder (format "[%s]" kind))
       (a2ui-vui--link (format "%s %s" glyph (if (string-empty-p description) kind description))
-                      url (a2ui-vui-key c scope)))))
+                      url (a2ui-render-key c scope)))))
 
 ;;;;; Images
 
@@ -1063,11 +728,11 @@ LABEL describes it, for `help-echo' and where images cannot show."
       ;; Distinct text per image, so vui redraws when the image changes.
       (vui-text (propertize (format "[%s %s]" label (sxhash-equal data))
                             'display image 'help-echo label)
-        :key (a2ui-vui-key c scope)))))
+        :key (a2ui-render-key c scope)))))
 
 (a2ui-define-component basic "Image" (c surface scope)
-  (let* ((url (a2ui-vui--string c "url" surface scope))
-         (description (a2ui-vui--string c "description" surface scope))
+  (let* ((url (a2ui-render-string c "url" surface scope))
+         (description (a2ui-render-string c "description" surface scope))
          (label (if (string-empty-p description) "Image" description))
          (inline (and a2ui-vui-inline-images (not (string-empty-p url)) (display-images-p)))
          (web (string-match-p "\\`https?://" url))
@@ -1083,7 +748,7 @@ LABEL describes it, for `help-echo' and where images cannot show."
      (t (vui-hstack :spacing 1
                     (funcall link)
                     (vui-button "show"
-                      :key (concat (a2ui-vui-key c scope) "/show")
+                      :key (concat (a2ui-render-key c scope) "/show")
                       :help-echo (format "Fetch and show %s" url)
                       :on-click (lambda ()
                                   (when (y-or-n-p (format "Agent wants to show the image at %s; fetch it? " url))
@@ -1145,7 +810,7 @@ COMMIT is called with the new text on \\[a2ui-edit-commit]."
 (defun a2ui-vui--long-text (c surface scope path value)
   "Render longText field C of SURFACE at PATH: VALUE and an Edit button.
 SCOPE is the item path C renders in."
-  (let ((label (a2ui-vui--string c "label" surface scope)))
+  (let ((label (a2ui-render-string c "label" surface scope)))
     (vui-vstack
      (a2ui-vui--label-prefix c surface scope)
      (vui-vstack :indent 2
@@ -1153,7 +818,7 @@ SCOPE is the item path C renders in."
                      (vui-text "(empty)" :face 'shadow)
                    (a2ui-vui--lines value))
                  (vui-button "Edit"
-                   :key (a2ui-vui-key c scope)
+                   :key (a2ui-render-key c scope)
                    :on-click (lambda ()
                                (a2ui-vui-edit-text
                                 (if (string-empty-p label) (gethash "id" c) label)
@@ -1180,7 +845,7 @@ SCOPE is the item path C renders in."
 
 (defun a2ui-vui--bump-extra (session surface-id &optional write)
   "Re-render the modals and inline views of SURFACE-ID in SESSION.
-WRITE is the edit being announced, as in `a2ui-vui--writing'.
+WRITE is the edit being announced, as in `a2ui-render-writing'.
 Return non-nil if there were any."
   (let (found)
     (dolist (view (gethash session a2ui-vui--extra-views))
@@ -1191,13 +856,13 @@ Return non-nil if there were any."
 
 (defun a2ui-vui--change (session surface-id)
   "Return the write being announced about SURFACE-ID of SESSION, or nil.
-A field edit is `a2ui-vui--writing'.  A write the core confines to
+A field edit is `a2ui-render-writing'.  A write the core confines to
 `a2ui-change-path', such as the AG-UI state mirror, is described the
 same way, with no field: views showing nothing under it are left."
-  (or a2ui-vui--writing
+  (or a2ui-render-writing
       (when-let* ((path a2ui-change-path)
                   (surface (a2ui-session-surface session surface-id)))
-        (list surface (a2ui-vui--canonical path) nil nil nil))))
+        (list surface (a2ui-render-canonical-path path) nil nil nil))))
 
 (defun a2ui-vui--on-change (session surface-id)
   "Re-render the views of SURFACE-ID in SESSION, showing new surfaces.
@@ -1228,7 +893,7 @@ An existing `on-change-fn' keeps being called."
 
 (defun a2ui-vui--bumper ()
   "Return a function that renders the view being mounted again.
-Given a field edit (see `a2ui-vui--writing'), the function does
+Given a field edit (see `a2ui-render-writing'), the function does
 nothing when the edit changes nothing the view shows."
   (let ((view vui--current-instance)
         (bump (vui-with-async-context (vui-set-state :tick #'1+))))
@@ -1502,6 +1167,18 @@ it.  Return the buffer."
         (a2ui-surface-mode 1)))
     (display-buffer buffer a2ui-vui-display-action)
     buffer))
+
+;;;; Obsolete names
+
+;; These helpers moved to `a2ui-render', which any renderer can use.
+(define-obsolete-function-alias 'a2ui-vui-key #'a2ui-render-key "0.5.0")
+(define-obsolete-function-alias 'a2ui-vui-child-ids #'a2ui-render-child-ids "0.5.0")
+(define-obsolete-function-alias 'a2ui-vui-label #'a2ui-render-label "0.5.0")
+(define-obsolete-function-alias 'a2ui-vui-markdown #'a2ui-render-markdown "0.5.0")
+(define-obsolete-function-alias 'a2ui-vui-tone-face #'a2ui-render-tone-face "0.5.0")
+(define-obsolete-function-alias 'a2ui-vui-read-datetime #'a2ui-render-read-datetime "0.5.0")
+(define-obsolete-function-alias 'a2ui-vui--string #'a2ui-render-string "0.5.0")
+(define-obsolete-variable-alias 'a2ui-vui-icons 'a2ui-render-icons "0.5.0")
 
 (provide 'a2ui-vui)
 ;;; a2ui-vui.el ends here

@@ -222,12 +222,12 @@ least and greatest of the numbers."
 
 (defun a2ui-emacs--tone (c surface scope)
   "Return the face for C's tone on SURFACE in SCOPE, or nil."
-  (a2ui-vui-tone-face (a2ui-resolve-prop c "tone" surface scope)))
+  (a2ui-render-tone-face (a2ui-resolve-prop c "tone" surface scope)))
 
 (defun a2ui-emacs--gauge-line (c surface scope gauge default)
   "Return C's label, GAUGE, then its text or DEFAULT, on one line.
 SURFACE and SCOPE are where C's props resolve."
-  (let ((text (a2ui-vui--string c "text" surface scope)))
+  (let ((text (a2ui-render-string c "text" surface scope)))
     (vui-hstack
      (a2ui-vui--label-prefix c surface scope)
      (vui-text gauge)
@@ -237,7 +237,7 @@ SURFACE and SCOPE are where C's props resolve."
 
 (a2ui-define-component emacs "Section" (c surface scope)
   (let* ((path (a2ui-binding-path c "collapsed" scope))
-         (key (a2ui-vui-key c scope))
+         (key (a2ui-render-key c scope))
          (collapsed (if path
                         (a2ui-true-p (a2ui-get surface path))
                       (a2ui-vui-local surface key
@@ -248,7 +248,7 @@ SURFACE and SCOPE are where C's props resolve."
                        (a2ui-vui--write surface path (a2ui-bool (not collapsed)))
                      (a2ui-vui-set-local surface key (not collapsed))))))
     (vui-vstack
-     (vui-button (concat (if collapsed "▸ " "▾ ") (a2ui-vui--string c "title" surface scope))
+     (vui-button (concat (if collapsed "▸ " "▾ ") (a2ui-render-string c "title" surface scope))
        :key key
        :no-decoration t
        :face 'a2ui-emacs-section-heading
@@ -283,13 +283,13 @@ a literal rather than bound."
                (selection (and sel-path (a2ui-get surface sel-path)))
                (selected (if (vectorp selection) (append selection nil) (and selection (list selection))))
                (action (gethash "rowAction" c))
-               (key (a2ui-vui-key c scope)))
+               (key (a2ui-render-key c scope)))
     (vui-table
      :key key
      :columns (append
                (unless (equal mode "none") (list (list :header "" :width 3)))
                (mapcar (lambda (col)
-                         (list :header (a2ui-vui--string col "label" surface scope)
+                         (list :header (a2ui-render-string col "label" surface scope)
                                :align (pcase (gethash "align" col)
                                         ("right" :right) ("center" :center) (_ :left))))
                        columns))
@@ -335,7 +335,7 @@ a literal rather than bound."
   "Return the face of ROW's cell in COLUMN, from the column's toneKey."
   (let ((field (gethash "toneKey" column)))
     (and (stringp field) (hash-table-p row)
-         (a2ui-vui-tone-face (gethash field row)))))
+         (a2ui-render-tone-face (gethash field row)))))
 
 (defun a2ui-emacs--cell (column row face &optional surface key)
   "Return the text of ROW's cell in COLUMN, in FACE.
@@ -452,7 +452,7 @@ Return nil when C has no selection; unset means all COUNT hunks."
   "Return the buttons of Diff C on SURFACE in SCOPE, or nil.
 PATH, the file's absolute name, offers Ediff.  HUNKS is (SELECTED
 . COUNT) when the user picks hunks."
-  (let* ((key (a2ui-vui-key c scope))
+  (let* ((key (a2ui-render-key c scope))
          (buttons
           (delq nil
                 (list (when (gethash "acceptAction" c)
@@ -485,7 +485,7 @@ are dimmed.  Return (VNODES . HUNKS), HUNKS as for
          (selected (a2ui-emacs--diff-selection c surface scope count)))
     (if (or (not (a2ui-binding-path c "selection" scope)) (zerop count))
         (cons (mapcar #'vui-text lines) nil)
-      (let* ((key (a2ui-vui-key c scope))
+      (let* ((key (a2ui-render-key c scope))
              (path (a2ui-binding-path c "selection" scope))
              (out (reverse (mapcar #'vui-text (seq-take lines (length (car parsed))))))
              (rest (nthcdr (length (car parsed)) lines)))
@@ -517,11 +517,11 @@ are dimmed.  Return (VNODES . HUNKS), HUNKS as for
         (cons (nreverse out) (cons (length selected) count))))))
 
 (a2ui-define-component emacs "Diff" (c surface scope)
-  (let* ((file (a2ui-vui--string c "file" surface scope))
+  (let* ((file (a2ui-render-string c "file" surface scope))
          (edited (when-let* ((p (a2ui-binding-path c "edited" scope))) (a2ui-stringify (a2ui-get surface p))))
          (diff (string-trim-right (if (and edited (not (string-empty-p edited)))
                                       edited
-                                    (a2ui-vui--string c "diff" surface scope))))
+                                    (a2ui-render-string c "diff" surface scope))))
          (body (unless (string-empty-p diff) (a2ui-emacs--diff-body c surface scope diff))))
     (apply #'vui-vstack
            (delq nil
@@ -573,12 +573,12 @@ The selected hunks (and an earlier edit) are applied to a copy of the
 file; the file itself is never changed.  When the Diff binds `edited',
 edits to the copy are written there as a diff when Ediff quits."
   (require 'ediff)
-  (let* ((file (a2ui-vui--string c "file" surface scope))
+  (let* ((file (a2ui-render-string c "file" surface scope))
          (path (or (a2ui-emacs--diff-file surface file)
                    (user-error "No file %s to compare with" file)))
          (edited-path (a2ui-binding-path c "edited" scope))
          (edited (and edited-path (a2ui-stringify (a2ui-get surface edited-path))))
-         (diff (a2ui-vui--string c "diff" surface scope))
+         (diff (a2ui-render-string c "diff" surface scope))
          (original (with-temp-buffer (insert-file-contents path) (buffer-string)))
          (proposed (condition-case err
                        (if (and edited (not (string-empty-p edited)))
@@ -610,7 +610,7 @@ edits to the copy are written there as a diff when Ediff quits."
   (a2ui-vui--lines (a2ui-emacs-fontify (string-trim-right text "\n+") (a2ui-emacs--mode-for language))))
 
 (a2ui-define-component emacs "Code" (c surface scope)
-  (a2ui-emacs--code-block (a2ui-vui--string c "text" surface scope) (gethash "language" c)))
+  (a2ui-emacs--code-block (a2ui-render-string c "text" surface scope) (gethash "language" c)))
 
 (a2ui-define-component emacs "Progress" (c surface scope)
   (let* ((value (or (a2ui-emacs--number-prop c "value" surface scope) 0))
@@ -624,7 +624,7 @@ edits to the copy are written there as a diff when Ediff quits."
 (a2ui-define-component emacs "Sparkline" (c surface scope)
   (let ((values (a2ui-resolve-prop c "values" surface scope)))
     (a2ui-emacs--gauge-line c surface scope
-                            (a2ui-emacs--sparkline surface (a2ui-vui-key c scope)
+                            (a2ui-emacs--sparkline surface (a2ui-render-key c scope)
                                                    (if (vectorp values) values [])
                                                    (a2ui-emacs--number-prop c "min" surface scope)
                                                    (a2ui-emacs--number-prop c "max" surface scope)
@@ -634,7 +634,7 @@ edits to the copy are written there as a diff when Ediff quits."
 (declare-function org-mode "org" ())
 
 (a2ui-define-component emacs "OrgText" (c surface scope)
-  (let ((text (string-trim-right (a2ui-vui--string c "text" surface scope) "\n+")))
+  (let ((text (string-trim-right (a2ui-render-string c "text" surface scope) "\n+")))
     (require 'org)
     (a2ui-vui--lines
      (a2ui-emacs-fontify text #'org-mode
@@ -658,13 +658,13 @@ edits to the copy are written there as a diff when Ediff quits."
 
 (a2ui-define-component emacs "Picker" (c surface scope)
   (let* ((path (a2ui-binding-path c "value" scope))
-         (label (a2ui-vui--string c "label" surface scope))
+         (label (a2ui-render-string c "label" surface scope))
          (value (a2ui-resolve-prop c "value" surface scope)))
     (a2ui-vui--input
      c surface scope
      (vui-hstack
       (a2ui-vui--label-prefix c surface scope)
-      (vui-select :key (a2ui-vui-key c scope)
+      (vui-select :key (a2ui-render-key c scope)
                   :value (and value (a2ui-stringify value))
                   :options (a2ui-emacs--options (a2ui-resolve-prop c "options" surface scope))
                   :prompt (format "%s: " (if (string-empty-p label) "Choose" label))
@@ -683,13 +683,13 @@ A relative FILE starts at the session's directory."
         (forward-line (1- (truncate line)))))))
 
 (a2ui-define-component emacs "FileRef" (c surface scope)
-  (let* ((file (a2ui-vui--string c "path" surface scope))
+  (let* ((file (a2ui-render-string c "path" surface scope))
          (line (a2ui-number (a2ui-resolve-prop c "line" surface scope)))
-         (label (a2ui-vui--string c "label" surface scope)))
+         (label (a2ui-render-string c "label" surface scope)))
     (vui-button (cond ((not (string-empty-p label)) label)
                       (line (format "%s:%d" file line))
                       (t file))
-      :key (a2ui-vui-key c scope)
+      :key (a2ui-render-key c scope)
       :no-decoration t
       :face 'a2ui-link
       :help-echo (format "Visit %s" file)
@@ -1170,7 +1170,7 @@ image it replaces is flushed."
 (defun a2ui-emacs--chart-graphic (c surface scope state scene title)
   "Return the vnode showing SCENE of Chart C on SURFACE in SCOPE as an image.
 STATE is the chart's state and TITLE its title or nil."
-  (let* ((key (a2ui-vui-key c scope))
+  (let* ((key (a2ui-render-key c scope))
          (fkey (concat key "/focus"))
          (spots (vconcat (plist-get scene :hotspots)))
          (focus (a2ui-emacs--chart-focus surface fkey (length spots)))
@@ -1369,7 +1369,7 @@ when its pixels changed.  TITLE goes in the label text."
 RESULT is STATE's, from `a2ui-emacs--chart-build' with :canvas, and
 TITLE the chart's title or nil."
   (let* ((scene (plist-get result :scene))
-         (key (a2ui-vui-key c scope))
+         (key (a2ui-render-key c scope))
          (fkey (concat key "/focus"))
          (spots (vconcat (plist-get scene :hotspots)))
          (focus (a2ui-emacs--chart-focus surface fkey (length spots)))
@@ -1390,7 +1390,7 @@ TITLE the chart's title or nil."
   "Return the vnode showing SCENE of Chart C on SURFACE in SCOPE as text.
 This is for frames that cannot show SVG: TITLE in bold, a Sparkline
 for one uncoloured line, and a table of the data as drawn."
-  (let* ((key (a2ui-vui-key c scope))
+  (let* ((key (a2ui-render-key c scope))
          (spots (plist-get scene :hotspots))
          (columns (plist-get scene :columns))
          (spark (plist-get scene :sparkline))
@@ -1473,7 +1473,7 @@ window's."
                    (`(,w ,h ,fs ,fit) (a2ui-emacs--chart-size c surface scope spec graphical canvas))
                    (family (and graphical (let ((f (face-attribute 'default :family nil t)))
                                             (and (stringp f) f))))
-                   (state (a2ui-emacs--chart-state surface (a2ui-vui-key c scope)))
+                   (state (a2ui-emacs--chart-state surface (a2ui-render-key c scope)))
                    (result (a2ui-emacs--chart-draw
                             state surface
                             (list spec data w h fs family title (a2ui-chart-theme) graphical canvas)))
@@ -1603,14 +1603,14 @@ CANVAS is as for `a2ui-emacs--chart-commands'."
 (defun a2ui-emacs--heatmap-focus (c surface scope scene)
   "Return (FKEY . FOCUS), where Heatmap C on SURFACE in SCOPE keeps its focus.
 FOCUS is the focused cell of SCENE, or nil."
-  (let* ((fkey (concat (a2ui-vui-key c scope) "/focus"))
+  (let* ((fkey (concat (a2ui-render-key c scope) "/focus"))
          (size (a2ui-chart-heatmap-size scene)))
     (cons fkey (a2ui-emacs--chart-focus surface fkey (* (car size) (cdr size))))))
 
 (defun a2ui-emacs--heatmap-button (c scope label commands)
   "Return the button of Heatmap C in SCOPE showing LABEL, with COMMANDS."
   (vui-button label
-    :key (a2ui-vui-key c scope)
+    :key (a2ui-render-key c scope)
     :no-decoration t
     :face 'default
     :help-echo nil
@@ -1669,7 +1669,7 @@ That is TITLE in bold, the grid, the ends of the ramp and the caption."
                                                               graphical canvas))
                    (family (and graphical (let ((f (face-attribute 'default :family nil t)))
                                             (and (stringp f) f))))
-                   (state (a2ui-emacs--chart-state surface (a2ui-vui-key c scope)))
+                   (state (a2ui-emacs--chart-state surface (a2ui-render-key c scope)))
                    (result (a2ui-emacs--chart-draw
                             state surface
                             (list values
@@ -1911,7 +1911,7 @@ is shrunk to fit the window, and FIT is non-nil."
 
 (defun a2ui-emacs--diagram-graphic (c surface scope entry)
   "Return the vnode showing ENTRY of Diagram C on SURFACE in SCOPE as an image."
-  (pcase-let* ((key (a2ui-vui-key c scope))
+  (pcase-let* ((key (a2ui-render-key c scope))
                (fkey (concat key "/focus"))
                (`(,w ,h ,fit) (a2ui-emacs--diagram-size c surface scope entry))
                (scale (image-compute-scaling-factor image-scaling-factor))
@@ -1952,7 +1952,7 @@ is shrunk to fit the window, and FIT is non-nil."
   "Return the vnode showing Diagram C on SURFACE in SCOPE as text.
 That is SOURCE in a Code block, then, once ENTRY is drawn, its nodes:
 buttons sending the action, or names without one."
-  (let* ((key (a2ui-vui-key c scope))
+  (let* ((key (a2ui-render-key c scope))
          (areas (plist-get entry :areas))
          (action (gethash "action" c)))
     (apply #'vui-vstack
