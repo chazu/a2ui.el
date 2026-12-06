@@ -54,15 +54,28 @@
 ;; an ANGLE.  A Diagram the module cannot paint is a native image on
 ;; a buffer line of its own: the result's :slots list those lines.
 ;;
-;; Ops added here to those that the module paints today:
+;; Styled text is a `rich' op:
 ;;
 ;;   [rich X Y WIDTH FONT COLOUR TEXT SPANS]
 ;;
 ;; SPANS is a vector of [START END ATTRS].  START and END are
 ;; character indices into TEXT.  ATTRS is a plist with any of
-;; :weight, :slant, :family, :scale, :colour, :underline and :link.
-;; Until the module can measure rich text, the layout measures TEXT
-;; in FONT, so a span that changes the size is measured too small.
+;; :colour, :background, :weight, :slant, :underline,
+;; :strike-through, :family, :scale and :link (see the module's
+;; source for their values).  Markdown in Text gives spans through
+;; `a2ui-canvas-layout-spans'.  Text that a major mode fontified gives
+;; spans through `a2ui-canvas-layout-font-lock-spans', which resolves
+;; each `face' property to ATTRS, so the canvas shows the user's own
+;; font-lock colours.  A measurer that takes a fourth argument gets
+;; the spans of rich text, so the module measures it with its styles.
+;;
+;; Other catalogs lay out their components through
+;; `a2ui-canvas-layout-builders'.  A builder returns a node made of
+;; the node types this file lays out.  Besides the basic catalog's,
+;; they are Link (inline text that can take focus), Indent, Bar, Spark
+;; and Table.  A node with a :focus prop takes focus as that type, and
+;; its :activate prop, a function of no arguments, is what RET, SPC
+;; and a click do.
 
 ;;; Code:
 
@@ -78,6 +91,7 @@
 (require 'a2ui-diagram)
 
 (declare-function a2ui-canvas-measure "a2ui-canvas-module" (text font width))
+(declare-function a2ui-canvas-measure-rich "a2ui-canvas-module" (text spans font width))
 
 (defcustom a2ui-canvas-max-width 960
   "The largest width of a canvas surface, in logical pixels.
@@ -95,7 +109,10 @@ long lines stay readable."
     :button-padding-x 12 :button-padding-y 6 :button-radius 6
     :field-padding-x 8 :field-padding-y 6 :field-radius 4 :field-width 200
     :field-gap 4 :long-text-lines 3
-    :check-size 16 :check-gap 8 :check-radius 3)
+    :check-size 16 :check-gap 8 :check-radius 3
+    :indent 16 :table-gap 16 :table-row-gap 4
+    :bar-width 160 :table-bar-width 64 :bar-thickness 8
+    :spark-step 8 :spark-min-width 24 :spark-max-width 240)
   "Spacing of the canvas layout, in logical pixels.")
 
 (defun a2ui-canvas-layout--metric (name)
@@ -107,13 +124,15 @@ long lines stay readable."
     :surface #xFFF6F6F6 :border #xFFD2D2D2
     :accent #xFF2F5FD0 :on-accent #xFFFFFFFF
     :shadow #xFF7A7A7A :error #xFFC62828
-    :success #xFF2E7D32 :warning #xFFB26A00)
+    :success #xFF2E7D32 :warning #xFFB26A00
+    :hover #xFFE3EAF6)
   "A light theme for the canvas layout.
 Colours are ARGB fixnums.  The keys are :background, :foreground,
 :surface (cards, buttons), :border, :accent (primary buttons, links,
 checked boxes), :on-accent (text on the accent colour), :shadow
-\(captions, labels), :error, :success and :warning.  The view
-builds the real theme from the user's faces.")
+\(captions, labels), :error, :success, :warning and :hover (the
+mark under the mouse, and selected Table rows).  The view builds
+the real theme from the user's faces.")
 
 (defconst a2ui-canvas-layout-heading-scales
   '(("h1" . 1.3) ("h2" . 1.2) ("h3" . 1.1) ("h4" . 1.0) ("h5" . 1.0))
@@ -179,9 +198,10 @@ Prose comes from `variable-pitch', code from `fixed-pitch'."
 A character of a font of N pixels is N times RATIO (default 0.5)
 pixels wide, rounded down.  A line is N + N/4 pixels high, and the
 baseline is at N.  Text wraps at spaces, and a word longer than a
-line breaks anywhere.  Each newline starts a line."
+line breaks anywhere.  Each newline starts a line.  The spans of
+rich text change nothing."
   (let ((ratio (or ratio 0.5)))
-    (lambda (text font width)
+    (lambda (text font width &optional _spans)
       (let* ((px (if (string-match "\\([0-9]+\\)px\\'" font)
                      (string-to-number (match-string 1 font))
                    14))
@@ -203,7 +223,7 @@ line breaks anywhere.  Each newline starts a line."
         (vector (* widest cw) (* lines lh) px lines)))))
 
 (defvar a2ui-canvas-layout--cache (make-hash-table :test 'equal)
-  "Measurements of the module, keyed by (TEXT FONT WIDTH).")
+  "Measurements of the module, keyed by (TEXT FONT WIDTH SPANS).")
 
 (defvar a2ui-canvas-layout--scenes)
 
@@ -213,11 +233,15 @@ The charts laid out with them are forgotten too."
   (clrhash a2ui-canvas-layout--cache)
   (clrhash a2ui-canvas-layout--scenes))
 
-(defun a2ui-canvas-layout-module-measure (text font width)
-  "Measure TEXT in FONT at WIDTH with the module, through a cache."
-  (let ((key (list text font width)))
+(defun a2ui-canvas-layout-module-measure (text font width &optional spans)
+  "Measure TEXT in FONT at WIDTH with the module, through a cache.
+SPANS, a vector of [START END ATTRS], styles TEXT as in a rich op."
+  (let ((key (list text font width spans)))
     (or (gethash key a2ui-canvas-layout--cache)
-        (puthash key (a2ui-canvas-measure text font width) a2ui-canvas-layout--cache))))
+        (puthash key (if (and spans (> (length spans) 0))
+                         (a2ui-canvas-measure-rich text spans font width)
+                       (a2ui-canvas-measure text font width))
+                 a2ui-canvas-layout--cache))))
 
 ;;;; Nodes
 
@@ -228,6 +252,8 @@ The charts laid out with them are forgotten too."
 (defvar a2ui-canvas-layout--measure nil "The measurer of the current layout.")
 (defvar a2ui-canvas-layout--theme nil "The theme plist of the current layout.")
 (defvar a2ui-canvas-layout--fonts nil "The fonts plist of the current layout.")
+(defvar a2ui-canvas-layout--rich nil
+  "Non-nil when the measurer of the current layout takes spans.")
 
 (defun a2ui-canvas-layout--prop (node prop)
   "Return PROP of NODE's props plist."
@@ -240,24 +266,31 @@ The charts laid out with them are forgotten too."
   value)
 
 (defun a2ui-canvas-layout--colour (role)
-  "Return the theme colour of ROLE."
-  (or (plist-get a2ui-canvas-layout--theme role)
-      (plist-get a2ui-canvas-layout-default-theme role)))
+  "Return the theme colour of ROLE, or ROLE itself when it is a colour.
+ROLE is a key of the theme plist, or an ARGB fixnum."
+  (if (integerp role)
+      role
+    (or (plist-get a2ui-canvas-layout--theme role)
+        (plist-get a2ui-canvas-layout-default-theme role))))
 
-(defun a2ui-canvas-layout--font (&optional variant role)
-  "Return the font string for Text VARIANT, in the fonts ROLE (default :prose)."
+(defun a2ui-canvas-layout--font (&optional variant role weight)
+  "Return the font string for Text VARIANT, in the fonts ROLE (default :prose).
+WEIGHT, a face weight such as `bold', replaces the font's weight."
   (let* ((spec (or (plist-get a2ui-canvas-layout--fonts (or role :prose))
                    (list (if (eq role :code) "Monospace" "Sans") 'normal 'normal 13)))
          (scale (cdr (assoc variant a2ui-canvas-layout-heading-scales))))
     (a2ui-canvas-layout-font-string
-     (if scale
-         (list (nth 0 spec) 'bold (nth 2 spec) (round (* scale (nth 3 spec))))
-       spec))))
+     (cond (scale (list (nth 0 spec) 'bold (nth 2 spec) (round (* scale (nth 3 spec)))))
+           (weight (list (nth 0 spec) weight (nth 2 spec) (nth 3 spec)))
+           (t spec)))))
 
-(defun a2ui-canvas-layout--measure (text font &optional width)
+(defun a2ui-canvas-layout--measure (text font &optional width spans)
   "Return the measure of TEXT in FONT wrapped at WIDTH.
-A nil WIDTH means no wrapping.  Any other WIDTH is at least 1."
-  (funcall a2ui-canvas-layout--measure text font (if width (max 1 width) 0)))
+A nil WIDTH means no wrapping.  Any other WIDTH is at least 1.
+SPANS, the spans of rich text, go to a measurer that takes them."
+  (if (and spans a2ui-canvas-layout--rich (> (length spans) 0))
+      (funcall a2ui-canvas-layout--measure text font (if width (max 1 width) 0) spans)
+    (funcall a2ui-canvas-layout--measure text font (if width (max 1 width) 0))))
 
 (defconst a2ui-canvas-layout-interactive-types
   '("Button" "TextField" "CheckBox" "ChoicePicker" "Slider" "DateTimeInput"
@@ -270,7 +303,7 @@ while it shows a message in its place.")
   "Interactive component types whose node may be a message instead.")
 
 (defconst a2ui-canvas-layout--inline-types
-  '("Button" "CheckBox" "Icon" "placeholder")
+  '("Button" "CheckBox" "Icon" "placeholder" "Link" "Bar" "Spark")
   "Node types that keep their natural width when given more.")
 
 ;;;;; Building the tree
@@ -316,6 +349,179 @@ give no span."
         (when attrs (push (vector pos next attrs) spans))
         (setq pos next)))
     (vconcat (nreverse spans))))
+
+;;;;; Faces as span attributes
+
+(defun a2ui-canvas-layout-colour (spec &optional frame)
+  "Return colour SPEC as an opaque ARGB fixnum, or nil.
+SPEC is a colour name or a colour spec such as \"#rrggbb\".  It is
+parsed with `color-values-from-color-spec' first, which needs no
+frame, and with `color-values' on FRAME after that."
+  (when (and (stringp spec) (not (string-prefix-p "unspecified" spec)))
+    (when-let* ((rgb (or (color-values-from-color-spec spec)
+                         (ignore-errors (color-values spec frame)))))
+      (logior #xFF000000
+              (ash (ash (nth 0 rgb) -8) 16)
+              (ash (ash (nth 1 rgb) -8) 8)
+              (ash (nth 2 rgb) -8)))))
+
+(defun a2ui-canvas-layout--face-value (face attribute)
+  "Return ATTRIBUTE of FACE, with inheritance, or `unspecified'.
+FACE is a value of the `face' text property: a face name, an
+anonymous face plist, a (foreground-color . COLOUR) pair, or a list
+of those, where the first face that specifies ATTRIBUTE wins."
+  (cond
+   ((null face) 'unspecified)
+   ((symbolp face)
+    (or (and (facep face) (ignore-errors (face-attribute face attribute nil t)))
+        'unspecified))
+   ((keywordp (car-safe face))
+    (if (plist-member face attribute)
+        (plist-get face attribute)
+      (a2ui-canvas-layout--face-value (plist-get face :inherit) attribute)))
+   ((memq (car-safe face) '(foreground-color background-color))
+    (if (eq attribute (if (eq (car face) 'foreground-color) :foreground :background))
+        (cdr face)
+      'unspecified))
+   ((proper-list-p face)
+    (cl-loop for f in face
+             for value = (a2ui-canvas-layout--face-value f attribute)
+             unless (eq value 'unspecified) return value
+             finally return 'unspecified))
+   (t 'unspecified)))
+
+(defun a2ui-canvas-layout--line-attr (value)
+  "Return the span value of an :underline or :strike-through VALUE.
+It is t, an ARGB colour, or nil when VALUE draws no line."
+  (cond ((memq value '(nil unspecified)) nil)
+        ((stringp value) (or (a2ui-canvas-layout-colour value) t))
+        ((keywordp (car-safe value))
+         (or (a2ui-canvas-layout-colour (plist-get value :color)) t))
+        (t t)))
+
+(defun a2ui-canvas-layout-face-attrs (face)
+  "Return the span attributes of FACE, a value of the `face' property.
+The plist has the keys of a rich op's ATTRS: :colour and :background
+as ARGB fixnums, :weight and :slant when they are not normal,
+:underline and :strike-through, :family, and :scale from a relative
+:height.  Attributes FACE leaves unspecified are left out, so the
+text keeps the colour and font of its op."
+  (let (attrs)
+    (cl-flet ((value (attribute) (a2ui-canvas-layout--face-value face attribute)))
+      (when-let* ((c (a2ui-canvas-layout-colour (value :foreground))))
+        (setq attrs (plist-put attrs :colour c)))
+      (when-let* ((c (a2ui-canvas-layout-colour (value :background))))
+        (setq attrs (plist-put attrs :background c)))
+      (let ((weight (value :weight)))
+        (unless (memq weight '(nil unspecified normal regular))
+          (setq attrs (plist-put attrs :weight weight))))
+      (let ((slant (value :slant)))
+        (unless (memq slant '(nil unspecified normal))
+          (setq attrs (plist-put attrs :slant slant))))
+      (when-let* ((line (a2ui-canvas-layout--line-attr (value :underline))))
+        (setq attrs (plist-put attrs :underline line)))
+      (when-let* ((line (a2ui-canvas-layout--line-attr (value :strike-through))))
+        (setq attrs (plist-put attrs :strike-through line)))
+      (let ((family (value :family)))
+        (when (and (stringp family) (not (string-empty-p family)))
+          (setq attrs (plist-put attrs :family family))))
+      (let ((height (value :height)))
+        (when (and (floatp height) (> height 0) (/= height 1.0))
+          (setq attrs (plist-put attrs :scale height)))))
+    attrs))
+
+(defun a2ui-canvas-layout-face-colour (face)
+  "Return FACE's foreground as an ARGB fixnum, or nil when it has none."
+  (plist-get (a2ui-canvas-layout-face-attrs face) :colour))
+
+(defun a2ui-canvas-layout--link-at (pos string)
+  "Return the link target of STRING at POS, or nil.
+Org's fontification puts it in the `htmlize-link' property."
+  (plist-get (get-text-property pos 'htmlize-link string) :uri))
+
+(defun a2ui-canvas-layout-font-lock-spans (string)
+  "Return the spans of STRING's `face' properties, a vector.
+STRING is text a major mode fontified, as `a2ui-emacs-fontify'
+returns it.  Each run of one face becomes [START END ATTRS], with
+ATTRS from `a2ui-canvas-layout-face-attrs'; runs with no attributes
+give no span, and neighbouring runs with the same attributes give
+one.  A run that links somewhere, as an Org link does, gets the
+target as its :link."
+  (let ((pos 0) (len (length string)) spans)
+    (while (< pos len)
+      (let* ((next (min (next-single-property-change pos 'face string len)
+                        (next-single-property-change pos 'htmlize-link string len)))
+             (attrs (a2ui-canvas-layout-face-attrs (get-text-property pos 'face string)))
+             (link (a2ui-canvas-layout--link-at pos string)))
+        (when link (setq attrs (plist-put attrs :link link)))
+        (when attrs
+          (if (and spans (= (aref (car spans) 1) pos) (equal (aref (car spans) 2) attrs))
+              (aset (car spans) 1 next)
+            (push (vector pos next attrs) spans)))
+        (setq pos next)))
+    (vconcat (nreverse spans))))
+
+(defun a2ui-canvas-layout-rich-text (string &optional role colour)
+  "Return the props of a Text node showing fontified STRING.
+The props are :string, :font in the fonts ROLE (default :code),
+:colour, COLOUR, a theme role or ARGB colour (default :foreground),
+and :spans from STRING's faces when it has any.  Pass them to
+`a2ui-canvas-layout-node' or `a2ui-canvas-layout-part'."
+  (let ((spans (a2ui-canvas-layout-font-lock-spans string)))
+    (append (list :string (substring-no-properties string)
+                  :font (a2ui-canvas-layout--font nil (or role :code))
+                  :colour (or colour :foreground))
+            (and (> (length spans) 0) (list :spans spans)))))
+
+;;;;; Nodes of other catalogs
+
+(defvar a2ui-canvas-layout-builders nil
+  "Builders of the nodes of component types of other catalogs.
+An alist of (TYPE . FUNCTION).  FUNCTION is called as (FUNCTION C
+SURFACE SCOPE ANCESTORS) for component C of TYPE, and returns its
+node, or nil to show nothing.  ANCESTORS are the (ID . SCOPE) pairs
+of C and the components above it: pass them to
+`a2ui-canvas-layout-build' for C's children.  A type with no builder
+shows as a placeholder.")
+
+(defun a2ui-canvas-layout-node (type c scope &rest props)
+  "Return a node of TYPE for component C in SCOPE, with PROPS.
+Its key is C's key.  See `a2ui-canvas-layout-builders'."
+  (apply #'a2ui-canvas-layout--node type c scope props))
+
+(defun a2ui-canvas-layout-part (type key &rest props)
+  "Return a node of TYPE for a part of a component, with PROPS.
+A part has KEY, the key of its component or of its own control,
+and no component, so it has no weight in a Row.  Give it a :focus
+type and an :activate function to make it a control."
+  (a2ui-canvas-node--make :type type :key key :props props))
+
+(defun a2ui-canvas-layout-text (key string &optional colour font)
+  "Return a Text part with KEY showing STRING.
+COLOUR is a theme role or an ARGB colour (default :foreground), and
+FONT a font string (default the prose font)."
+  (a2ui-canvas-layout-part "Text" key :string string
+                           :font (or font (a2ui-canvas-layout--font))
+                           :colour (or colour :foreground)))
+
+(defun a2ui-canvas-layout-font (&optional variant role weight)
+  "Return the font string of the current layout for Text VARIANT.
+ROLE is :prose (the default) or :code.  WEIGHT, a face weight,
+replaces the font's weight.  Call it from a builder."
+  (a2ui-canvas-layout--font variant role weight))
+
+(defun a2ui-canvas-layout-tone-colour (tone)
+  "Return the theme role of TONE, a tone string from an agent, or nil."
+  (a2ui-canvas-layout--tone-colour tone))
+
+(defun a2ui-canvas-layout-metric (name)
+  "Return the spacing NAME of `a2ui-canvas-layout-metrics'."
+  (a2ui-canvas-layout--metric name))
+
+(defun a2ui-canvas-layout-build (surface id scope ancestors)
+  "Return the node tree of component ID on SURFACE in SCOPE, or nil.
+ANCESTORS are as a builder gets them."
+  (a2ui-canvas-layout--build surface id scope ancestors))
 
 (defun a2ui-canvas-layout--node (type c scope &rest props)
   "Return a node of TYPE for component C in SCOPE, with PROPS."
@@ -412,8 +618,10 @@ own ancestor in ANCESTORS, the (ID . SCOPE) pairs above it."
           ("Heatmap" (a2ui-canvas-layout--build-heatmap c surface scope))
           ("Diagram" (a2ui-canvas-layout--build-diagram c surface scope))
           (_
-           (a2ui-canvas-layout--text-node "placeholder" c scope (format "[%s]" type)
-                                          (a2ui-canvas-layout--font) :shadow)))))))
+           (if-let* ((builder (cdr (assoc type a2ui-canvas-layout-builders))))
+               (funcall builder c surface scope ancestors)
+             (a2ui-canvas-layout--text-node "placeholder" c scope (format "[%s]" type)
+                                            (a2ui-canvas-layout--font) :shadow))))))))
 
 ;;;;; Layout
 
@@ -431,7 +639,8 @@ own ancestor in ANCESTORS, the (ID . SCOPE) pairs above it."
          (pcase (a2ui-canvas-node-type node)
            ("Column" (apply #'max 0 (mapcar #'a2ui-canvas-layout--natural kids)))
            ("Row" (+ (apply #'+ (mapcar #'a2ui-canvas-layout--natural kids))
-                     (* (a2ui-canvas-layout--metric :row-gap) (max 0 (1- (length kids))))))
+                     (* (or (a2ui-canvas-layout--prop node :gap) (a2ui-canvas-layout--metric :row-gap))
+                        (max 0 (1- (length kids))))))
            ("Card" (+ (* 2 (+ (a2ui-canvas-layout--metric :card-padding)
                               (a2ui-canvas-layout--metric :border)))
                       (apply #'max 0 (mapcar #'a2ui-canvas-layout--natural kids))))
@@ -449,7 +658,13 @@ own ancestor in ANCESTORS, the (ID . SCOPE) pairs above it."
            ("Diagram" (or (a2ui-canvas-layout--prop node :width)
                           (round (* (plist-get (a2ui-canvas-layout--prop node :entry) :width)
                                     (/ 4.0 3)))))
-           (_ (a2ui-canvas-layout--text-width (a2ui-canvas-layout--prop node :string) font)))))))
+           ("Indent" (+ (a2ui-canvas-layout--prop node :indent)
+                        (apply #'max 0 (mapcar #'a2ui-canvas-layout--natural kids))))
+           ((or "Bar" "Spark") (a2ui-canvas-layout--prop node :width))
+           ("Table" (a2ui-canvas-layout--table-natural node))
+           (_ (aref (a2ui-canvas-layout--measure (a2ui-canvas-layout--prop node :string) font nil
+                                                 (a2ui-canvas-layout--prop node :spans))
+                    0)))))))
 
 (defun a2ui-canvas-layout--shift (node dx dy)
   "Move NODE and everything under it by DX and DY."
@@ -470,12 +685,13 @@ own ancestor in ANCESTORS, the (ID . SCOPE) pairs above it."
   "Return non-nil when NODE keeps its natural width."
   (member (a2ui-canvas-node-type node) a2ui-canvas-layout--inline-types))
 
-(defun a2ui-canvas-layout--stack (kids x y w align)
+(defun a2ui-canvas-layout--stack (kids x y w align &optional gap)
   "Place KIDS one under another from X Y in width W; return the height.
 ALIGN is the Column's `align': start, center and end keep each child
 at its natural width; stretch, the default, gives every child but
-inline ones the whole width."
-  (let ((gap (a2ui-canvas-layout--metric :gap)) (top y))
+inline ones the whole width.  GAP is the space between children,
+by default the metric :gap."
+  (let ((gap (or gap (a2ui-canvas-layout--metric :gap))) (top y))
     (dolist (kid kids)
       (let* ((own (or (member align '("start" "center" "end"))
                       (a2ui-canvas-layout--inline-p kid)))
@@ -496,7 +712,7 @@ Children sit on one line, by weight or at their natural width.  When
 their natural widths do not fit, they stack as in a Column."
   (let* ((kids (a2ui-canvas-node-children node))
          (n (length kids))
-         (gap (a2ui-canvas-layout--metric :row-gap))
+         (gap (or (a2ui-canvas-layout--prop node :gap) (a2ui-canvas-layout--metric :row-gap)))
          (naturals (mapcar #'a2ui-canvas-layout--natural kids))
          (total (+ (apply #'+ naturals) (* gap (max 0 (1- n))))))
     (cond
@@ -546,7 +762,8 @@ their natural widths do not fit, they stack as in a Column."
          (kids (a2ui-canvas-node-children node))
          (h
           (pcase (a2ui-canvas-node-type node)
-            ("Column" (a2ui-canvas-layout--stack kids x y w (a2ui-canvas-layout--prop node :align)))
+            ("Column" (a2ui-canvas-layout--stack kids x y w (a2ui-canvas-layout--prop node :align)
+                                                 (a2ui-canvas-layout--prop node :gap)))
             ("Row" (a2ui-canvas-layout--row node x y w))
             ("Card"
              (let ((inset (+ (a2ui-canvas-layout--metric :card-padding)
@@ -576,8 +793,14 @@ their natural widths do not fit, they stack as in a Column."
             ("Chart" (a2ui-canvas-layout--place-chart node x y w))
             ("Heatmap" (a2ui-canvas-layout--place-heatmap node x y w))
             ("Diagram" (a2ui-canvas-layout--place-diagram node w))
+            ("Indent"
+             (let ((indent (min (a2ui-canvas-layout--prop node :indent) (max 0 (1- w)))))
+               (if kids (a2ui-canvas-layout--place (car kids) (+ x indent) y (- w indent)) 0)))
+            ((or "Bar" "Spark") (aref (a2ui-canvas-layout--measure "" font) 1))
+            ("Table" (a2ui-canvas-layout--table node x y w))
             (_
-             (let ((m (a2ui-canvas-layout--measure (a2ui-canvas-layout--prop node :string) font w)))
+             (let ((m (a2ui-canvas-layout--measure (a2ui-canvas-layout--prop node :string) font w
+                                                   (a2ui-canvas-layout--prop node :spans))))
                (a2ui-canvas-layout--set node :lines (aref m 3))
                (aref m 1))))))
     (setf (a2ui-canvas-node-box node)
@@ -615,7 +838,97 @@ field's own box is NODE's :hit."
              (a2ui-canvas-layout--prop node :failures)))
     (- cy y)))
 
+;;;;; Tables
+
+;; A Table node has its cells as children, row by row, :ncols to a
+;; row.  With :header, the first row is a header with a rule under
+;; it.  :aligns gives each column's alignment, and :selected the
+;; indices of the body rows to mark.
+
+(defun a2ui-canvas-layout--table-columns (node)
+  "Return the natural width of each column of Table NODE, a list."
+  (let* ((kids (vconcat (a2ui-canvas-node-children node)))
+         (ncols (max 1 (or (a2ui-canvas-layout--prop node :ncols) 1))))
+    (cl-loop for i below ncols
+             collect (cl-loop for k from i below (length kids) by ncols
+                              maximize (a2ui-canvas-layout--natural (aref kids k)) into most
+                              finally return (or most 0)))))
+
+(defun a2ui-canvas-layout--table-natural (node)
+  "Return the width Table NODE takes when nothing limits it."
+  (let ((columns (a2ui-canvas-layout--table-columns node)))
+    (+ (apply #'+ columns)
+       (* (a2ui-canvas-layout--metric :table-gap) (max 0 (1- (length columns)))))))
+
+(defun a2ui-canvas-layout--table (node x y w)
+  "Lay out Table NODE's cells at X Y in width W; return the height.
+Each column is as wide as its widest cell.  When the columns do not
+fit, each one shrinks by the same share, and their cells wrap.
+NODE's :row-boxes gets the box of each row, and :rule-y the top of
+the rule under the header."
+  (let* ((kids (vconcat (a2ui-canvas-node-children node)))
+         (ncols (max 1 (or (a2ui-canvas-layout--prop node :ncols) 1)))
+         (nrows (ceiling (length kids) ncols))
+         (gap (a2ui-canvas-layout--metric :table-gap))
+         (row-gap (a2ui-canvas-layout--metric :table-row-gap))
+         (naturals (a2ui-canvas-layout--table-columns node))
+         (room (max ncols (- w (* gap (1- ncols)))))
+         (sum (apply #'+ naturals))
+         (widths (if (<= sum room)
+                     naturals
+                   (mapcar (lambda (n) (max 1 (floor (* n room) sum))) naturals)))
+         (aligns (a2ui-canvas-layout--prop node :aligns))
+         (cy y) rows)
+    (dotimes (r nrows)
+      (let ((cx x) (height 0))
+        (cl-loop for cw in widths for i from 0
+                 for k = (+ (* r ncols) i)
+                 when (< k (length kids))
+                 do (let* ((kid (aref kids k))
+                           (kw (min cw (a2ui-canvas-layout--natural kid)))
+                           (dx (pcase (nth i aligns)
+                                 ("right" (- cw kw)) ("center" (/ (- cw kw) 2)) (_ 0))))
+                      (setq height (max height (a2ui-canvas-layout--place kid (+ cx dx) cy kw))))
+                 do (setq cx (+ cx cw gap)))
+        (push (vector x cy w height) rows)
+        (setq cy (+ cy height row-gap))
+        (when (and (= r 0) (a2ui-canvas-layout--prop node :header))
+          (a2ui-canvas-layout--set node :rule-y cy)
+          (setq cy (+ cy 1 row-gap)))))
+    (a2ui-canvas-layout--set node :row-boxes (nreverse rows))
+    (if (> nrows 0) (- cy y row-gap) 0)))
+
 ;;;;; Draw list
+
+(defun a2ui-canvas-layout--spark-ops (node)
+  "Return the (BOX . OP) entries of Spark NODE: a line per pair of values.
+Values that are not numbers leave a gap, and a number between two
+gaps is a short dash."
+  (pcase-let* ((`[,x ,y ,w ,h] (a2ui-canvas-node-box node))
+               (box (a2ui-canvas-node-box node))
+               (values (vconcat (a2ui-canvas-layout--prop node :values)))
+               (n (length values))
+               (numbers (seq-filter #'numberp values))
+               (lo (or (a2ui-canvas-layout--prop node :lo) (and numbers (apply #'min numbers)) 0))
+               (hi (or (a2ui-canvas-layout--prop node :hi) (and numbers (apply #'max numbers)) 0))
+               (colour (a2ui-canvas-layout--colour (a2ui-canvas-layout--prop node :colour)))
+               (pad 2)
+               (step (if (> n 1) (/ (float (- w 3)) (1- n)) 0))
+               (out nil))
+    (cl-flet ((px (i) (+ x 1.5 (* i step)))
+              (py (v) (+ y pad (* (- h (* 2 pad))
+                                  (- 1 (if (> hi lo) (max 0.0 (min 1.0 (/ (float (- v lo)) (- hi lo)))) 0.5))))))
+      (dotimes (i n)
+        (let ((v (aref values i))
+              (next (and (< (1+ i) n) (aref values (1+ i))))
+              (prev (and (> i 0) (aref values (1- i)))))
+          (when (numberp v)
+            (cond ((numberp next)
+                   (push (cons box (vector 'line (px i) (py v) (px (1+ i)) (py next) colour 1.5)) out))
+                  ((not (numberp prev))
+                   (push (cons box (vector 'line (- (px i) 1.5) (py v) (+ (px i) 1.5) (py v) colour 1.5))
+                         out)))))))
+    (nreverse out)))
 
 (defun a2ui-canvas-layout--emit-node (node emit)
   "Call EMIT with BOX and OP for each op that paints NODE and its children."
@@ -634,13 +947,42 @@ field's own box is NODE's :hit."
          (if (a2ui-canvas-layout--prop node :vertical)
              (funcall emit (vector (+ x m) y 1 h) (vector 'rect (+ x m) y 1 h border))
            (funcall emit (vector x (+ y m) w 1) (vector 'rect x (+ y m) w 1 border)))))
-      ((or "Text" "Icon" "placeholder")
-       (let ((colour (a2ui-canvas-layout--colour (a2ui-canvas-layout--prop node :colour)))
-             (string (a2ui-canvas-layout--prop node :string))
-             (spans (a2ui-canvas-layout--prop node :spans)))
+      ((or "Text" "Icon" "placeholder" "Link")
+       (let* ((colour (a2ui-canvas-layout--colour (a2ui-canvas-layout--prop node :colour)))
+              (string (a2ui-canvas-layout--prop node :string))
+              (spans (or (a2ui-canvas-layout--prop node :spans)
+                         (and (a2ui-canvas-layout--prop node :underline)
+                              (> (length string) 0)
+                              (vector (vector 0 (length string) '(:underline t)))))))
          (funcall emit box (if spans
                                (vector 'rich x y w font colour string spans)
                              (vector 'text x y w font colour string)))))
+      ("Bar"
+       (let* ((thick (min h (a2ui-canvas-layout--metric :bar-thickness)))
+              (by (+ y (/ (- h thick) 2)))
+              (fraction (max 0.0 (min 1.0 (float (or (a2ui-canvas-layout--prop node :fraction) 0)))))
+              (filled (round (* w fraction)))
+              (bar (vector x by w thick)))
+         (funcall emit bar (vector 'rect x by w thick border))
+         (when (> filled 0)
+           (funcall emit bar (vector 'rect x by filled thick
+                                     (a2ui-canvas-layout--colour
+                                      (or (a2ui-canvas-layout--prop node :colour) :accent)))))))
+      ("Spark"
+       (pcase-dolist (`(,b . ,op) (a2ui-canvas-layout--spark-ops node))
+         (funcall emit b op)))
+      ("Table"
+       (let ((rows (a2ui-canvas-layout--prop node :row-boxes))
+             (half (/ (a2ui-canvas-layout--metric :table-row-gap) 2))
+             (header (if (a2ui-canvas-layout--prop node :header) 1 0)))
+         (dolist (r (a2ui-canvas-layout--prop node :selected))
+           (when-let* ((row (nth (+ r header) rows)))
+             (pcase-let ((`[,rx ,ry ,rw ,rh] row))
+               (funcall emit (vector rx (- ry half) rw (+ rh half half))
+                        (vector 'rect rx (- ry half) rw (+ rh half half)
+                                (a2ui-canvas-layout--colour :hover))))))
+         (when-let* ((rule (a2ui-canvas-layout--prop node :rule-y)))
+           (funcall emit (vector x rule w 1) (vector 'rect x rule w 1 border)))))
       ("Button"
        (let* ((variant (a2ui-canvas-layout--prop node :variant))
               (inactive (a2ui-canvas-layout--prop node :inactive))
@@ -711,6 +1053,21 @@ field's own box is NODE's :hit."
          (funcall emit box (vector 'svg x y w h handle)))))
     (dolist (kid (a2ui-canvas-node-children node))
       (a2ui-canvas-layout--emit-node kid emit))))
+
+(defun a2ui-canvas-layout-focus-type (node)
+  "Return the type NODE takes focus as, or nil when it takes none.
+That is its :focus prop, or the type of its component when that is
+one of `a2ui-canvas-layout-interactive-types'.  Other nodes may
+share the key of a node that takes focus, as the parts of one
+component do.  A Chart, Heatmap or Diagram that shows a message in
+its place takes no focus."
+  (or (a2ui-canvas-layout--prop node :focus)
+      (when-let* ((c (a2ui-canvas-node-component node))
+                  (type (car (member (gethash "component" c)
+                                     a2ui-canvas-layout-interactive-types)))
+                  ((or (not (member type a2ui-canvas-layout--drawn-types))
+                       (equal type (a2ui-canvas-node-type node)))))
+        type)))
 
 (defun a2ui-canvas-layout-walk (node fn)
   "Call FN on NODE and every node under it, in document order."
@@ -1495,12 +1852,18 @@ The result is a plist:
   :ops OPS            a vector of (BOX . OP); BOX is [X Y W H] and
                       bounds what OP paints
   :interactive LIST   (KEY TYPE BOX) for each interactive component,
-                      in document order, for focus and hit testing
+                      or each part with a :focus type, in document
+                      order, for focus and hit testing
   :slots LIST         (Y H SPEC X) for each native image that takes a
                       buffer line of its own, by Y: a Diagram the
                       module cannot paint, whose image SPEC is H high
-                      and starts X pixels from the left"
+                      and starts X pixels from the left
+
+A measurer that takes four arguments also gets the spans of rich
+text, as (MEASURE TEXT FONT WIDTH SPANS)."
   (let* ((a2ui-canvas-layout--measure (or measure #'a2ui-canvas-layout-module-measure))
+         (a2ui-canvas-layout--rich (let ((arity (func-arity a2ui-canvas-layout--measure)))
+                                     (or (eq (cdr arity) 'many) (>= (cdr arity) 4))))
          (a2ui-canvas-layout--theme (or theme a2ui-canvas-layout-default-theme))
          (a2ui-canvas-layout--fonts (or fonts (a2ui-canvas-layout-default-fonts)))
          (width (max 1 (min width a2ui-canvas-max-width)))
@@ -1515,11 +1878,7 @@ The result is a plist:
       (a2ui-canvas-layout--emit-node root (lambda (box op) (push (cons box op) ops)))
       (a2ui-canvas-layout-walk
        root (lambda (n)
-              (when-let* ((c (a2ui-canvas-node-component n))
-                          (type (car (member (gethash "component" c)
-                                             a2ui-canvas-layout-interactive-types)))
-                          ((or (not (member type a2ui-canvas-layout--drawn-types))
-                               (equal type (a2ui-canvas-node-type n)))))
+              (when-let* ((type (a2ui-canvas-layout-focus-type n)))
                 (push (list (a2ui-canvas-node-key n) type
                             (or (a2ui-canvas-layout--prop n :hit) (a2ui-canvas-node-box n)))
                       interactive))

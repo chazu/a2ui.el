@@ -54,13 +54,20 @@
 ;;   `link' colour, and point stays on the line of its strip, so
 ;;   Emacs scrolls to it.
 ;; - RET and SPC press a Button or toggle a CheckBox, as a click does.
-;;   A click is hit-tested against the layout's boxes, at the pixel
-;;   that `posn-image' and `posn-object-x-y' give.
+;;   A control of another catalog, such as a Diff's Accept button or
+;;   a Section's heading, does what its :activate function does.  A
+;;   click is hit-tested against the layout's boxes, at the pixel
+;;   that `posn-image' and `posn-object-x-y' give.  A click on a link
+;;   in styled text, such as an Org link in OrgText, opens the link.
 ;; - The mode sets `track-mouse', and a mouse movement marks the
 ;;   interactive node under the mouse.  Only the strips of the old
 ;;   and the new mark are repainted.
 ;; - Each strip's :map has a hot spot per interactive box, for the
 ;;   hand pointer and a tooltip.
+;; - The focused TextField is edited in place.  A hidden buffer holds
+;;   its value, point and mark, and `a2ui-canvas-field-mode' runs the
+;;   editing commands there.  Each command writes the value to the
+;;   data model, and the field is painted with a caret and the region.
 ;;
 ;; Charts, Heatmaps and Diagrams (section 9 of the design):
 ;;
@@ -92,7 +99,11 @@
 ;; - (a2ui-canvas-measure TEXT FONT WIDTH) => [W H BASELINE LINES].
 ;;   FONT is a Pango font description string, such as "Sans 13px".
 ;;   WIDTH 0 means no wrapping.
-;; - (a2ui-canvas-index-at TEXT FONT WIDTH X Y) => a character index.
+;; - (a2ui-canvas-measure-rich TEXT SPANS FONT WIDTH) => the same, for
+;;   TEXT styled by SPANS, a vector of [START END ATTRS] as in the
+;;   `rich' op.
+;; - (a2ui-canvas-index-at TEXT FONT WIDTH X Y &optional SPANS) => a
+;;   character index.  SPANS styles TEXT as in a `rich' op.
 ;; - (a2ui-canvas-caret TEXT FONT WIDTH INDEX) => [X Y H].
 ;; - (a2ui-canvas-paint TARGET W H SCALE OPS &optional CLIP) paints
 ;;   the draw list OPS, scaled by SCALE.  The ops are listed in the
@@ -148,7 +159,7 @@ them.  emacs-module.h is found as for the raster module: see
   :type '(repeat string)
   :group 'a2ui-canvas)
 
-(defconst a2ui-canvas--module-version 2
+(defconst a2ui-canvas--module-version 3
   "The interface version the native canvas module must report.
 It is A2UI_CANVAS_MODULE_VERSION in module/a2ui-canvas-module.c; a
 module built from another version is not used.")
@@ -173,7 +184,8 @@ pkg-config finds it.")
 (declare-function a2ui-canvas-module-version nil ())
 (declare-function a2ui-canvas-module-canvas-supported nil ())
 (declare-function a2ui-canvas-measure nil (text font width))
-(declare-function a2ui-canvas-index-at nil (text font width x y))
+(declare-function a2ui-canvas-measure-rich nil (text spans font width))
+(declare-function a2ui-canvas-index-at nil (text font width x y &optional spans))
 (declare-function a2ui-canvas-caret nil (text font width index))
 (declare-function a2ui-canvas-paint nil (target w h scale ops &optional clip))
 (declare-function a2ui-canvas-buffer nil (w h &optional pixels))
@@ -366,11 +378,20 @@ HOVER are the keys of the focused and the hovered node, or nil.
 MODAL is the buffer of the Modal a Button opened, or nil.  THEME
 and FONTS are cached from the faces until the next rebuild.
 
+The other slots are for the TextField edited in place.  FIELD is the
+hidden buffer that holds its value, point and mark, and FIELD-KEY
+the key of the field, or nil when no field is edited.  FIELD-MODEL
+is the value the field had in the data model when the hidden buffer
+last took it or wrote it.  FIELD-SCROLL is how many pixels the text
+is scrolled left so the caret shows, and FIELD-COMPOSING the text an
+input method composes at point, or nil.
+
 A strip whose OPS are (native . X) is a line that shows a native
 image, SPEC, X pixels from the left, in place of canvas strips: see
 :slots in `a2ui-canvas-layout-surface'."
   session surface-id buffer width scale strips layout nodes
-  focus hover modal timer theme fonts)
+  focus hover modal timer theme fonts
+  field field-key field-model (field-scroll 0) field-composing)
 
 (defvar a2ui-canvas--views (make-hash-table :test 'eq :weakness 'key)
   "Canvas views by session: a table from surface id to view.")
@@ -392,16 +413,8 @@ image, SPEC, X pixels from the left, in place of canvas strips: see
 
 (defun a2ui-canvas--colour (spec &optional frame)
   "Return colour SPEC as an opaque ARGB fixnum, or nil.
-SPEC is a colour name or a colour spec such as \"#rrggbb\".  It is
-parsed with `color-values-from-color-spec' first, which needs no
-frame, and with `color-values' on FRAME after that."
-  (when (and (stringp spec) (not (string-prefix-p "unspecified" spec)))
-    (when-let* ((rgb (or (color-values-from-color-spec spec)
-                         (ignore-errors (color-values spec frame)))))
-      (logior #xFF000000
-              (ash (ash (nth 0 rgb) -8) 16)
-              (ash (ash (nth 1 rgb) -8) 8)
-              (ash (nth 2 rgb) -8)))))
+See `a2ui-canvas-layout-colour', which does the work on FRAME."
+  (a2ui-canvas-layout-colour spec frame))
 
 (defun a2ui-canvas--face-colour (face attribute &optional frame)
   "Return the ARGB colour of FACE's ATTRIBUTE on FRAME, or nil.
@@ -519,8 +532,12 @@ click, so `a2ui-canvas-mode-map' binds the mouse events after it
 too.")
 
 (defun a2ui-canvas--help-echo (node)
-  "Return the tooltip of interactive NODE."
-  (let ((label (or (a2ui-canvas-layout--prop node :label) "")))
+  "Return the tooltip of interactive NODE.
+It is NODE's :help-echo, else its label or text, else its type."
+  (let ((label (or (a2ui-canvas-layout--prop node :help-echo)
+                   (a2ui-canvas-layout--prop node :label)
+                   (a2ui-canvas-layout--prop node :string)
+                   "")))
     (if (string-empty-p label)
         (a2ui-canvas-node-type node)
       label)))
@@ -742,14 +759,14 @@ fails keeps nil ops, and the next render paints it."
          (nodes (make-hash-table :test 'equal))
          strips)
     (when-let* ((root (plist-get layout :root)))
-      (let ((interactive (mapcar #'car (plist-get layout :interactive))))
-        (a2ui-canvas-layout-walk
-         root (lambda (node)
-                (when (member (a2ui-canvas-node-key node) interactive)
-                  (puthash (a2ui-canvas-node-key node) node nodes))))))
+      (a2ui-canvas-layout-walk
+       root (lambda (node)
+              (when (a2ui-canvas-layout-focus-type node)
+                (puthash (a2ui-canvas-node-key node) node nodes)))))
     (setf (a2ui-canvas-view-layout view) layout
-          (a2ui-canvas-view-nodes view) nodes
-          strips (a2ui-canvas--strips view width height scale)
+          (a2ui-canvas-view-nodes view) nodes)
+    (a2ui-canvas--field-update view)
+    (setf strips (a2ui-canvas--strips view width height scale)
           (a2ui-canvas-view-width view) width
           (a2ui-canvas-view-scale view) scale
           (a2ui-canvas-view-strips view) strips)
@@ -850,8 +867,9 @@ scroll by the user stays where it is.")
 (defun a2ui-canvas--decorations (view)
   "Return the (BOX . OP) entries painted over VIEW's layout.
 They are the hover mark of the hovered node, inside its box in the
-`highlight' colour, and the focus ring of the focused node, around
-its box in the `link' colour."
+`highlight' colour, the text, region and caret of the field edited
+in place, and the focus ring of the focused node, around its box in
+the `link' colour."
   (let ((theme (a2ui-canvas-view-theme view))
         (radius (a2ui-canvas-layout--metric :button-radius))
         out)
@@ -863,6 +881,8 @@ its box in the `link' colour."
                                 (plist-get a2ui-canvas-layout-default-theme :border))
                             2))
               out)))
+    (dolist (entry (a2ui-canvas--field-decorations view))
+      (push entry out))
     (when-let* ((entry (a2ui-canvas--entry view (a2ui-canvas-view-focus view))))
       (pcase-let ((`[,x ,y ,w ,h] (nth 2 entry)))
         (push (cons (vector (- x 3) (- y 3) (+ w 6) (+ h 6))
@@ -926,9 +946,12 @@ Signal a `user-error' when the buffer has none."
 (defun a2ui-canvas-set-focus (view key)
   "Give interactive node KEY of VIEW the focus; nil takes it away.
 Repaint the strips the focus ring left and the strips it meets now,
-and put point on the line of the strip that holds the node."
+and put point on the line of the strip that holds the node.  A
+TextField that gets the focus is edited in place, and one that loses
+it is no longer (see `a2ui-canvas-field-mode')."
   (unless (equal key (a2ui-canvas-view-focus view))
     (setf (a2ui-canvas-view-focus view) key)
+    (a2ui-canvas--field-update view)
     (a2ui-canvas--paint-changed view))
   (a2ui-canvas--follow-focus view t)
   (a2ui-canvas--update-keymap view))
@@ -983,31 +1006,51 @@ its context resolved in NODE's scope."
     (a2ui-render-write surface path
                        (a2ui-bool (not (a2ui-true-p (a2ui-resolve-prop c "value" surface scope)))))))
 
+(defun a2ui-canvas--activatable-p (node)
+  "Return non-nil when RET, SPC and a click activate NODE.
+That is a Button, a CheckBox, or a part with an :activate function."
+  (or (a2ui-canvas-layout--prop node :activate)
+      (member (a2ui-canvas-node-type node) '("Button" "CheckBox"))))
+
 (defun a2ui-canvas--activate (view node)
-  "Activate NODE of VIEW: press a Button, toggle a CheckBox."
-  (pcase (a2ui-canvas-node-type node)
-    ("Button" (a2ui-canvas--press view node))
-    ("CheckBox" (a2ui-canvas--toggle view node))
-    ((or "Chart" "Heatmap" "Diagram")
-     (funcall (cdr (a2ui-canvas--node-commands view node)))
-     (a2ui-canvas--paint-changed view))
-    (type (user-error "A %s cannot be used on the canvas yet; %s shows the surface in vui"
-                      type (substitute-command-keys "\\[a2ui-surface-toggle-renderer]")))))
+  "Activate NODE of VIEW: press a Button, toggle a CheckBox.
+A part with an :activate function, such as a control of the Emacs
+catalog, calls it, and VIEW renders again, for state the data model
+does not hold.  A longText TextField opens its edit buffer.  Any
+other TextField is edited in place."
+  (if-let* ((activate (a2ui-canvas-layout--prop node :activate)))
+      (progn (funcall activate)
+             (a2ui-canvas-schedule view))
+    (pcase (a2ui-canvas-node-type node)
+      ("Button" (a2ui-canvas--press view node))
+      ("CheckBox" (a2ui-canvas--toggle view node))
+      ("TextField" (if (a2ui-canvas-layout--prop node :long)
+                       (a2ui-canvas--edit-text view node)
+                     (a2ui-canvas--field-update view)
+                     (a2ui-canvas--paint-changed view)))
+      ((or "Chart" "Heatmap" "Diagram")
+       (funcall (cdr (a2ui-canvas--node-commands view node)))
+       (a2ui-canvas--paint-changed view))
+      (type (user-error "A %s cannot be used on the canvas yet; %s shows the surface in vui"
+                        type (substitute-command-keys "\\[a2ui-surface-toggle-renderer]"))))))
 
 (defun a2ui-canvas-activate ()
-  "Activate the focused component: press a Button, toggle a CheckBox."
+  "Activate the focused component: press a Button, toggle a CheckBox.
+A control of the Emacs catalog, such as a Section heading or a Diff
+hunk toggle, does what a click on it does.  On a longText field, edit
+its value in a buffer of its own."
   (interactive)
   (let ((view (a2ui-canvas--current-view)))
     (a2ui-canvas--activate view (or (a2ui-canvas-focused-node view)
                                     (user-error "Nothing has focus; TAB moves to a control")))))
 
 (defun a2ui-canvas-press ()
-  "Toggle the focused CheckBox or press the focused Button.
-When neither has focus, scroll as \\`SPC' does in `special-mode'."
+  "Toggle the focused CheckBox or press the focused Button or control.
+When none has focus, scroll as \\`SPC' does in `special-mode'."
   (interactive)
   (let* ((view (a2ui-canvas--current-view))
          (node (a2ui-canvas-focused-node view)))
-    (if (and node (member (a2ui-canvas-node-type node) '("Button" "CheckBox")))
+    (if (and node (a2ui-canvas--activatable-p node))
         (a2ui-canvas--activate view node)
       (call-interactively #'scroll-up-command))))
 
@@ -1030,7 +1073,9 @@ When neither has focus, scroll as \\`SPC' does in `special-mode'."
             (user-error "This field hides its text")
           (a2ui-render-string c "value" (a2ui-canvas--surface view)
                               (a2ui-canvas-node-scope node)))
-      (or (a2ui-canvas-layout--prop node :label) ""))))
+      (or (a2ui-canvas-layout--prop node :label)
+          (a2ui-canvas-layout--prop node :string)
+          ""))))
 
 (defun a2ui-canvas-copy ()
   "Copy the text of the focused component to the kill ring.
@@ -1075,26 +1120,68 @@ box holds the pixel.  Nil means no interactive node is there."
           (setq hit key))))
     hit))
 
+(defun a2ui-canvas--span-at (spans index)
+  "Return the :link of the span of SPANS that holds character INDEX, or nil."
+  (cl-loop for span across spans
+           when (and (<= (aref span 0) index) (< index (aref span 1)))
+           thereis (plist-get (aref span 2) :link)))
+
+(defun a2ui-canvas-link-at (view x y)
+  "Return the link id of the text under surface pixel X Y of VIEW, or nil.
+The text is that of a node whose spans carry a :link.  The module's
+`a2ui-canvas-index-at' maps the pixel to a character index of the
+wrapped text, and the index gives the span.  The index is the caret
+place nearest the pixel, so the character before it counts too."
+  (when-let* ((root (plist-get (a2ui-canvas-view-layout view) :root)))
+    (catch 'found
+      (a2ui-canvas-layout-walk
+       root
+       (lambda (node)
+         (when-let* ((spans (a2ui-canvas-layout--prop node :spans))
+                     ((cl-some (lambda (span) (plist-get (aref span 2) :link)) spans)))
+           (pcase-let ((`[,bx ,by ,bw ,bh] (a2ui-canvas-node-box node)))
+             (when (and (<= bx x) (< x (+ bx bw)) (<= by y) (< y (+ by bh)))
+               (let ((index (a2ui-canvas-index-at (a2ui-canvas-layout--prop node :string)
+                                                  (a2ui-canvas-layout--prop node :font)
+                                                  bw (- x bx) (- y by) spans)))
+                 (throw 'found (or (a2ui-canvas--span-at spans index)
+                                   (a2ui-canvas--span-at spans (1- index))))))))))
+      nil)))
+
+(defun a2ui-canvas--follow-link (link)
+  "Open LINK, a URL from a link span, after asking, as vui's links do."
+  (condition-case err
+      (a2ui-open-url link)
+    (a2ui-error (message "%s" (error-message-string err)))))
+
 (defun a2ui-canvas-mouse-click (event)
   "Focus and activate the component under the click EVENT.
-A Button is pressed, a CheckBox toggled.  A click where no
-interactive component is does nothing."
+A Button is pressed, a CheckBox toggled, and a control of the Emacs
+catalog does what RET does on it.  A click in a TextField puts its
+caret at the character under the mouse.  A click on a datum of a
+Chart, Heatmap or Diagram sends its action.  A click on a link in
+styled text opens the link.  A click anywhere else does nothing."
   (interactive "e")
   (let ((window (posn-window (event-start event))))
     (when (and (windowp window) (window-live-p window))
       (select-window window)))
   (when-let* ((view (a2ui-canvas--event-view event))
               ((a2ui-canvas-view-layout view))
-              (xy (a2ui-canvas--event-xy view event))
-              (key (a2ui-canvas-hit view (car xy) (cdr xy)))
+              (xy (a2ui-canvas--event-xy view event)))
+    (if-let* ((key (a2ui-canvas-hit view (car xy) (cdr xy)))
               (node (gethash key (a2ui-canvas-view-nodes view))))
-    (a2ui-canvas-set-focus view key)
-    (cond
-     ((member (a2ui-canvas-node-type node) '("Button" "CheckBox"))
-      (a2ui-canvas--activate view node))
-     ((a2ui-canvas-layout-chart-p node)
-      (when-let* ((index (a2ui-canvas-layout-datum-at node (car xy) (cdr xy))))
-        (a2ui-canvas--datum-act view node index))))))
+        (progn
+          (a2ui-canvas-set-focus view key)
+          (cond ((a2ui-canvas--activatable-p node)
+                 (a2ui-canvas--activate view node))
+                ((equal key (a2ui-canvas-view-field-key view))
+                 (a2ui-canvas--field-click view node (car xy) (cdr xy)))
+                ((a2ui-canvas-layout-chart-p node)
+                 (when-let* ((index (a2ui-canvas-layout-datum-at node (car xy) (cdr xy))))
+                   (a2ui-canvas--datum-act view node index)))))
+      (when-let* ((link (and (fboundp 'a2ui-canvas-index-at)
+                             (a2ui-canvas-link-at view (car xy) (cdr xy)))))
+        (a2ui-canvas--follow-link link)))))
 
 (defun a2ui-canvas-mouse-move (event)
   "Mark the interactive component under the mouse movement EVENT.
@@ -1213,6 +1300,403 @@ index in its hotspots, cells or node areas."
               (index (a2ui-canvas-layout-datum-at node x y)))
     (cons key index)))
 
+;;;;;; Fields
+
+;; Section 5.3 of the design.  The focused TextField is edited in
+;; place.  A hidden buffer holds its value, point and mark, and
+;; `a2ui-canvas-field-mode' sends the editing commands there through
+;; `a2ui-canvas-field-edit'.  After each command the value goes to the
+;; data model, and the field is painted from the hidden buffer, with
+;; the caret and the region, over what the layout drew.  A longText
+;; field is not edited in place: RET and C-c \\=' edit it in a buffer
+;; of its own, as in vui.
+
+(defconst a2ui-canvas-field-commands
+  '(self-insert-command
+    forward-char backward-char right-char left-char
+    forward-word backward-word right-word left-word
+    move-beginning-of-line move-end-of-line beginning-of-line end-of-line
+    beginning-of-buffer end-of-buffer
+    delete-char delete-forward-char delete-backward-char
+    backward-delete-char-untabify
+    kill-line kill-whole-line kill-word backward-kill-word
+    kill-region kill-ring-save yank yank-pop
+    undo undo-only undo-redo
+    transpose-chars transpose-words
+    upcase-word downcase-word capitalize-word
+    set-mark-command exchange-point-and-mark mark-whole-buffer
+    just-one-space delete-horizontal-space cycle-spacing)
+  "The editing commands that run in the hidden buffer of a focused field.
+While a TextField is edited in place, `a2ui-canvas-field-mode-map'
+remaps them to `a2ui-canvas-field-edit'.  Other commands keep their
+usual meaning.")
+
+(defvar a2ui-canvas-field-mode-map
+  (let ((map (make-keymap)))
+    ;; Printing characters insert themselves, also those that
+    ;; `special-mode' and `a2ui-canvas-mode' bind, such as q and SPC.
+    ;; The remap below then sends them to the field.
+    (set-char-table-range (nth 1 map) (cons ?\s ?~) #'self-insert-command)
+    (set-char-table-range (nth 1 map) (cons 160 (max-char t)) #'self-insert-command)
+    (dolist (command a2ui-canvas-field-commands)
+      (define-key map (vector 'remap command) #'a2ui-canvas-field-edit))
+    ;; Keys that the surface's modes bind to other commands.
+    (define-key map (kbd "DEL") #'delete-backward-char)
+    (define-key map (kbd "M-w") #'kill-ring-save)
+    (define-key map (kbd "RET") #'a2ui-canvas-field-submit)
+    (define-key map (kbd "C-g") #'a2ui-canvas-field-quit)
+    ;; The NS port's input methods send the text they compose.
+    (define-key map [ns-put-working-text] #'a2ui-canvas-field-put-working-text)
+    (define-key map [ns-unput-working-text] #'a2ui-canvas-field-unput-working-text)
+    map)
+  "Keymap of `a2ui-canvas-field-mode'.")
+
+(define-minor-mode a2ui-canvas-field-mode
+  "Minor mode of a canvas surface buffer whose focused TextField is edited.
+The canvas turns it on when a TextField gets the focus, and off when
+the field loses it.  The editing commands of
+`a2ui-canvas-field-commands' run in the field's hidden buffer, with
+the same prefix argument.  Other commands keep their meaning, so
+\\[execute-extended-command] still works.  TAB and S-TAB move to the
+next and the previous control.  \\<a2ui-canvas-field-mode-map>\
+\\[a2ui-canvas-field-submit] leaves the field and presses the
+surface's primary Button, and \\[a2ui-canvas-field-quit] leaves it.
+
+\\{a2ui-canvas-field-mode-map}"
+  :lighter nil
+  :keymap a2ui-canvas-field-mode-map)
+
+(defun a2ui-canvas--field-node (view)
+  "Return VIEW's focused node when it is a TextField edited in place.
+A longText field is not, and gives nil."
+  (when-let* ((node (a2ui-canvas-focused-node view)))
+    (and (equal (a2ui-canvas-node-type node) "TextField")
+         (not (a2ui-canvas-layout--prop node :long))
+         node)))
+
+(defun a2ui-canvas--field-value (view node)
+  "Return the value of TextField NODE of VIEW, a string."
+  (a2ui-render-string (a2ui-canvas-node-component node) "value"
+                      (a2ui-canvas--surface view) (a2ui-canvas-node-scope node)))
+
+(defun a2ui-canvas--field-buffer (view)
+  "Return VIEW's hidden field buffer, made when it has none.
+Its name starts with a space, so it is hidden, and undo is on."
+  (let ((buffer (a2ui-canvas-view-field view)))
+    (unless (buffer-live-p buffer)
+      (setq buffer (generate-new-buffer " *a2ui-field*"))
+      (with-current-buffer buffer
+        (buffer-enable-undo))
+      (setf (a2ui-canvas-view-field view) buffer))
+    buffer))
+
+(defun a2ui-canvas--field-text (buffer)
+  "Return the text of field BUFFER, without properties."
+  (with-current-buffer buffer
+    (buffer-substring-no-properties (point-min) (point-max))))
+
+(defun a2ui-canvas--field-load (buffer text &optional fresh)
+  "Put TEXT in field BUFFER.
+When FRESH, point goes to the end and the mark is deactivated.
+Otherwise point stays where it was, or at the end when the text is
+shorter.  Undo forgets what came before a change of the text."
+  (with-current-buffer buffer
+    (unless (equal text (a2ui-canvas--field-text buffer))
+      (let ((pos (point)))
+        (let ((buffer-undo-list t))
+          (erase-buffer)
+          (insert text))
+        (goto-char (min pos (point-max))))
+      (setq buffer-undo-list nil))
+    (when fresh
+      (goto-char (point-max))
+      (deactivate-mark)
+      (setq buffer-undo-list nil))))
+
+(defun a2ui-canvas--field-update (view)
+  "Make VIEW edit its focused TextField in place, or stop editing.
+A field that just got the focus gets its value in the hidden buffer,
+with point at the end.  When the data model's value of the edited
+field changed since the hidden buffer took it or wrote it, as when
+the agent sets it, the hidden buffer takes the new value.
+`a2ui-canvas-field-mode' is on in VIEW's buffer exactly while a
+field is edited."
+  (let ((node (a2ui-canvas--field-node view))
+        (buffer (a2ui-canvas-view-buffer view)))
+    (if (null node)
+        (setf (a2ui-canvas-view-field-key view) nil
+              (a2ui-canvas-view-field-model view) nil
+              (a2ui-canvas-view-field-scroll view) 0
+              (a2ui-canvas-view-field-composing view) nil)
+      (let ((key (a2ui-canvas-node-key node))
+            (value (a2ui-canvas--field-value view node))
+            (field (a2ui-canvas--field-buffer view)))
+        (cond ((not (equal key (a2ui-canvas-view-field-key view)))
+               (a2ui-canvas--field-load field value t)
+               (setf (a2ui-canvas-view-field-key view) key
+                     (a2ui-canvas-view-field-model view) value
+                     (a2ui-canvas-view-field-scroll view) 0
+                     (a2ui-canvas-view-field-composing view) nil))
+              ((not (equal value (a2ui-canvas-view-field-model view)))
+               (a2ui-canvas--field-load field value)
+               (setf (a2ui-canvas-view-field-model view) value)))))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (let ((on (and node t)))
+          (unless (eq on a2ui-canvas-field-mode)
+            (a2ui-canvas-field-mode (if on 1 -1))))))))
+
+(defun a2ui-canvas--field-commit (view node)
+  "Write the text of VIEW's field NODE to the data model, and repaint.
+The write goes through `a2ui-render-write', so the field's checks
+show their failures as in vui.  Nothing is written when the text is
+the value the data model holds.  A field whose value is bound to no
+path keeps its text only in the hidden buffer."
+  (let* ((text (a2ui-canvas--field-text (a2ui-canvas--field-buffer view)))
+         (surface (a2ui-canvas--surface view))
+         (c (a2ui-canvas-node-component node))
+         (scope (a2ui-canvas-node-scope node))
+         (path (a2ui-binding-path c "value" scope)))
+    (setf (a2ui-canvas-view-field-composing view) nil)
+    (when (and path (not (equal text (a2ui-canvas-view-field-model view))))
+      (setf (a2ui-canvas-view-field-model view) text)
+      (a2ui-render-write surface path text (a2ui-canvas-node-key node)
+                         (lambda () (a2ui-render-text-field-failures c surface scope))
+                         view))
+    (a2ui-canvas-render view)))
+
+(defun a2ui-canvas-field-edit (&optional arg)
+  "Run the editing command of this key in the focused field.
+The command is the one `a2ui-canvas-field-mode-map' remapped, and it
+runs in the field's hidden buffer with the prefix argument ARG and
+the same `last-command-event'.  `this-command' becomes that command,
+so `yank-pop', `undo' and kill appending see it after it.  Then the
+text goes to the data model and the field is painted again."
+  (interactive "P")
+  (let* ((view (a2ui-canvas--current-view))
+         (node (or (a2ui-canvas--field-node view)
+                   (user-error "No text field has focus")))
+         (command (if (memq this-original-command '(nil a2ui-canvas-field-edit))
+                      #'self-insert-command
+                    this-original-command)))
+    (setq this-command command)
+    (unwind-protect
+        (with-current-buffer (a2ui-canvas--field-buffer view)
+          ;; The command loop deactivates the mark only in the
+          ;; surface buffer, so do it here after a change.
+          (setq deactivate-mark nil)
+          (let ((current-prefix-arg arg))
+            (call-interactively command))
+          (when deactivate-mark
+            (deactivate-mark)))
+      (a2ui-canvas--field-commit view node))))
+
+(defun a2ui-canvas--primary-button (view)
+  "Return the first primary Button of VIEW's surface, or nil."
+  (cl-loop for key in (a2ui-canvas-focus-keys view)
+           for node = (gethash key (a2ui-canvas-view-nodes view))
+           when (and node (equal (a2ui-canvas-node-type node) "Button")
+                     (eq (a2ui-canvas-layout--prop node :variant) 'primary))
+           return node))
+
+(defun a2ui-canvas-field-submit ()
+  "Leave the focused field, and press the surface's primary Button.
+The focus moves to that Button.  Without a primary Button, the field
+only loses the focus."
+  (interactive)
+  (let* ((view (a2ui-canvas--current-view))
+         (primary (a2ui-canvas--primary-button view)))
+    (a2ui-canvas-set-focus view (and primary (a2ui-canvas-node-key primary)))
+    (when primary
+      (a2ui-canvas--press view primary))))
+
+(defun a2ui-canvas-field-quit ()
+  "Leave the focused field.  Nothing else happens."
+  (interactive)
+  (a2ui-canvas-set-focus (a2ui-canvas--current-view) nil))
+
+(defvar ns-working-text)                ; nsterm.m
+
+(defun a2ui-canvas-field-put-working-text ()
+  "Show the text the NS input method composes at the field's caret.
+The text is not in the field's value until the input method commits
+it, as a key event."
+  (interactive)
+  (let ((view (a2ui-canvas--current-view)))
+    (setf (a2ui-canvas-view-field-composing view)
+          (let ((text (bound-and-true-p ns-working-text)))
+            (and (stringp text) (not (string-empty-p text)) text)))
+    (a2ui-canvas--paint-changed view)))
+
+(defun a2ui-canvas-field-unput-working-text ()
+  "Stop showing the text the NS input method composes."
+  (interactive)
+  (let ((view (a2ui-canvas--current-view)))
+    (setf (a2ui-canvas-view-field-composing view) nil)
+    (a2ui-canvas--paint-changed view)))
+
+;;;;;;; Caret and painting
+
+(defun a2ui-canvas--module-text-p ()
+  "Return non-nil when canvas views measure text with the module."
+  (and (eq a2ui-canvas-measure-function #'a2ui-canvas-layout-module-measure)
+       (fboundp 'a2ui-canvas-caret)
+       (fboundp 'a2ui-canvas-index-at)))
+
+(defun a2ui-canvas--caret (text font index)
+  "Return [X Y H], the caret before character INDEX of TEXT in FONT.
+The text is not wrapped.  The module's `a2ui-canvas-caret' gives it
+when views measure with the module.  Otherwise it comes from
+`a2ui-canvas-measure-function', as with the fake measurer of tests."
+  (or (and (a2ui-canvas--module-text-p)
+           (a2ui-canvas-caret text font 0 index))
+      (let* ((before (substring text 0 (max 0 (min index (length text)))))
+             (start (1+ (or (cl-position ?\n before :from-end t) -1)))
+             (line-h (aref (funcall a2ui-canvas-measure-function "" font 0) 1)))
+        (vector (aref (funcall a2ui-canvas-measure-function (substring before start) font 0) 0)
+                (* line-h (cl-count ?\n before))
+                line-h))))
+
+(defun a2ui-canvas--index-at (text font x y)
+  "Return the index of the character of unwrapped TEXT in FONT at X Y.
+The module's `a2ui-canvas-index-at' gives it when views measure with
+the module.  Otherwise it is the caret position nearest to X on the
+line at Y."
+  (or (and (a2ui-canvas--module-text-p)
+           (a2ui-canvas-index-at text font 0 x y))
+      (let (best best-off)
+        (dotimes (i (1+ (length text)))
+          (pcase-let* ((`[,cx ,cy ,ch] (a2ui-canvas--caret text font i))
+                       (off (+ (abs (- cx x))
+                               (if (and (<= cy y) (< y (+ cy ch))) 0 1.0e6))))
+            (when (or (null best-off) (< off best-off))
+              (setq best i best-off off))))
+        best)))
+
+(defun a2ui-canvas--field-inner (node)
+  "Return [X Y W H], the box of the text inside TextField NODE."
+  (let ((hit (a2ui-canvas-layout--prop node :hit))
+        (px (a2ui-canvas-layout--metric :field-padding-x))
+        (py (a2ui-canvas-layout--metric :field-padding-y)))
+    (vector (+ (aref hit 0) px) (+ (aref hit 1) py)
+            (max 1 (- (aref hit 2) (* 2 px))) (max 1 (- (aref hit 3) (* 2 py))))))
+
+(defun a2ui-canvas--field-display (node text)
+  "Return TEXT of field NODE as painted.
+An obscured field shows a bullet for each character."
+  (if (equal (gethash "variant" (a2ui-canvas-node-component node)) "obscured")
+      (make-string (length text) ?•)
+    text))
+
+(defun a2ui-canvas--field-decorations (view)
+  "Return the (BOX . OP) entries that paint the field VIEW edits.
+They clip to the text box inside the field, fill it, and paint the
+region in the `region' colour, the text of the hidden buffer with
+the composed text at point, underlined, and the caret in the
+`cursor' colour.
+The text scrolls left so that the caret shows.  Every entry has the
+text box as its box, so a strip that holds one holds all."
+  (when-let* ((key (a2ui-canvas-view-field-key view))
+              (node (gethash key (a2ui-canvas-view-nodes view)))
+              ((a2ui-canvas-layout--prop node :hit))
+              (buffer (a2ui-canvas-view-field view))
+              ((buffer-live-p buffer)))
+    (pcase-let* ((theme (a2ui-canvas-view-theme view))
+                 (colour (lambda (role)
+                           (or (plist-get theme role)
+                               (plist-get a2ui-canvas-layout-default-theme role)
+                               (plist-get theme :foreground))))
+                 (font (a2ui-canvas-layout--prop node :font))
+                 (inner (a2ui-canvas--field-inner node))
+                 (`[,ix ,iy ,iw ,ih] inner)
+                 (text (a2ui-canvas--field-text buffer))
+                 (pt (with-current-buffer buffer (1- (point))))
+                 (region (with-current-buffer buffer
+                           (and (region-active-p) (/= (mark) (point))
+                                (cons (1- (region-beginning)) (1- (region-end))))))
+                 (composing (or (a2ui-canvas-view-field-composing view) ""))
+                 (display (a2ui-canvas--field-display
+                           node (concat (substring text 0 pt) composing (substring text pt))))
+                 (shift (lambda (i) (if (> i pt) (+ i (length composing)) i)))
+                 (caret (a2ui-canvas--caret display font (+ pt (length composing))))
+                 (total (aref (funcall a2ui-canvas-measure-function display font 0) 0))
+                 (scroll (min (a2ui-canvas-view-field-scroll view) (max 0 (- total iw -1))))
+                 (cx (aref caret 0))
+                 (out nil))
+      (cond ((< cx scroll) (setq scroll cx))
+            ((> cx (+ scroll iw -1)) (setq scroll (- cx iw -1))))
+      (setf (a2ui-canvas-view-field-scroll view) scroll)
+      (push (vconcat [clip] inner) out)
+      (push (vector 'rect ix iy iw ih (funcall colour :background)) out)
+      (when region
+        (let ((from (a2ui-canvas--caret display font (funcall shift (car region))))
+              (to (a2ui-canvas--caret display font (funcall shift (cdr region)))))
+          (push (vector 'rect (+ ix (- (aref from 0) scroll)) (+ iy (aref from 1))
+                        (max 1 (- (aref to 0) (aref from 0))) (aref from 2)
+                        (funcall colour :region))
+                out)))
+      (push (vector 'text (- ix scroll) iy 0 font (funcall colour :foreground) display) out)
+      ;; Composed text is underlined, as `ns-working-text-face' does.
+      (unless (string-empty-p composing)
+        (let* ((from (a2ui-canvas--caret display font pt))
+               (y (+ iy (aref from 1) (aref from 2) -1)))
+          (push (vector 'line (+ ix (- (aref from 0) scroll)) y (+ ix (- cx scroll)) y
+                        (funcall colour :foreground) 1)
+                out)))
+      (push (vector 'rect (+ ix (- cx scroll)) (+ iy (aref caret 1)) 1 (aref caret 2)
+                    (funcall colour :cursor))
+            out)
+      (push (vector 'unclip) out)
+      (mapcar (lambda (op) (cons inner op)) (nreverse out)))))
+
+(defun a2ui-canvas--field-click (view node x y)
+  "Put the caret of VIEW's edited field NODE at surface pixel X Y.
+The mark is deactivated, and the field painted again."
+  (pcase-let* ((`[,ix ,iy ,_ ,_] (a2ui-canvas--field-inner node))
+               (buffer (a2ui-canvas--field-buffer view))
+               (display (a2ui-canvas--field-display node (a2ui-canvas--field-text buffer)))
+               (index (a2ui-canvas--index-at display (a2ui-canvas-layout--prop node :font)
+                                             (+ (- x ix) (a2ui-canvas-view-field-scroll view))
+                                             (max 0 (- y iy)))))
+    (with-current-buffer buffer
+      (goto-char (1+ (max 0 (min index (buffer-size)))))
+      (deactivate-mark))
+    (a2ui-canvas--paint-changed view)))
+
+;;;;;;; Edit buffer
+
+(defun a2ui-canvas--edit-text (view node)
+  "Edit the value of TextField NODE of VIEW in a buffer of its own.
+This is vui's edit buffer, for longText fields.  The new text is
+written to the data model on commit, unless the surface was deleted
+meanwhile.  An obscured field cannot be edited there."
+  (let* ((surface (a2ui-canvas--surface view))
+         (c (a2ui-canvas-node-component node))
+         (scope (a2ui-canvas-node-scope node))
+         (path (a2ui-binding-path c "value" scope))
+         (label (a2ui-render-string c "label" surface scope)))
+    (when (equal (gethash "variant" c) "obscured")
+      (user-error "This field hides its text"))
+    (a2ui-vui-edit-text (if (string-empty-p label) (gethash "id" c) label)
+                        (a2ui-canvas--field-value view node)
+                        (lambda (text)
+                          (when (eq surface (a2ui-session-surface
+                                             (a2ui-surface-session surface)
+                                             (a2ui-surface-id surface)))
+                            (a2ui-render-write surface path text))))))
+
+(defun a2ui-canvas-edit-text ()
+  "Edit the focused text field's value in a buffer of its own.
+This is the way to edit a longText field, as in vui.
+\\<a2ui-edit-mode-map>\\[a2ui-edit-commit] there saves the text, \
+and \\[a2ui-edit-abort] cancels."
+  (interactive)
+  (let* ((view (a2ui-canvas--current-view))
+         (node (a2ui-canvas-focused-node view)))
+    (unless (and node (equal (a2ui-canvas-node-type node) "TextField"))
+      (user-error "No text field has focus; TAB moves to one"))
+    (a2ui-canvas--edit-text view node)))
+
 ;;;;;; Renderer toggle
 
 (defun a2ui-surface-toggle-renderer ()
@@ -1233,6 +1717,7 @@ Hot spots of a strip's :map prefix their mouse events with
   "SPC" #'a2ui-canvas-press
   "<escape>" #'a2ui-canvas-close-modal
   "M-w" #'a2ui-canvas-copy
+  "C-c '" #'a2ui-canvas-edit-text
   "C-c C-t" #'a2ui-surface-toggle-renderer
   "<down-mouse-1>" #'ignore
   "<mouse-1>" #'a2ui-canvas-mouse-click
@@ -1267,6 +1752,8 @@ An existing `on-change-fn' keeps being called."
     (when-let* ((timer (a2ui-canvas-view-timer view)))
       (cancel-timer timer)
       (setf (a2ui-canvas-view-timer view) nil))
+    (when (buffer-live-p (a2ui-canvas-view-field view))
+      (kill-buffer (a2ui-canvas-view-field view)))
     (when-let* ((views (gethash (a2ui-canvas-view-session view) a2ui-canvas--views)))
       (when (eq (gethash (a2ui-canvas-view-surface-id view) views) view)
         (remhash (a2ui-canvas-view-surface-id view) views)))))
@@ -1281,8 +1768,11 @@ An existing `on-change-fn' keeps being called."
   "Major mode of buffers that show an A2UI surface on canvas strips.
 Each buffer line is one strip of the surface.  \\`g' repaints it.
 TAB and S-TAB move the focus, RET and SPC press a Button or toggle a
-CheckBox, and a click does the same.  \\`M-w' copies the focused
-component's text, and \\[a2ui-canvas-close-modal] closes an open Modal.
+CheckBox, and a click does the same.  A focused TextField is edited
+in place with the usual editing keys (see `a2ui-canvas-field-mode'),
+and \\[a2ui-canvas-edit-text] edits a longText field in a buffer of
+its own.  \\`M-w' copies the focused component's text, and
+\\[a2ui-canvas-close-modal] closes an open Modal.
 
 \\{a2ui-canvas-mode-map}"
   (setq-local line-spacing 0
