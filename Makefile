@@ -3,6 +3,9 @@
 # The Lisp package needs no build step: Eldev compiles and tests it.
 # This file builds the optional canvas module, which needs a C
 # compiler, pkg-config, and the development files of Cairo and Pango.
+# When pkg-config finds librsvg-2.0, the module is built with it
+# (-DA2UI_HAVE_RSVG) and paints Diagrams' SVG itself; without it, a
+# Diagram is a native image between two canvas strips.
 #
 #   make canvas-module            build a2ui-canvas-module.<suffix>
 #   make canvas-module EMACS=...  build against another Emacs
@@ -21,7 +24,9 @@ PKG_CONFIG ?= pkg-config
 CFLAGS ?= -O2
 LDFLAGS ?=
 
-CANVAS_PACKAGES = cairo pangocairo
+RSVG := $(shell $(PKG_CONFIG) --exists librsvg-2.0 2>/dev/null && echo yes)
+CANVAS_PACKAGES = cairo pangocairo $(if $(RSVG),librsvg-2.0)
+CANVAS_DEFINES = $(if $(RSVG),-DA2UI_HAVE_RSVG)
 CANVAS_SOURCE = module/a2ui-canvas-module.c
 
 # The real path of the Emacs binary, then the include directories of
@@ -44,7 +49,7 @@ $(CANVAS_MODULE): $(CANVAS_SOURCE)
 	  { echo "$(EMACS) cannot load dynamic modules" >&2; exit 1; }
 	@test -n "$(EMACS_INCLUDE)" || \
 	  { echo "No emacs-module.h near $(EMACS_BIN); set EMACS_INCLUDE" >&2; exit 1; }
-	$(CC) $(CFLAGS) -fPIC -shared -I$(EMACS_INCLUDE_DIR) \
+	$(CC) $(CFLAGS) -fPIC -shared -I$(EMACS_INCLUDE_DIR) $(CANVAS_DEFINES) \
 	  $$($(PKG_CONFIG) --cflags $(CANVAS_PACKAGES)) \
 	  -o $@ $< $(LDFLAGS) $$($(PKG_CONFIG) --libs $(CANVAS_PACKAGES)) -lm
 
