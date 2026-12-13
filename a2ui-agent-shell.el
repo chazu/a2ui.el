@@ -43,6 +43,9 @@
 (require 'a2ui-tools)
 (require 'a2ui-mcp)
 (require 'a2ui-vui)
+;; a2ui attaches the renderer to each new host and loads the Emacs
+;; catalog.  Without it, a host shows no surface.
+(require 'a2ui)
 
 (defcustom a2ui-agent-shell-auto-approve t
   "When non-nil, agents may use a2ui's tools without asking each time.

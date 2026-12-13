@@ -264,6 +264,9 @@ REPLY gets nil for a notification."
 Calling it again shows the same endpoint."
   (interactive)
   (unless (and a2ui-mcp-host a2ui-mcp--terminal-url (a2ui-mcp-running-p))
+    ;; a2ui attaches the renderer to each new host and loads the Emacs
+    ;; catalog.  a2ui requires this file, so load it here, not above.
+    (require 'a2ui)
     (setq a2ui-mcp-host (a2ui-tools-host-create :name "mcp" :directory default-directory)
           a2ui-mcp--terminal-url (a2ui-mcp-register a2ui-mcp-host a2ui-mcp-token)))
   (let ((url a2ui-mcp--terminal-url))
