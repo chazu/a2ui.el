@@ -226,6 +226,9 @@ Its session is announced through `a2ui-agui-session-functions'."
   (let ((agent (a2ui-agui--make :name name :config config
                                 :thread-id (a2ui-agui--uuid)
                                 :status "idle")))
+    ;; a2ui attaches the renderer to each new session and loads the
+    ;; Emacs catalog.  a2ui requires this file, so load it here, not above.
+    (require 'a2ui)
     (setf (a2ui-agui-agent-session agent)
           (a2ui-session-create
            :name name

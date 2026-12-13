@@ -43,6 +43,9 @@
 (require 'subr-x)
 (require 'a2ui-tools)
 (require 'a2ui-vui)
+;; a2ui attaches the renderer to each new host and loads the Emacs
+;; catalog.  Without it, a host shows no surface.
+(require 'a2ui)
 
 (defcustom a2ui-gptel-send-actions t
   "When non-nil, send button presses to the model as chat messages.
