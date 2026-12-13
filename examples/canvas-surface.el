@@ -26,7 +26,8 @@
 ;; 2. Its colours and fonts follow your theme.  M-x load-theme
 ;;    repaints it.
 ;; 3. The "Ticks" row counts up for 30 s.  Only its strip repaints.
-;; 4. C-v, M-v and the mouse wheel scroll it like lines.
+;; 4. C-v, M-v and the mouse wheel scroll it like lines.  The wheel
+;;    scrolls also when the pointer is over a control.
 ;; 5. Resizing the window lays it out again at the new width.
 ;; 6. TAB and S-TAB move a focus ring in the `link' colour between
 ;;    the Name field, the check box and the Send button.  RET or SPC
@@ -45,8 +46,8 @@
 ;; With the environment variable A2UI_CANVAS_CHECK set to a
 ;; directory, the demo checks itself instead: it reads pixels back
 ;; from the strips, counts the strips that a data change refreshes,
-;; scrolls, moves the focus, clicks and hovers at real window
-;; positions (from `posn-at-x-y'), writes check.log in that directory
+;; scrolls, moves the focus, clicks, hovers and turns the wheel at
+;; real window positions (from `posn-at-x-y'), writes check.log in that directory
 ;; and exits with status 0 when every check passed.  Each step has a time limit, and the
 ;; log is written after every step.
 ;;
@@ -380,6 +381,43 @@ the header line's height is added."
                                  "a click on the check box sets /agree to %S"
                                  (a2ui-get surface "/agree"))
     (a2ui-canvas-render view)
+    (redisplay t)
+    (a2ui-canvas-surface--check-wheel view window dir)))
+
+(defun a2ui-canvas-surface--check-wheel (view window dir)
+  "Check that the wheel over VIEW's Send button scrolls WINDOW; log to DIR.
+Emacs reads the event as the command loop does, from
+`unread-command-events', so it puts the hot spot's id before it.
+The event is wheel-down, which shows later text.  Then the window
+goes back to the top.
+
+Emacs puts the prefix only before an event whose symbol has the
+`event-kind' mouse-click.  Emacs gives that kind to wheel-down when
+it makes the first real wheel event (make_lispy_event in keyboard.c).
+Before that, the check gives the kind itself."
+  (let ((kind (get 'wheel-down 'event-kind)))
+    (unless kind
+      (put 'wheel-down 'event-kind 'mouse-click))
+    (a2ui-canvas-surface--say dir "event kind of wheel-down: %S, now %S"
+                              kind (get 'wheel-down 'event-kind)))
+  (let* ((posn (a2ui-canvas-surface--posn view window "send@"))
+         (event (list 'wheel-down posn))
+         (keys (let ((unread-command-events (list event)))
+                 (read-key-sequence-vector nil)))
+         (command (key-binding keys t nil posn))
+         (before (window-start window)))
+    (when (commandp command)
+      (let ((last-input-event (aref keys (1- (length keys)))))
+        (call-interactively command nil keys)))
+    (redisplay t)
+    (a2ui-canvas-surface--expect
+     dir (and (equal (append keys nil) (list a2ui-canvas--area event))
+              (eq command #'a2ui-canvas-mouse-pass-through)
+              (> (window-start window) before))
+     "a wheel event over Send (keys %s) runs %S and scrolls the window start from %d to %d"
+     (key-description keys) command before (window-start window))
+    (goto-char (point-min))
+    (set-window-start window (point-min))
     (redisplay t)))
 
 (defvar ns-working-text)

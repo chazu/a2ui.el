@@ -6,6 +6,7 @@
 - The new option `a2ui-renderer` chooses the renderer: `auto` (the canvas where the frame can show it, else vui), `canvas` (says why when it falls back to vui) or `vui`. The choice applies to surface buffers, and to inline surfaces in gptel and agent-shell, which become read-only canvas lines in the chat.
 - `C-c C-t` (`a2ui-surface-toggle-renderer`) shows the surface at point in the other renderer, in the same buffer or at the same place in a chat. The data model is kept, and only the focus is lost.
 - Inside a canvas surface, isearch, the region and screen readers do not work, because its text is pixels. `M-w` copies the focused component's text, and `C-c C-t` shows the surface as text.
+- In a canvas surface, the mouse wheel now scrolls also when the pointer is over a control, in a surface buffer and inline in a chat. Other mouse events over a control, such as mouse-2 and mouse-3, run what they run next to it, and no event shows "is undefined".
 - New options for the canvas: `a2ui-canvas-hidpi`, `a2ui-canvas-max-width` and `a2ui-canvas-strip-height`.
 - For package authors: `a2ui-show-surface` and `a2ui-insert-surface` pick the renderer. `a2ui-vui-insert-surface` is now another name for `a2ui-insert-surface`, which returns a vui instance or a canvas view. Use `a2ui-render-inline-bounds` for the region of either, not `vui--inline-bounds`. `a2ui-vui-show-surface` and `a2ui-vui-insert-inline` always use vui. `a2ui-render-view-functions` tells which renderer shows a surface.
 

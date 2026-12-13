@@ -222,6 +222,51 @@ The surface is not shown."
             (a2ui-canvas-mouse-click event))
           (should (equal (gethash "name" (car (a2ui-canvas-input-test--actions))) "send")))))))
 
+(ert-deftest a2ui-renderer-inline-wheel-over-control ()
+  ;; Over a control of an inline surface, the wheel and the mouse
+  ;; events that the canvas does not use run what they run in the
+  ;; chat buffer.
+  (a2ui-renderer-test--with-canvas
+    (let ((session (a2ui-renderer-test--session)))
+      (with-current-buffer (get-buffer-create "*a2ui-renderer-test chat*")
+        (insert "prompt> ")
+        (let* ((view (a2ui-insert-surface session "s" (point-max)))
+               (start (car (a2ui-render-inline-bounds view)))
+               (xy (a2ui-canvas-input-test--centre (a2ui-canvas-input-test--box view "send@")))
+               (chat-map (make-sparse-keymap))
+               (scrolled nil)
+               (chat nil))
+          (set-window-buffer (selected-window) (current-buffer))
+          (keymap-set chat-map "<mouse-3>" (lambda (e) (interactive "e") (push (car e) chat)))
+          (use-local-map chat-map)
+          (cl-flet ((event (type)
+                      (let ((event (a2ui-canvas-input-test--event view type (car xy) (cdr xy))))
+                        ;; The posn's position is on the strip, as Emacs gives it.
+                        (setf (nth 1 (nth 1 event)) (1+ start)
+                              (nth 5 (nth 1 event)) (1+ start))
+                        event)))
+            ;; The keymap of the inline text, also while a field is
+            ;; edited.
+            (a2ui-canvas-input-test--check-area-keys (a2ui-canvas-view-keymap view))
+            (goto-char (1+ start))
+            (a2ui-canvas-set-focus view "name@")
+            (should (a2ui-canvas-view-field-key view))
+            (a2ui-canvas-input-test--check-area-keys (a2ui-canvas-view-keymap view))
+            (should (eq (key-binding [a2ui-canvas-area wheel-down] nil nil
+                                     (event-start (event 'wheel-down)))
+                        #'a2ui-canvas-mouse-pass-through))
+            (cl-letf (((symbol-function 'mwheel-scroll)
+                       (lambda (event &rest _) (interactive (list last-input-event))
+                         (push event scrolled))))
+              (dolist (type '(wheel-down wheel-up S-wheel-down double-wheel-down))
+                (a2ui-canvas-mouse-pass-through (event type))))
+            (should (equal (mapcar #'car (reverse scrolled))
+                           '(wheel-down wheel-up S-wheel-down wheel-down)))
+            (should (eq (posn-window (event-start (car scrolled))) (selected-window)))
+            ;; mouse-3 runs the chat buffer's own command.
+            (a2ui-canvas-mouse-pass-through (event 'mouse-3))
+            (should (equal chat '(mouse-3)))))))))
+
 (ert-deftest a2ui-renderer-inline-surface-deleted ()
   (a2ui-renderer-test--with-canvas
     (let ((session (a2ui-renderer-test--session)))
