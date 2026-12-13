@@ -470,5 +470,185 @@ Its posn is on the strip that holds Y, in the selected window."
               (should (< y0 (+ (aref box 1) (aref box 3))))
               (should (> (+ y0 a2ui-canvas-strip-height) (aref box 1))))))))))
 
+;;;; Mouse events over hot spots
+
+;; Emacs puts `a2ui-canvas-area' before each mouse event over a hot
+;; spot.  The wheel and the other mouse events that the canvas does
+;; not use must run what they run without that prefix.
+
+(defconst a2ui-canvas-input-test--wheel-events
+  (cl-loop for base in '(wheel-up wheel-down wheel-left wheel-right)
+           nconc (cl-loop for repeat in '(() (double) (triple))
+                          nconc (cl-loop for mods in '(() (control) (meta) (shift) (control meta))
+                                         collect (event-convert-list
+                                                  (append mods repeat (list base))))))
+  "The wheel events that a canvas keymap must bind after the prefix.")
+
+(defconst a2ui-canvas-input-test--other-events
+  '(mouse-2 down-mouse-2 mouse-3 down-mouse-3 C-mouse-3 S-down-mouse-1
+    drag-mouse-1 double-mouse-1 triple-mouse-1 drag-mouse-3 mouse-8)
+  "Mouse events the canvas does not use, which must not be undefined.")
+
+(defun a2ui-canvas-input-test--check-area-keys (map)
+  "Check the keys of keymap MAP after the `a2ui-canvas-area' prefix."
+  (dolist (event a2ui-canvas-input-test--wheel-events)
+    (should (eq (lookup-key map (vector 'a2ui-canvas-area event))
+                #'a2ui-canvas-mouse-pass-through)))
+  (dolist (event a2ui-canvas-input-test--other-events)
+    (should (eq (lookup-key map (vector 'a2ui-canvas-area event) t)
+                #'a2ui-canvas-mouse-pass-through)))
+  ;; The canvas's own mouse keys stay as they were.
+  (should (eq (lookup-key map [a2ui-canvas-area mouse-1]) #'a2ui-canvas-mouse-click))
+  (should (eq (lookup-key map [a2ui-canvas-area down-mouse-1]) #'ignore))
+  (should (eq (lookup-key map [a2ui-canvas-area mouse-movement]) #'a2ui-canvas-mouse-move)))
+
+(defmacro a2ui-canvas-input-test--recording (spec &rest body)
+  "Run BODY with a keymap that records the commands it runs.
+SPEC is (CALLS KEYS).  KEYS is a list of key strings.  Each key runs a
+command that pushes (KEY . EVENT) onto CALLS.  The keymap is active as
+a minor mode keymap, as that of `pixel-scroll-precision-mode' is."
+  (declare (indent 1) (debug t))
+  (let ((map (make-symbol "map")))
+    `(let ((,(car spec) nil)
+           (,map (make-sparse-keymap)))
+       (dolist (key ,(nth 1 spec))
+         (keymap-set ,map key (lambda (event)
+                                (interactive "e")
+                                (push (cons key event) ,(car spec)))))
+       (let ((minor-mode-map-alist (cons (cons t ,map) minor-mode-map-alist)))
+         ,@body))))
+
+(ert-deftest a2ui-canvas-input-area-keys ()
+  ;; The canvas buffer's keymap, also with a focused field or chart,
+  ;; and the base of the keymap of inline views.
+  (a2ui-canvas-input-test--check-area-keys a2ui-canvas-mode-map)
+  (a2ui-canvas-input-test--check-area-keys (a2ui-canvas--inline-base-map))
+  (a2ui-canvas-input-test--with-view (view (a2ui-canvas-input-test--form-messages))
+    (a2ui-canvas-input-test--check-area-keys (current-local-map))
+    (a2ui-canvas-set-focus view "name@")
+    (should a2ui-canvas-field-mode)
+    (dolist (event '(wheel-down C-wheel-up S-double-wheel-down mouse-3))
+      (should (eq (key-binding (vector 'a2ui-canvas-area event) t)
+                  #'a2ui-canvas-mouse-pass-through)))))
+
+(ert-deftest a2ui-canvas-input-wheel-over-control ()
+  (a2ui-canvas-input-test--with-view (view (a2ui-canvas-input-test--form-messages))
+    (let* ((xy (a2ui-canvas-input-test--centre (a2ui-canvas-input-test--box view "send@")))
+           (event-of (lambda (type)
+                       (a2ui-canvas-input-test--event view type (car xy) (cdr xy)))))
+      ;; Over Send, each wheel event finds the pass-through command,
+      ;; and that runs the command of the event without the prefix.
+      (a2ui-canvas-input-test--recording
+          (calls '("<wheel-down>" "<wheel-up>" "<wheel-left>" "<wheel-right>"
+                   "S-<wheel-down>" "C-<wheel-up>"))
+        (dolist (type '(wheel-down wheel-up wheel-left wheel-right S-wheel-down C-wheel-up))
+          (let* ((event (funcall event-of type))
+                 (command (key-binding (vector 'a2ui-canvas-area type) nil nil
+                                       (event-start event))))
+            (should (eq command #'a2ui-canvas-mouse-pass-through))
+            (setq calls nil)
+            (call-interactively command nil (vector event))
+            (should (equal calls (list (cons (key-description (vector type)) event))))))
+        ;; A double or triple event with no binding of its own runs the
+        ;; plain event's command, as Emacs does next to a control.
+        (dolist (type '(double-wheel-down triple-wheel-down))
+          (setq calls nil)
+          (a2ui-canvas-mouse-pass-through (funcall event-of type))
+          (should (equal (mapcar #'car calls) '("<wheel-down>")))
+          (should (eq (car (cdar calls)) 'wheel-down))
+          (should (equal (cdr (cdar calls)) (cdr (funcall event-of type))))))
+      ;; Without other bindings, the wheel runs what it runs in the
+      ;; global map, here `mwheel-scroll'.
+      (let (scrolled)
+        (cl-letf (((symbol-function 'mwheel-scroll)
+                   (lambda (event &rest _) (interactive (list last-input-event))
+                     (push event scrolled))))
+          (should (eq (key-binding [wheel-down]) #'mwheel-scroll))
+          (let ((event (funcall event-of 'wheel-down)))
+            (a2ui-canvas-mouse-pass-through event)
+            (should (equal scrolled (list event)))))))))
+
+(ert-deftest a2ui-canvas-input-wheel-scrolls-window ()
+  ;; A long surface: a Button for each of 60 items.
+  (a2ui-canvas-input-test--with-view
+      (view (append (a2ui-canvas-input-test--form-messages)
+                    (list (a2ui-canvas-view-test--message
+                           "updateDataModel"
+                           (format "\"path\":\"/items\",\"value\":[%s]"
+                                   (mapconcat (lambda (i) (format "{\"label\":\"Item %d\"}" i))
+                                              (number-sequence 1 60) ","))))))
+    (should (> (count-lines (point-min) (point-max)) (* 2 (window-height))))
+    (goto-char (point-min))
+    (set-window-start (selected-window) (point-min))
+    (let* ((xy (a2ui-canvas-input-test--centre
+                (a2ui-canvas-input-test--box view "item@/items/0")))
+           ;; wheel-down shows later text.
+           (event (a2ui-canvas-input-test--event view 'wheel-down (car xy) (cdr xy))))
+      (should (eq (key-binding [a2ui-canvas-area wheel-down])
+                  #'a2ui-canvas-mouse-pass-through))
+      (a2ui-canvas-mouse-pass-through event)
+      (should (> (window-start) (point-min))))))
+
+(ert-deftest a2ui-canvas-input-other-mouse-events ()
+  (a2ui-canvas-input-test--with-view (view (a2ui-canvas-input-test--form-messages))
+    (let* ((xy (a2ui-canvas-input-test--centre (a2ui-canvas-input-test--box view "send@")))
+           (event-of (lambda (type)
+                       (a2ui-canvas-input-test--event view type (car xy) (cdr xy)))))
+      ;; A drag or a double click with mouse-1 is a click on the
+      ;; control, as Emacs made it before the default binding.
+      (dolist (type '(drag-mouse-1 double-mouse-1 triple-mouse-1))
+        (should (equal (a2ui-canvas--pass-through-binding (funcall event-of type))
+                       (cons #'a2ui-canvas-mouse-click
+                             (cons 'mouse-1 (cdr (funcall event-of type)))))))
+      ;; Another event runs its command without the prefix.
+      (a2ui-canvas-input-test--recording (calls '("<mouse-3>" "<mouse-2>"))
+        (a2ui-canvas-mouse-pass-through (funcall event-of 'mouse-3))
+        (a2ui-canvas-mouse-pass-through (funcall event-of 'mouse-2))
+        (should (equal (mapcar #'car calls) '("<mouse-2>" "<mouse-3>"))))
+      ;; An event without a command does nothing, and the last command
+      ;; stays as it was.
+      (let ((last-command 'previous)
+            (this-command 'a2ui-canvas-mouse-pass-through))
+        (should-not (a2ui-canvas--pass-through-binding (funcall event-of 'S-down-mouse-9)))
+        (a2ui-canvas-mouse-pass-through (funcall event-of 'S-down-mouse-9))
+        (should (eq this-command 'previous))))))
+
+(ert-deftest a2ui-canvas-input-no-undefined-mouse-events ()
+  ;; Through the command loop, as Emacs reads a mouse event over a hot
+  ;; spot: no event over Send runs `undefined'.
+  (a2ui-canvas-input-test--with-view (view (a2ui-canvas-input-test--form-messages))
+    (let* ((xy (a2ui-canvas-input-test--centre (a2ui-canvas-input-test--box view "send@")))
+           (undefined nil)
+           (scrolled nil)
+           (clicks 0))
+      ;; The global commands of mouse-2 and mouse-3 act on the
+      ;; selection, so the test gives those events commands that only
+      ;; record them.
+      (a2ui-canvas-input-test--recording
+          (calls '("<mouse-2>" "<down-mouse-2>" "<mouse-3>" "<down-mouse-3>"
+                   "C-<mouse-3>" "S-<down-mouse-1>" "<drag-mouse-3>" "<mouse-8>"))
+        (cl-letf (((symbol-function 'undefined)
+                   (lambda () (interactive) (push (this-single-command-keys) undefined)))
+                  ((symbol-function 'mwheel-scroll)
+                   (lambda (event &rest _) (interactive (list last-input-event))
+                     (push (car event) scrolled)))
+                  ((symbol-function 'a2ui-canvas-mouse-click)
+                   (lambda (_event) (interactive "e") (cl-incf clicks))))
+          (dolist (type (append '(wheel-down double-wheel-down triple-wheel-down
+                                             wheel-up S-wheel-down)
+                                a2ui-canvas-input-test--other-events
+                                '(S-down-mouse-9)))
+            (execute-kbd-macro
+             (vector 'a2ui-canvas-area
+                     (a2ui-canvas-input-test--event view type (car xy) (cdr xy))))))
+        (should-not undefined)
+        (should (equal (reverse scrolled)
+                       '(wheel-down wheel-down wheel-down wheel-up S-wheel-down)))
+        ;; drag-mouse-1, double-mouse-1 and triple-mouse-1 click Send.
+        (should (= clicks 3))
+        (should (equal (reverse (mapcar #'car calls))
+                       '("<mouse-2>" "<down-mouse-2>" "<mouse-3>" "<down-mouse-3>"
+                         "C-<mouse-3>" "S-<down-mouse-1>" "<drag-mouse-3>" "<mouse-8>")))))))
+
 (provide 'a2ui-canvas-input-test)
 ;;; a2ui-canvas-input-test.el ends here

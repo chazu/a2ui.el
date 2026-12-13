@@ -146,6 +146,7 @@
 (require 'seq)
 (require 'subr-x)
 (require 'color)
+(require 'mwheel)
 (require 'face-remap)
 (require 'a2ui-core)
 (require 'a2ui-raster)
@@ -586,8 +587,8 @@ MAP, when non-nil, is the spec's :map of hot spots."
 (defconst a2ui-canvas--area 'a2ui-canvas-area
   "The id of every hot spot in a strip's :map.
 A click on a hot spot is the key sequence of this id and the
-click, so `a2ui-canvas-mode-map' binds the mouse events after it
-too.")
+click.  `a2ui-canvas-area-map' holds the mouse events after the id,
+and `a2ui-canvas-mode-map' binds the id to that keymap.")
 
 (defun a2ui-canvas--help-echo (node &optional key)
   "Return the tooltip of interactive NODE, or of its part KEY.
@@ -1707,6 +1708,66 @@ nothing happens while the mouse stays over the same component."
         (setf (a2ui-canvas-view-hover view) key)
         (a2ui-canvas--paint-changed view)))))
 
+;; Emacs puts `a2ui-canvas-area' before each mouse event over a hot
+;; spot of a strip.  The canvas binds only mouse-1, down-mouse-1 and
+;; mouse-movement after that prefix.  The rule for all other mouse
+;; events over a hot spot is this: they run the command that they have
+;; without the prefix.  Thus the wheel scrolls over a control as it
+;; does next to it, also with `pixel-scroll-precision-mode' or the
+;; user's own bindings.  If an event has no command, it does nothing,
+;; and Emacs shows no "is undefined" message.  Before the search goes
+;; outside the prefix, it tries the plain click of a drag, double or
+;; triple event after the prefix, as Emacs does.  Thus a drag or a
+;; double click with mouse-1 on a control is still a click on it.
+
+(defun a2ui-canvas--event-fallbacks (type)
+  "Return event TYPE and the types Emacs tries when TYPE has no binding.
+A triple event becomes a double one and then a plain one, and a drag
+or a double event becomes a plain one.  A down event has no other
+type."
+  (let ((mods (event-modifiers type))
+        (base (event-basic-type type))
+        (types (list type)))
+    (while (or (memq 'triple mods) (memq 'double mods) (memq 'drag mods))
+      (setq mods (cond ((memq 'triple mods) (cons 'double (remq 'triple mods)))
+                       ((memq 'double mods) (remq 'double mods))
+                       (t (remq 'drag mods))))
+      (push (event-convert-list (append (remq 'click mods) (list base))) types))
+    (nreverse types)))
+
+(defun a2ui-canvas--pass-through-binding (event)
+  "Return (COMMAND . EVENT2) for mouse EVENT over a hot spot, or nil.
+COMMAND is what EVENT2 runs.  EVENT2 is EVENT, or EVENT with a type
+from `a2ui-canvas--event-fallbacks'.  The search looks first at the
+explicit bindings after `a2ui-canvas-area', as Emacs does.  Then it
+looks at the bindings without the prefix, at EVENT's position."
+  (let ((posn (event-start event))
+        (types (a2ui-canvas--event-fallbacks (car-safe event))))
+    (cl-flet ((find (keys-fn accept-default)
+                (cl-loop for type in types
+                         for command = (key-binding (funcall keys-fn type)
+                                                    accept-default nil posn)
+                         when (and command (commandp command)
+                                   (not (eq command #'a2ui-canvas-mouse-pass-through)))
+                         return (cons command (cons type (cdr event))))))
+      (or (find (lambda (type) (vector a2ui-canvas--area type)) nil)
+          (find #'vector t)))))
+
+(defun a2ui-canvas-mouse-pass-through (event)
+  "Run the command that mouse EVENT has without the `a2ui-canvas-area' prefix.
+The canvas binds this command after the prefix to all mouse events
+that it does not use, for example the wheel.  If no command is
+found, this command does nothing, and `last-command' stays as it
+was.  See `a2ui-canvas--pass-through-binding' for the search."
+  (interactive "e")
+  (pcase (a2ui-canvas--pass-through-binding event)
+    (`(,command . ,event2)
+     (setq this-command command)
+     (let ((last-input-event event2)
+           (last-command-event event2))
+       (call-interactively command nil (vector event2))))
+    (_ (setq this-command last-command))))
+
 ;;;;;; Charts, Heatmaps and Diagrams
 
 ;; A chart-like node keeps the focus of its data where vui keeps it,
@@ -2214,10 +2275,60 @@ and \\[a2ui-edit-abort] cancels."
       (user-error "No text field has focus; TAB moves to one"))
     (a2ui-canvas--edit-text view node)))
 
+(defun a2ui-canvas--wheel-events ()
+  "Return the wheel events that `a2ui-canvas-area-map' binds by name.
+They are wheel-up, wheel-down, wheel-left and wheel-right.  Since
+Emacs 30, `mouse-wheel-buttons' makes all wheel events into these.
+Before Emacs 30, the events of `mouse-wheel-up-event' and its
+relatives are bound too.  Each event comes plain, double and triple,
+with no modifier, with C-, M-, S-, or two of them, and with each
+modifier list of `mouse-wheel-scroll-amount'."
+  (let ((bases (seq-filter
+                #'symbolp
+                (list 'wheel-up 'wheel-down 'wheel-left 'wheel-right
+                      (bound-and-true-p mouse-wheel-up-event)
+                      (bound-and-true-p mouse-wheel-down-event)
+                      (bound-and-true-p mouse-wheel-left-event)
+                      (bound-and-true-p mouse-wheel-right-event)
+                      (bound-and-true-p mouse-wheel-up-alternate-event)
+                      (bound-and-true-p mouse-wheel-down-alternate-event)
+                      (bound-and-true-p mouse-wheel-left-alternate-event)
+                      (bound-and-true-p mouse-wheel-right-alternate-event))))
+        (mods (append '(() (control) (meta) (shift)
+                        (control meta) (control shift) (meta shift))
+                      (seq-filter #'listp
+                                  (mapcar #'car-safe
+                                          (bound-and-true-p mouse-wheel-scroll-amount)))))
+        events)
+    (dolist (base (delete-dups (delq nil bases)))
+      (dolist (repeat '(() (double) (triple)))
+        (dolist (mod mods)
+          (push (event-convert-list (append mod repeat (list base))) events))))
+    (delete-dups (nreverse events))))
+
+(defvar a2ui-canvas-area-map
+  (let ((map (define-keymap
+               "<down-mouse-1>" #'ignore
+               "<mouse-1>" #'a2ui-canvas-mouse-click
+               "<mouse-movement>" #'a2ui-canvas-mouse-move)))
+    ;; The default binding takes every other mouse event.  The wheel
+    ;; events have their own bindings too, so `lookup-key' finds them.
+    (define-key map [t] #'a2ui-canvas-mouse-pass-through)
+    (dolist (event (a2ui-canvas--wheel-events))
+      (define-key map (vector event) #'a2ui-canvas-mouse-pass-through))
+    map)
+  "Keymap of mouse events over a hot spot of a canvas strip.
+Emacs puts `a2ui-canvas-area' before these events.  mouse-1,
+down-mouse-1 and mouse-movement are the canvas's own.  All other
+mouse events, the wheel included, run
+`a2ui-canvas-mouse-pass-through', which runs the command they have
+without the prefix.")
+
 (defvar-keymap a2ui-canvas-mode-map
   :doc "Keymap of `a2ui-canvas-mode'.
 Hot spots of a strip's :map prefix their mouse events with
-`a2ui-canvas-area', so those events are bound after it too."
+`a2ui-canvas-area'.  The keys of `a2ui-canvas-area-map' come after
+that prefix."
   "TAB" #'a2ui-canvas-focus-next
   "<backtab>" #'a2ui-canvas-focus-previous
   "S-<tab>" #'a2ui-canvas-focus-previous
@@ -2234,9 +2345,7 @@ Hot spots of a strip's :map prefix their mouse events with
   "<down-mouse-1>" #'ignore
   "<mouse-1>" #'a2ui-canvas-mouse-click
   "<mouse-movement>" #'a2ui-canvas-mouse-move
-  "<a2ui-canvas-area> <down-mouse-1>" #'ignore
-  "<a2ui-canvas-area> <mouse-1>" #'a2ui-canvas-mouse-click
-  "<a2ui-canvas-area> <mouse-movement>" #'a2ui-canvas-mouse-move)
+  "<a2ui-canvas-area>" a2ui-canvas-area-map)
 
 ;;;;; Mounting
 
