@@ -2108,7 +2108,10 @@ KEY is the Table's key, and COLOUR the cell's tone role, or nil."
                                 :width (a2ui-canvas-layout-metric :table-bar-width)))
       ((and "sparkline" (guard (vectorp value)))
        (a2ui-emacs--canvas-spark key value lo hi colour))
-      (_ (a2ui-canvas-layout-text key (a2ui-stringify value) colour)))))
+      (_ (a2ui-canvas-layout-text
+          key (a2ui-stringify value) colour
+          (a2ui-canvas-layout-table-font
+           (if (or (numberp value) (equal (gethash "align" column) "right")) 'numeric 'text)))))))
 
 (defun a2ui-emacs--canvas-spark (key values lo hi colour)
   "Return a Spark part with KEY drawing VALUES from LO to HI in COLOUR.
@@ -2134,12 +2137,12 @@ has a row action, are controls with vui's keys."
                (selected (if (vectorp selection) (append selection nil) (and selection (list selection))))
                (action (gethash "rowAction" c))
                (key (a2ui-render-key c scope))
-               (bold (a2ui-canvas-layout-font nil :prose 'bold))
+               (bold (a2ui-canvas-layout-table-font 'header))
                (cells nil)
                (marked nil))
     (when select (push (a2ui-canvas-layout-text key "" nil bold) cells))
     (dolist (col columns)
-      (push (a2ui-canvas-layout-text key (a2ui-render-string col "label" surface scope) nil bold)
+      (push (a2ui-canvas-layout-text key (a2ui-render-string col "label" surface scope) :table-ink bold)
             cells))
     (cl-loop
      for row across rows for index from 0
@@ -2283,7 +2286,7 @@ spans with the link's target, which a click opens."
          (a2ui-canvas-layout-rich-text
           (a2ui-emacs-fontify (string-trim-right (a2ui-render-string c "text" surface scope) "\n+")
                               #'org-mode #'a2ui-emacs--org-setup t)
-          :code)))
+          :org)))
 
 (defun a2ui-emacs--canvas-gauge (c surface scope gauge default)
   "Return a Row node of C: its label, GAUGE, then its text or DEFAULT.
@@ -2301,13 +2304,15 @@ SURFACE and SCOPE are where C's props resolve."
 (defun a2ui-emacs--canvas-progress (c surface scope _ancestors)
   "Return the canvas node of Progress C on SURFACE in SCOPE: a bar."
   (let* ((value (or (a2ui-emacs--number-prop c "value" surface scope) 0))
-         (fraction (a2ui-emacs--fraction value
-                                         (or (a2ui-emacs--number-prop c "min" surface scope) 0)
-                                         (or (a2ui-emacs--number-prop c "max" surface scope) 1))))
+         (minimum (or (a2ui-emacs--number-prop c "min" surface scope) 0))
+         (maximum (or (a2ui-emacs--number-prop c "max" surface scope) 1))
+         (fraction (a2ui-emacs--fraction value minimum maximum)))
     (a2ui-emacs--canvas-gauge
      c surface scope
      (a2ui-canvas-layout-part "Bar" (a2ui-render-key c scope)
                               :fraction fraction
+                              :segments (and (zerop minimum) (integerp maximum)
+                                             (<= 2 maximum 20) maximum)
                               :colour (a2ui-canvas-layout-tone-colour
                                        (a2ui-resolve-prop c "tone" surface scope))
                               :font (a2ui-canvas-layout-font)

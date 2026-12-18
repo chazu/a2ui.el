@@ -209,6 +209,32 @@ Each attribute gets its old value back afterwards."
 
 ;;;; Gauges
 
+(ert-deftest a2ui-canvas-style-table-and-progress ()
+  (dolist (style '(relay margin proof-sheet afterburn emacs))
+    (let* ((a2ui-canvas-style style)
+           (theme (a2ui-canvas-theme))
+           (fonts (a2ui-canvas--fonts))
+           (layout (lambda (name width)
+                     (a2ui-canvas-layout-surface
+                      (a2ui-canvas-emacs-test--surface name) width
+                      :theme theme :fonts fonts :measure (a2ui-canvas-layout-fixed-measurer))))
+           (bars (plist-get (funcall layout "Progress" 420) :ops)))
+      ;; Only the six-pod gauge has a small integer range.
+      (should (= (cl-count-if (lambda (entry) (eq (aref (cdr entry) 0) 'rect)) bars)
+                 (if (memq style '(relay afterburn)) 11 6)))
+      (dolist (width '(420 720))
+        (let* ((table (funcall layout "Table" width))
+               (ops (mapcar #'cdr (plist-get table :ops)))
+               (head (seq-find (lambda (op) (and (eq (aref op 0) 'text)
+                                                  (equal (aref op 6) "Service"))) ops)))
+          (should (= (aref head 5) (or (plist-get theme :table-ink)
+                                       (plist-get theme :foreground))))
+          (when (eq style 'afterburn)
+            (should (seq-some (lambda (op) (and (eq (aref op 0) 'rect)
+                                                (= (aref op 5) #xFFFF781E))) ops)))
+          (should (= (aref head 1) (if (or (= width 420) (eq style 'emacs))
+                                       12 (plist-get (plist-get theme :metrics) :margin)))))))))
+
 (ert-deftest a2ui-canvas-emacs-gauges-paint-rects-and-lines ()
   (let* ((layout (a2ui-canvas-emacs-test--layout "Progress"))
          (ops (mapcar #'cdr (plist-get layout :ops)))
