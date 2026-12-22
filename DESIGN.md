@@ -309,6 +309,7 @@ These reuse A2UI's component and binding model; only the types are new. Each one
 | Progress | `value`, `min`, `max`, `label`, `text`, `tone` | A bar of block characters and a percentage or the given text |
 | Sparkline | `values` (bound list), `min`, `max`, `label`, `text`, `tone` | One line of `▁▂▃▄▅▆▇█`, a gap for null |
 | OrgText | `text` | Org markup rendered with org faces, read-only |
+| Markdown | `text` | Block Markdown, read-only: paragraphs, bullet and numbered lists nested by indentation, block quotes, ATX headings and fenced code blocks (in `a2ui-code`, with no inline Markdown). Each line's inline Markdown goes through Text's `a2ui-render-markdown`, so links act as Text's do. `a2ui-render-markdown-blocks` makes one propertized string, and the canvas shows it as a Text node with spans |
 
 The catalog is a JSON Schema file (with matching `$id` and `catalogId`) shipped in the package, so agents can be prompted with it, and the core's validator uses it too.
 

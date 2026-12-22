@@ -205,6 +205,14 @@ EMACS = {
         "OrgText: text:str  (longer prose in Org markup: *bold* /italic/ =code= [[url][links]], headings, lists)",
         {"text": ref("DynamicString")},
         ["text"]),
+    "Markdown": component(
+        "Markdown",
+        "Read-only prose in block Markdown: paragraphs, nested bullet and numbered lists, block quotes, "
+        "# headings and fenced code blocks, with Text's inline Markdown (emphasis, `code`, links) in each line.",
+        "Markdown: text:str  (longer prose in Markdown: paragraphs, - and 1. lists nested by indentation, "
+        "> quotes, # headings, ``` code blocks, **bold** *italic* `code` [links](url); use it, not Text, for prose with lists or quotes)",
+        {"text": ref("DynamicString", "Block Markdown; may be bound to data.")},
+        ["text"]),
 }
 
 basic = json.loads((ROOT / "catalogs/basic/catalog.json").read_text())
@@ -213,7 +221,7 @@ catalog["$id"] = CATALOG_ID
 catalog["catalogId"] = CATALOG_ID
 catalog["title"] = "a2ui.el Emacs catalog"
 catalog["description"] = ("The A2UI v0.9 basic catalog plus Emacs components: "
-                          "Section, Table, Diff, Code, Picker, FileRef, OrgText, Progress, Sparkline, Chart, Heatmap and Diagram.  Prefer them to "
+                          "Section, Table, Diff, Code, Picker, FileRef, OrgText, Markdown, Progress, Sparkline, Chart, Heatmap and Diagram.  Prefer them to "
                           "building the same thing from Rows and Text.  Any component takes visible?:bool, "
                           "usually bound to data, to show or hide it without sending components again.")
 # Every component may be shown or hidden from the data model.

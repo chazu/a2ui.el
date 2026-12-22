@@ -4,6 +4,8 @@
 
 - Canvas surfaces now use Relay by default. Run `M-x a2ui-canvas-set-style` to choose Relay, Afterburn, Margin, Proof sheet or the original Emacs style. Customize `a2ui-canvas-style` to save the choice.
 
+- New Markdown component in the Emacs catalog. Its `text`, literal or bound, is block Markdown: paragraphs, bullet and numbered lists nested by indentation, block quotes, `#` headings and fenced code blocks. Each line keeps Text's inline Markdown, so emphasis, code and links act as they do in Text. It draws on the canvas too. Packages can find it as a renderer for "Markdown" in `a2ui-vui--renderers`.
+
 - Fix: when your init loaded `a2ui-agent-shell` or `a2ui-gptel` before `a2ui`, `render_a2ui` answered "shown" but no surface buffer opened, and agents got only the basic catalog. The same was true of `a2ui-mcp-start` and AG-UI agents when nothing had loaded `a2ui`. Each of these now loads `a2ui`, so new hosts show their surfaces and offer the Emacs catalog.
 - New canvas renderer for Emacs 32. It draws a whole surface as pixels into canvas images, with a native module that measures text with Pango and paints with Cairo. Every component of the basic and Emacs catalogs draws on it, Modals included. Colours and fonts come from your faces. Build the module with `make canvas-module` or `M-x a2ui-canvas-module-compile`. Without the module, in a terminal or before Emacs 32, surfaces stay text, as before.
 - The new option `a2ui-renderer` chooses the renderer: `auto` (the canvas where the frame can show it, else vui), `canvas` (says why when it falls back to vui) or `vui`. The choice applies to surface buffers, and to inline surfaces in gptel and agent-shell, which become read-only canvas lines in the chat.

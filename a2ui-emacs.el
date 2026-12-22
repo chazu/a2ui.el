@@ -36,6 +36,8 @@
 ;; - Picker: one choice by completion, options from the data model
 ;; - FileRef: a link that visits a file at a line
 ;; - OrgText: Org markup with Org's faces
+;; - Markdown: block Markdown (lists, quotes, headings, code blocks),
+;;   with Text's inline Markdown in each line
 ;; - Progress and Sparkline: a bar and a one-line chart, in a tone
 ;; - Chart: a Vega-Lite subset drawn as SVG (`a2ui-chart'), live
 ;;   from the data model, with clickable marks; text where SVG
@@ -57,7 +59,7 @@
 ;; `a2ui-default-catalogs', so new sessions advertise it.
 ;;
 ;; The canvas renderer (a2ui-canvas.el, Emacs 32) lays out Section,
-;; Table, Diff, Code, OrgText, Picker, FileRef, Progress and Sparkline
+;; Table, Diff, Code, OrgText, Markdown, Picker, FileRef, Progress and Sparkline
 ;; through the builders under "On the canvas" below.  Chart, Heatmap
 ;; and Diagram show as placeholders there until the canvas paints
 ;; them.
@@ -675,6 +677,18 @@ edits to the copy are written there as a diff when Ediff quits."
     (a2ui-vui--lines
      (a2ui-emacs-fontify text #'org-mode
                          #'a2ui-emacs--org-setup t))))
+
+(a2ui-define-component emacs "Markdown" (c surface scope)
+  ;; A line per text, as in `a2ui-vui--lines', but a vstack drops an
+  ;; empty text, so the blank line between blocks is a newline.
+  (let ((lines (split-string (a2ui-render-markdown-blocks
+                              (a2ui-render-string c "text" surface scope))
+                             "\n")))
+    (if (cdr lines)
+        (apply #'vui-vstack (mapcar (lambda (line)
+                                      (if (string-empty-p line) (vui-newline) (vui-text line)))
+                                    lines))
+      (vui-text (car lines)))))
 
 (defvar org-hide-emphasis-markers)
 (defvar org-link-descriptive)
@@ -2288,6 +2302,17 @@ spans with the link's target, which a click opens."
                               #'org-mode #'a2ui-emacs--org-setup t)
           :org)))
 
+(defun a2ui-emacs--canvas-markdown (c surface scope _ancestors)
+  "Return the canvas node of Markdown C on SURFACE in SCOPE.
+It is a Text node of the rendered blocks, whose emphasis, code and
+links are spans, as in Text."
+  (let* ((md (a2ui-render-markdown-blocks (a2ui-render-string c "text" surface scope)))
+         (spans (a2ui-canvas-layout-spans md)))
+    (apply #'a2ui-canvas-layout-node "Text" c scope
+           :string (substring-no-properties md)
+           :font (a2ui-canvas-layout-font) :colour :foreground
+           (and (> (length spans) 0) (list :spans spans)))))
+
 (defun a2ui-emacs--canvas-gauge (c surface scope gauge default)
   "Return a Row node of C: its label, GAUGE, then its text or DEFAULT.
 SURFACE and SCOPE are where C's props resolve."
@@ -2395,6 +2420,7 @@ with completion."
                  ("Diff" . ,#'a2ui-emacs--canvas-diff)
                  ("Code" . ,#'a2ui-emacs--canvas-code)
                  ("OrgText" . ,#'a2ui-emacs--canvas-org)
+                 ("Markdown" . ,#'a2ui-emacs--canvas-markdown)
                  ("Progress" . ,#'a2ui-emacs--canvas-progress)
                  ("Sparkline" . ,#'a2ui-emacs--canvas-sparkline)
                  ("Picker" . ,#'a2ui-emacs--canvas-picker)

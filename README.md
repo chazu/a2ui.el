@@ -22,6 +22,7 @@ Let AI agents draw native, interactive UI in Emacs: forms, tables, diffs and pic
   - Diff (fontified by `diff-mode`, with Accept/Reject; you can pick hunks, or edit the change in Ediff)
   - Code (fontified by the language's major mode)
   - Picker (`completing-read`), FileRef and OrgText
+  - Markdown (block Markdown: paragraphs, nested bullet and numbered lists, block quotes, headings and fenced code blocks, with Text's inline Markdown and links in each line)
   - Progress and Sparkline
   - Chart (a Vega-Lite subset drawn as SVG in your theme's colours; it redraws as its bound data changes, a click or RET on a mark sends the agent that datum, and where images can't show it is a table. On Emacs 32, dense charts draw on a canvas)
   - Heatmap (a grid of numbers, up to 250,000 cells, drawn as coloured cells in your theme's ramp: on a canvas on Emacs 32, otherwise as SVG averaged down to 5,000 cells, and as shade characters where images can't show. The arrow keys move between cells, and a click or RET sends the agent the cell's row, column and value)

@@ -725,10 +725,17 @@ in `a2ui-chart-test--paint-inks'.  The picture is one string per row."
         (should (equal (a2ui-chart-test--svg eager) (a2ui-chart-test--svg lazy)))
         (should (equal (plist-get eager :sparkline) (plist-get lazy :sparkline)))))))
 
-(defun a2ui-chart-test--time (thunk)
-  "Return the least of three timings of THUNK, in seconds."
-  (cl-loop repeat 3
-           minimize (progn (garbage-collect) (car (benchmark-run 1 (funcall thunk))))))
+(defun a2ui-chart-test--time (a b)
+  "Return (TA . TB), the least of five timings of thunks A and B.
+The runs alternate, so a load spike on the machine (as when test
+suites run in parallel) slows both thunks, not only one."
+  (let ((ta most-positive-fixnum) (tb most-positive-fixnum))
+    (dotimes (_ 5)
+      (garbage-collect)
+      (setq ta (min ta (car (benchmark-run 1 (funcall a)))))
+      (garbage-collect)
+      (setq tb (min tb (car (benchmark-run 1 (funcall b))))))
+    (cons ta tb)))
 
 (ert-deftest a2ui-chart-lazy-tooltips-faster ()
   ;; A 5,000-point line chart, downsampled.  Lazy tooltips save about
@@ -745,8 +752,9 @@ in `a2ui-chart-test--paint-inks'.  The picture is one string per row."
          (theme (a2ui-chart-test--theme))
          (scene (lambda (lazy)
                   (lambda () (a2ui-chart-scene spec rows 640 320 theme :lazy-tooltips lazy))))
-         (eager (a2ui-chart-test--time (funcall scene nil)))
-         (lazy (a2ui-chart-test--time (funcall scene t))))
+         (times (a2ui-chart-test--time (funcall scene nil) (funcall scene t)))
+         (eager (car times))
+         (lazy (cdr times)))
     (message "5,000-point line scene: eager %.1f ms, lazy %.1f ms (%.0f%%)"
              (* 1000 eager) (* 1000 lazy) (* 100 (/ lazy eager)))
     (should (< lazy (* 0.9 eager)))))

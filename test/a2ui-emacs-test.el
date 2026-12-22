@@ -122,6 +122,33 @@
     (should (a2ui-emacs-test--face-at "three" 'bold))
     (should (a2ui-emacs-test--face-at "Project page" 'org-link))))
 
+(ert-deftest a2ui-emacs-markdown-is-found-by-type ()
+  ;; naur.el looks for a renderer of "Markdown" in any catalog table.
+  (should (gethash "Markdown" (gethash 'emacs a2ui-vui--renderers)))
+  (should (string-search "Markdown: text:str"
+                         (a2ui-catalog-digest (a2ui-catalog 'emacs)))))
+
+(ert-deftest a2ui-emacs-markdown-bound-text ()
+  (a2ui-vui-test--with-surface (session buffer (a2ui-vui-test--catalog "Markdown"))
+    (let ((text (a2ui-vui-test--text buffer)))
+      (should (string-search "Theory\n\nThe core idea" text))
+      (should (string-search "• Parse blocks\n  ◦ then inline spans\n• Render" text))
+      (should (string-search "1. First\n2. Second" text))
+      (should (string-search "│ Quoted prose" text))
+      (should (string-search "  (message \"hi\")" text)))
+    (should (a2ui-emacs-test--face-at "Theory" 'a2ui-heading-1))
+    (should (a2ui-emacs-test--face-at "core" 'bold))
+    (should (a2ui-emacs-test--face-at "blocks" 'italic))
+    (should (a2ui-emacs-test--face-at "inline" 'a2ui-code))
+    (should (a2ui-emacs-test--face-at "spans" 'a2ui-link))
+    (should (equal (get-text-property (match-beginning 0) 'help-echo) "https://example.com"))
+    (should (a2ui-emacs-test--face-at "Quoted" 'a2ui-quote))
+    (should (a2ui-emacs-test--face-at "(message" 'a2ui-code))
+    ;; A change to the bound text renders again.
+    (a2ui-apply-message session "{\"version\":\"v0.9\",\"updateDataModel\":{\"surfaceId\":\"s\",\"path\":\"/prose\",\"value\":\"- new\\n  - nested\"}}")
+    (a2ui-vui-test--settle buffer)
+    (should (equal (a2ui-vui-test--text buffer) "• new\n  ◦ nested"))))
+
 ;;;; Tones and gauges
 
 (ert-deftest a2ui-emacs-table-tones-bars-and-sparklines ()
