@@ -28,11 +28,11 @@
 (require 'a2ui-canvas-input-test)
 
 (defconst a2ui-canvas-emacs-test--fixtures
-  '("Section" "Table" "Diff" "Code" "OrgText" "Picker" "FileRef" "Progress" "Sparkline")
+  '("Section" "Table" "Diff" "Code" "OrgText" "Markdown" "Picker" "FileRef" "Progress" "Sparkline")
   "The Emacs catalog fixtures the canvas lays out.")
 
 (defconst a2ui-canvas-emacs-test--golden-fixtures
-  '("Section" "Table" "Picker" "FileRef" "Progress" "Sparkline")
+  '("Section" "Table" "Markdown" "Picker" "FileRef" "Progress" "Sparkline")
   "The fixtures whose draw lists do not depend on font-lock.")
 
 (defun a2ui-canvas-emacs-test--surface (name)
@@ -206,6 +206,28 @@ Each attribute gets its old value back afterwards."
     (should (equal (plist-get (aref span 2) :link) "https://example.com"))
     (should (= (aref span 0) start))
     (should (= (aref span 1) (+ start (length "Project page"))))))
+
+;;;; Markdown
+
+(ert-deftest a2ui-canvas-emacs-markdown-text-and-spans ()
+  (let* ((layout (a2ui-canvas-emacs-test--layout "Markdown"))
+         (node (a2ui-canvas-layout-find (plist-get layout :root) "root@"))
+         (string (a2ui-canvas-layout--prop node :string))
+         (spans (append (a2ui-canvas-layout--prop node :spans) nil)))
+    (cl-flet ((attrs-at (text)
+                (let ((start (string-search text string)))
+                  (aref (seq-find (lambda (s) (<= (aref s 0) start (1- (aref s 1)))) spans) 2))))
+      (should (equal (a2ui-canvas-node-type node) "Text"))
+      (should (string-prefix-p "Theory\n\nThe core idea" string))
+      (should (string-search "• Parse blocks\n  ◦ then inline spans" string))
+      (should (string-search "│ Quoted prose" string))
+      (should (eq (plist-get (attrs-at "core") :weight) 'bold))
+      (should (eq (plist-get (attrs-at "blocks") :slant) 'italic))
+      (should (plist-get (attrs-at "inline") :family))
+      (should (plist-get (attrs-at "(message") :family))
+      ;; A link is a span with its target, as in Text.
+      (should (equal (plist-get (attrs-at "spans") :link) "https://example.com"))
+      (should (plist-get (attrs-at "Quoted") :colour)))))
 
 ;;;; Gauges
 

@@ -509,6 +509,9 @@ Text node, so it takes no focus.")
          (setq attrs (plist-put attrs :family
                                 (car (or (plist-get a2ui-canvas-layout--fonts :code)
                                          '("Monospace"))))))
+        ('a2ui-quote
+         (unless (plist-get attrs :colour)
+           (setq attrs (plist-put attrs :colour (a2ui-canvas-layout--colour :shadow)))))
         ('a2ui-link
          (setq attrs (plist-put attrs :colour (a2ui-canvas-layout--colour :accent)))
          (setq attrs (plist-put attrs :underline t))

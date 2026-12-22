@@ -141,6 +141,127 @@
     (should (memq 'a2ui-caption (get-text-property 2 'face s))))
   (should (equal (a2ui-render-plain "**x** and [y](z)") "x and y")))
 
+;;;; Block Markdown
+
+(defun a2ui-render-test--faces-at (string text)
+  "Return the faces of STRING at the first occurrence of TEXT."
+  (ensure-list (get-text-property (string-search text string) 'face string)))
+
+(defun a2ui-render-test--blocks (&rest lines)
+  "Return the plain text of the block Markdown LINES, a list of lines."
+  (split-string (substring-no-properties
+                 (a2ui-render-markdown-blocks (string-join lines "\n")))
+                "\n"))
+
+(ert-deftest a2ui-render-markdown-blocks-paragraphs ()
+  ;; Lines keep their breaks, blank runs become one, and the ends go.
+  (should (equal (a2ui-render-test--blocks "" "One **b**" "  two." "" "" "" "Three" "")
+                 '("One b" "two." "" "Three")))
+  (let ((s (a2ui-render-markdown-blocks "One **b** and *i*")))
+    (should (memq 'bold (a2ui-render-test--faces-at s "b")))
+    (should (memq 'italic (a2ui-render-test--faces-at s "i"))))
+  (should (equal (a2ui-render-markdown-blocks "") "")))
+
+(ert-deftest a2ui-render-markdown-blocks-nested-lists ()
+  (should (equal (a2ui-render-test--blocks
+                  "- one"
+                  "- two"
+                  "  - nested"
+                  "    * deeper"
+                  "  more of two"
+                  "+ three"
+                  "after the list"
+                  ""
+                  "Paragraph")
+                 '("• one"
+                   "• two"
+                   "  ◦ nested"
+                   "    ▪ deeper"
+                   "  more of two"
+                   "• three"
+                   "  after the list"
+                   ""
+                   "Paragraph")))
+  ;; Four-space nesting shows two spaces deep, and a blank line
+  ;; keeps a list loose.
+  (should (equal (a2ui-render-test--blocks "- a" "" "    - b" "" "- c")
+                 '("• a" "" "  ◦ b" "" "• c"))))
+
+(ert-deftest a2ui-render-markdown-blocks-numbered-lists ()
+  ;; Items count on from the first number, at each depth.
+  (should (equal (a2ui-render-test--blocks
+                  "3. three"
+                  "1. four"
+                  "   1) sub one"
+                  "   1) sub two"
+                  "      - bullet"
+                  "   go on with four"
+                  "1. five")
+                 '("3. three"
+                   "4. four"
+                   "   1) sub one"
+                   "   2) sub two"
+                   "      ▪ bullet"
+                   "   go on with four"
+                   "5. five")))
+  ;; A paragraph ends the list, so the next one starts again.
+  (should (equal (a2ui-render-test--blocks "1. a" "" "Text" "" "1. b")
+                 '("1. a" "" "Text" "" "1. b"))))
+
+(ert-deftest a2ui-render-markdown-blocks-quotes ()
+  (let ((s (a2ui-render-markdown-blocks "> Quoted **b**\n> - item\n>\n> > deeper\n\nAfter")))
+    (should (equal (split-string (substring-no-properties s) "\n")
+                   '("│ Quoted b" "│ • item" "│" "│ │ deeper" "" "After")))
+    (should (memq 'a2ui-quote (a2ui-render-test--faces-at s "│")))
+    (should (memq 'a2ui-quote (a2ui-render-test--faces-at s "Quoted")))
+    ;; Inline faces win over the quote's.
+    (should (equal (a2ui-render-test--faces-at s "b\n") '(bold a2ui-quote)))
+    (should-not (memq 'a2ui-quote (a2ui-render-test--faces-at s "After")))))
+
+(ert-deftest a2ui-render-markdown-blocks-headings ()
+  (let ((s (a2ui-render-markdown-blocks
+            "# One\n## Two ##\n###### Six *i*\n####### Seven\n#Not\n- item\n# Ends the list\n  more")))
+    (should (equal (split-string (substring-no-properties s) "\n")
+                   '("One" "Two" "Six i" "####### Seven" "#Not" "• item" "Ends the list" "more")))
+    (should (eq (get-text-property 0 'face s) 'a2ui-heading-1))
+    (should (memq 'a2ui-heading-2 (a2ui-render-test--faces-at s "Two")))
+    ;; Levels past 5 share the h5 face, as in Text.
+    (should (memq 'a2ui-heading-5 (a2ui-render-test--faces-at s "Six")))
+    (should (memq 'italic (a2ui-render-test--faces-at s "i\n")))
+    (should-not (get-text-property (string-search "#Not" s) 'face s))))
+
+(ert-deftest a2ui-render-markdown-blocks-fenced-code ()
+  (let ((s (a2ui-render-markdown-blocks
+            "Before\n```elisp\n(setq x \"**not bold**\")\n\n  (foo)\n```\n- item\n  ~~~\n  [not a link](x)\n  ~~~\nAfter")))
+    (should (equal (split-string (substring-no-properties s) "\n")
+                   '("Before"
+                     "  (setq x \"**not bold**\")"
+                     ""
+                     "    (foo)"
+                     "• item"
+                     "    [not a link](x)"
+                     "After")))
+    ;; Code is in a2ui-code, with no inline Markdown.
+    (should (equal (a2ui-render-test--faces-at s "(setq") '(a2ui-code)))
+    (should (equal (a2ui-render-test--faces-at s "[not") '(a2ui-code)))
+    (should-not (get-text-property (string-search "  (setq" s) 'face s)))
+  ;; A fence that never closes runs to the end.
+  (should (equal (a2ui-render-test--blocks "```" "*a*" "b")
+                 '("  *a*" "  b"))))
+
+(ert-deftest a2ui-render-markdown-blocks-inline-in-list-items ()
+  (let ((s (a2ui-render-markdown-blocks
+            "- **strong** and *em*\n  - `code` and [a link](https://x.y)\n1. __also__ [two](https://z)")))
+    (should (equal (substring-no-properties s)
+                   "• strong and em\n  ◦ code and a link\n1. also two"))
+    (should (memq 'bold (a2ui-render-test--faces-at s "strong")))
+    (should (memq 'italic (a2ui-render-test--faces-at s "em")))
+    (should (memq 'a2ui-code (a2ui-render-test--faces-at s "code")))
+    (should (memq 'a2ui-link (a2ui-render-test--faces-at s "a link")))
+    (should (equal (get-text-property (string-search "a link" s) 'help-echo s) "https://x.y"))
+    (should (memq 'bold (a2ui-render-test--faces-at s "also")))
+    (should (equal (get-text-property (string-search "two" s) 'help-echo s) "https://z"))))
+
 (ert-deftest a2ui-render-faces-for-tone-and-variant ()
   (should (eq (a2ui-render-tone-face "warning") 'a2ui-tone-warning))
   (should-not (a2ui-render-tone-face "loud"))

@@ -1,0 +1,24 @@
+=== s
+Theory
+
+The core idea, in a2ui-render.el.
+A second line.
+
+• Parse blocks
+  ◦ then inline spans
+• Render
+
+1. First
+2. Second
+
+│ Quoted prose
+
+  (message "hi")
+--- faces
+a2ui-heading-1: Theory
+a2ui-code: a2ui-render.el
+a2ui-code: inline
+a2ui-link: spans
+a2ui-quote: │ Quoted
+a2ui-quote: prose
+a2ui-code: (message "hi")

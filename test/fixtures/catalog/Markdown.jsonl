@@ -1,0 +1,3 @@
+{"version": "v0.9", "createSurface": {"surfaceId": "s", "catalogId": "https://github.com/chazu/a2ui.el/catalogs/emacs/v0.1"}}
+{"version": "v0.9", "updateComponents": {"surfaceId": "s", "components": [{"id": "root", "component": "Markdown", "text": {"path": "/prose"}}]}}
+{"version": "v0.9", "updateDataModel": {"surfaceId": "s", "value": {"prose": "# Theory\n\nThe **core** idea, in `a2ui-render.el`.\nA second line.\n\n- Parse *blocks*\n  - then `inline` [spans](https://example.com)\n- Render\n\n1. First\n1. Second\n\n> Quoted **prose**\n\n```elisp\n(message \"hi\")\n```\n"}}}

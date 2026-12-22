@@ -63,6 +63,8 @@
   "Face for inline code in Text." :group 'a2ui)
 (defface a2ui-link '((t :inherit link))
   "Face for links in Text." :group 'a2ui)
+(defface a2ui-quote '((t :inherit shadow))
+  "Face for block quotes in Markdown." :group 'a2ui)
 
 (defface a2ui-tone-success '((t :inherit success))
   "Face for text and gauges an agent marks as a success." :group 'a2ui)
@@ -220,6 +222,147 @@ A link's label has the face `a2ui-link' and its URL as `help-echo'."
   "Strip common Markdown markers from TEXT."
   (substring-no-properties (a2ui-render-markdown text)))
 
+;;;;; Block Markdown
+
+(defconst a2ui-render--bullets ["•" "◦" "▪"]
+  "The bullets of list items, by depth.  Deeper items repeat them.")
+
+(defconst a2ui-render--md-item-re
+  "\\`[ \t]*\\([-*+]\\|\\([0-9]\\{1,9\\}\\)\\([.)]\\)\\)[ \t]+\\(.*\\)\\'"
+  "A list item line.
+Group 1 is the marker, 2 the number of a numbered item, 3 its
+delimiter, and 4 the text.")
+
+(defconst a2ui-render--md-quote-re "\\`[ \t]\\{0,3\\}>[ \t]?\\(.*\\)\\'"
+  "A line of a block quote: group 1 is the line inside the quote.")
+
+(defconst a2ui-render--md-fence-re "\\`\\([ \t]*\\)\\(```+\\|~~~+\\)"
+  "The opening line of a fenced code block.
+Group 1 is its indentation and group 2 the fence.")
+
+(defconst a2ui-render--md-heading-re "\\`[ \t]\\{0,3\\}#\\{1,6\\}[ \t]"
+  "An ATX heading.")
+
+(defun a2ui-render--md-indent (line)
+  "Return the width of LINE's indentation, a tab counting as 4."
+  (string-match "\\`[ \t]*" line)
+  (string-width (string-replace "\t" "    " (match-string 0 line))))
+
+(cl-defstruct (a2ui-render--md-item (:constructor a2ui-render--md-item-make) (:copier nil))
+  "An open list item of a Markdown block."
+  indent                                ; the source indentation of its marker
+  number                                ; the number of the next item, or nil for bullets
+  column                                ; the output column of its marker
+  content)                              ; the output column of its text
+
+(defun a2ui-render-markdown-blocks (text)
+  "Render the block Markdown in TEXT as a propertized string.
+It understands paragraphs, bullet and numbered lists nested by
+indentation, block quotes, ATX headings and fenced code blocks.
+Each line's inline Markdown, such as emphasis, code and links, is
+rendered by `a2ui-render-markdown', so links behave as they do in
+Text.  Lines keep the breaks they have in TEXT, and a run of blank
+lines becomes one."
+  (string-join (a2ui-render--md-lines (split-string text "\n")) "\n"))
+
+(defun a2ui-render--md-lines (lines)
+  "Return the rendered lines of the block Markdown LINES, a list of strings."
+  (let ((out nil)                      ; the rendered lines, newest first
+        (stack nil)                    ; the open list items, innermost first
+        (blank nil)                    ; non-nil after a blank line
+        (lazy nil))                    ; non-nil after a list item's text
+    (cl-flet* ((flush ()
+                 ;; A blank line before the next block, but not first.
+                 (when (and blank out) (push "" out))
+                 (setq blank nil))
+               (emit (line)
+                 (flush)
+                 (push line out))
+               (base (indent)
+                 ;; The output column of a block at INDENT: inside the
+                 ;; innermost list item when indented, else a new start.
+                 (if (and stack (> indent 0))
+                     (a2ui-render--md-item-content (car stack))
+                   (setq stack nil)
+                   0)))
+      (while lines
+        (let* ((line (pop lines))
+               (indent (a2ui-render--md-indent line))
+               (after-text (prog1 lazy (setq lazy nil))))
+          (cond
+           ((string-blank-p line) (setq blank t))
+           ;; A fenced code block, shown as code without inline Markdown.
+           ((string-match a2ui-render--md-fence-re line)
+            (let* ((strip (length (match-string 1 line)))
+                   (fence (match-string 2 line))
+                   (close (format "\\`[ \t]*%s%s*[ \t]*\\'"
+                                  (regexp-quote fence) (regexp-quote (substring fence 0 1))))
+                   (prefix (make-string (+ (base indent) 2) ?\s)))
+              (flush)
+              (while (and lines (not (string-match-p close (car lines))))
+                (let ((code (pop lines)))
+                  (string-match (format "\\`[ \t]\\{0,%d\\}" strip) code)
+                  (setq code (substring code (match-end 0)))
+                  (push (if (string-empty-p code) ""
+                          (concat prefix (propertize code 'face 'a2ui-code)))
+                        out)))
+              (pop lines)))
+           ;; A block quote: its lines, without the markers, are
+           ;; rendered as blocks of their own, behind a bar.
+           ((string-match a2ui-render--md-quote-re line)
+            (let ((inner (list (match-string 1 line)))
+                  (prefix (make-string (base indent) ?\s))
+                  (bar (propertize "│ " 'face 'a2ui-quote)))
+              (while (and lines (string-match a2ui-render--md-quote-re (car lines)))
+                (push (match-string 1 (pop lines)) inner))
+              (dolist (shown (a2ui-render--md-lines (nreverse inner)))
+                (add-face-text-property 0 (length shown) 'a2ui-quote t shown)
+                (emit (if (string-empty-p shown)
+                          (concat prefix (string-trim-right bar))
+                        (concat prefix bar shown))))))
+           ((string-match-p a2ui-render--md-heading-re line)
+            (setq stack nil)
+            (emit (a2ui-render-markdown
+                   (replace-regexp-in-string "[ \t]+#+[ \t]*\\'" "" (string-trim line)))))
+           ((string-match a2ui-render--md-item-re line)
+            (let* ((number (and (match-string 2 line) (string-to-number (match-string 2 line))))
+                   (delimiter (match-string 3 line))
+                   (content (match-string 4 line)))
+              (while (and stack (< indent (a2ui-render--md-item-indent (car stack))))
+                (pop stack))
+              (let* ((sibling (and stack (= indent (a2ui-render--md-item-indent (car stack)))
+                                   (pop stack)))
+                     (number (and number
+                                  (or (and sibling (a2ui-render--md-item-number sibling))
+                                      number)))
+                     (column (cond (sibling (a2ui-render--md-item-column sibling))
+                                   (stack (a2ui-render--md-item-content (car stack)))
+                                   (t 0)))
+                     (marker (if number
+                                 (format "%d%s" number delimiter)
+                               (aref a2ui-render--bullets
+                                     (mod (length stack) (length a2ui-render--bullets))))))
+                (push (a2ui-render--md-item-make
+                       :indent indent :number (and number (1+ number)) :column column
+                       :content (+ column (string-width marker) 1))
+                      stack)
+                (setq lazy t)
+                (emit (concat (make-string column ?\s) marker " "
+                              (a2ui-render-markdown content))))))
+           ;; A line that goes on with a list item: indented, under
+           ;; the item it is indented past, or straight after its text.
+           ((and stack (or (> indent 0) (and after-text (not blank))))
+            (when (> indent 0)
+              (while (and (cdr stack) (<= indent (a2ui-render--md-item-indent (car stack))))
+                (pop stack)))
+            (setq lazy t)
+            (emit (concat (make-string (a2ui-render--md-item-content (car stack)) ?\s)
+                          (a2ui-render-markdown (string-trim line)))))
+           (t
+            (setq stack nil)
+            (emit (a2ui-render-markdown (string-trim line))))))))
+    (nreverse out)))
+
 (defconst a2ui-render-icons
   '(("accountCircle" . "◉") ("add" . "+") ("arrowBack" . "←") ("arrowForward" . "→")
     ("attachFile" . "⎘") ("calendarToday" . "▦") ("call" . "☎") ("camera" . "◎")
@@ -250,7 +393,7 @@ A link's label has the face `a2ui-link' and its URL as `help-echo'."
   (let ((c (and (stringp id) (a2ui-surface-component surface id))))
     (pcase (and c (gethash "component" c))
       ('nil "…")
-      ("Text" (a2ui-render-plain (a2ui-render-string c "text" surface scope)))
+      ((or "Text" "Markdown") (a2ui-render-plain (a2ui-render-string c "text" surface scope)))
       ("Icon" (a2ui-render-icon c surface scope))
       ((or "Row" "Column")
        (mapconcat (pcase-lambda (`(,cid . ,cscope)) (a2ui-render-label surface cid cscope))
