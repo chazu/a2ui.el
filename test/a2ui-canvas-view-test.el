@@ -55,12 +55,13 @@ Text tN shows the data model's /tN."
     session))
 
 (defmacro a2ui-canvas-view-test--with-stubs (&rest body)
-  "Run BODY with the module and `canvas-refresh' stubbed.
+  "Run BODY with the original Emacs style and stubbed canvas calls.
 Paints and refreshes are recorded, strips are 32 px tall, and text is
 measured by the fake measurer.  Canvas buffers made by BODY are
 killed afterwards."
   (declare (indent 0) (debug t))
-  `(let ((a2ui-canvas-view-test--painted nil)
+  `(let ((a2ui-canvas-style 'emacs)
+         (a2ui-canvas-view-test--painted nil)
          (a2ui-canvas-view-test--refreshed nil)
          (a2ui-canvas-strip-height 32)
          (a2ui-canvas-measure-function (a2ui-canvas-layout-fixed-measurer))
@@ -368,7 +369,8 @@ killed afterwards."
   (should (= (a2ui-canvas--mix #xFF102030 #xFF000000 0) #xFF102030)))
 
 (ert-deftest a2ui-canvas-view-theme-from-faces ()
-  (cl-letf* ((colours '((default :background "#000000") (default :foreground "#ffffff")
+  (cl-letf* ((a2ui-canvas-style 'emacs)
+             (colours '((default :background "#000000") (default :foreground "#ffffff")
                         (link :foreground "#00ff00") (error :foreground "#ff0000")
                         (region :background "#0000ff")))
              ((symbol-function 'face-attribute)

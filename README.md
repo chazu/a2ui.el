@@ -35,7 +35,7 @@ Let AI agents draw native, interactive UI in Emacs: forms, tables, diffs and pic
 - **Saved UIs**: agents can save named surfaces in a repository folder, list them, and recall them in a later conversation with their field values intact, or with new values filled in.
 - **Knowing when an agent waits**: while an agent waits for your button press or an AG-UI interrupt waits for your answer, the mode line says so, and you're told if its surface is off screen. `M-x a2ui-goto-waiting` takes you there.
 - **No agent required**: `a2ui-replay-file` renders a file of A2UI messages.
-- **Pixel surfaces on Emacs 32 (optional)**: with a small native module, a whole surface draws as anti-aliased pixels on canvas images, in your theme's faces and fonts, with Retina output where Emacs supports it. Without the module, or in a terminal, surfaces stay text. See [The canvas renderer](#the-canvas-renderer-emacs-32).
+- **Pixel surfaces on Emacs 32 (optional)**: with a small native module, a whole surface draws as anti-aliased pixels on canvas images, with a choice of styles and Retina output where Emacs supports it. Without the module, or in a terminal, surfaces stay text. See [The canvas renderer](#the-canvas-renderer-emacs-32).
 
 ## Requirements
 
@@ -312,7 +312,7 @@ Each of these places uses the renderer that `a2ui-renderer` chooses (see below).
 
 ## The canvas renderer (Emacs 32)
 
-a2ui.el has two renderers. The vui renderer draws a surface as text, and works everywhere. The canvas renderer draws a whole surface as pixels into Emacs 32 canvas images. A small C module measures text with Pango and paints with Cairo. Lisp does the layout, the focus and the input. Colours and fonts come from your faces, so a surface follows your theme. Both renderers use the same data model, actions and checks.
+a2ui.el has two renderers. The vui renderer draws a surface as text, and works everywhere. The canvas renderer draws a whole surface as pixels into Emacs 32 canvas images. A small C module measures text with Pango and paints with Cairo. Lisp does the layout, the focus and the input. The canvas style controls colours, fonts and spacing. Both renderers use the same data model, actions and checks.
 
 **Build the module.** The module is never shipped compiled. In a checkout, run:
 
@@ -331,6 +331,18 @@ Or run `M-x a2ui-canvas-module-compile` in Emacs. Both need a C compiler, `pkg-c
 | `vui` | Always vui |
 
 The canvas needs Emacs 32 with canvas images, a graphical frame and the module, at the right version. `(a2ui-canvas-unavailable-reason)` tells you what is missing. The choice applies everywhere: surface buffers, and inline surfaces in gptel and agent-shell. An inline canvas surface is a stack of read-only lines in the chat buffer, and its keys work while point is on it.
+
+**Choose a canvas style.** Run `M-x a2ui-canvas-set-style` to change open and future canvas surfaces for this session. The command keeps field values and keyboard focus. It also updates inline canvases. To save a choice, customize `a2ui-canvas-style` or add `(setopt a2ui-canvas-style 'afterburn)` after loading a2ui.
+
+| Style | Appearance |
+|---|---|
+| `relay` (default) | Compact monospaced text, cyan controls, striped tables and a dark background |
+| `afterburn` | Orange controls and headings on near-black, cyan focus, pink errors and clipped card corners |
+| `margin` | Your Emacs faces and a thin vertical rule in place of each card border |
+| `proof-sheet` | Warm paper, serif prose, ruled tables and more space between controls |
+| `emacs` | The original face colours, fonts, rounded cards and spacing |
+
+The four new styles draw keyboard focus outside a control and pointer hover inside it. Below 560 logical pixels, they reduce spacing and shorten sparklines. Text scaling still works. Canvas styles leave the vui text renderer unchanged.
 
 **Switch one surface.** `C-c C-t` (`a2ui-surface-toggle-renderer`) shows the surface at point in the other renderer, in the same buffer or the same place in a chat. The data model is kept, so only the focus is lost. `M-x a2ui-surface-toggle-renderer` does the same in an inline vui surface.
 
@@ -355,6 +367,7 @@ The canvas needs Emacs 32 with canvas images, a graphical frame and the module, 
 | Option | Default | Purpose |
 |---|---|---|
 | `a2ui-renderer` | `auto` | Which renderer shows new surfaces: `auto`, `canvas` or `vui` |
+| `a2ui-canvas-style` | `relay` | Style for inline and standalone canvases |
 | `a2ui-canvas-hidpi` | `auto` | Paint at the screen's scale for sharp text on HiDPI screens. `auto` turns it on for Cairo builds (GTK, pgtk) and off on macOS, whose Emacs shows a scaled canvas at the wrong size. Set it to `t` on an Emacs that has the fix |
 | `a2ui-canvas-max-width` | `960` | The widest a surface gets, in logical pixels. A wider window shows it at this width |
 | `a2ui-canvas-strip-height` | `128` | The height of one canvas strip, in logical pixels. A change repaints only the strips it touches |
@@ -430,6 +443,7 @@ In a long-text edit buffer, `C-c C-c` saves and `C-c C-k` cancels. A Modal's pop
 | `a2ui-agui-tools` | all four | Which of `update_a2ui`, `save_a2ui`, `list_a2ui` and `recall_a2ui` AG-UI agents get |
 | `a2ui-agui-curl-program` | `"curl"` | The curl executable |
 | `a2ui-renderer` | `auto` | `auto` draws surfaces on canvas images where the frame can show them, `canvas` says why when it can't, `vui` always draws text |
+| `a2ui-canvas-style` | `relay` | [Canvas style](#the-canvas-renderer-emacs-32) |
 | `a2ui-canvas-hidpi`, `a2ui-canvas-max-width`, `a2ui-canvas-strip-height` | `auto`, `960`, `128` | The canvas renderer's scale, widest surface and strip height (see [The canvas renderer](#the-canvas-renderer-emacs-32)) |
 | `a2ui-vui-width` | `60` | Width of rules and wrapped rows |
 | `a2ui-vui-field-width` | `30` | Width of text fields |

@@ -43,7 +43,7 @@
 ;;   out again (`a2ui-canvas-layout-surface'), cuts the draw list
 ;;   into strips, and repaints and refreshes only the strips whose
 ;;   ops changed.
-;; - Colours and fonts come from the user's faces.  A theme change or
+;; - The canvas style sets colours and fonts.  A theme change or
 ;;   a text scale change repaints every strip.
 ;; - `a2ui-canvas-insert-surface' puts the same strips inside another
 ;;   buffer, such as a chat buffer, as read-only lines with the
@@ -56,9 +56,8 @@
 ;;
 ;; - Focus is the key of one interactive node.  TAB and S-TAB move it
 ;;   in document order, the order of vui's buttons and fields.  A new
-;;   layout keeps it by key.  The focused node has a ring in the
-;;   `link' colour, and point stays on the line of its strip, so
-;;   Emacs scrolls to it.
+;;   layout keeps it by key.  A ring marks the focused node.
+;;   Point stays on the line of its strip, so Emacs scrolls to it.
 ;; - RET and SPC press a Button or toggle a CheckBox, as a click does.
 ;;   RET also opens a menu ChoicePicker or a DateTimeInput's picker,
 ;;   as vui does.  The arrow keys step a Slider, switch Tabs, and move
@@ -489,7 +488,7 @@ The value is read with inheritance."
         (setq result (logior result
                              (ash (round (+ a (* fraction (- b a)))) shift)))))))
 
-(defun a2ui-canvas-theme (&optional frame)
+(defun a2ui-canvas--face-theme (&optional frame)
   "Return the theme plist of canvas surfaces from the faces on FRAME.
 The keys are those of `a2ui-canvas-layout-default-theme', plus
 :hover, :region and :cursor.  A colour that a face leaves
@@ -516,11 +515,122 @@ unspecified comes from that default theme."
                                            fallback))))
     theme))
 
+(defcustom a2ui-canvas-style 'relay
+  "Style for standalone and inline canvas surfaces.
+Use `a2ui-canvas-set-style' to change every open canvas.
+The `emacs' style keeps the original layout and follows Emacs faces."
+  :type '(choice (const relay) (const margin) (const proof-sheet)
+                 (const afterburn) (const emacs))
+  :initialize #'custom-initialize-default
+  :set (lambda (symbol value)
+         (set-default symbol value)
+         (when (fboundp 'a2ui-canvas-rebuild-all)
+           (a2ui-canvas-rebuild-all)))
+  :group 'a2ui-canvas)
+
+(defconst a2ui-canvas--styles
+  '((relay
+     :background #xFF10191F :foreground #xFFE4EEF0 :surface #xFF17252D
+     :border #xFF66818C :accent #xFF66D9EF :shadow #xFF9DB3BC
+     :warning #xFFFFC05C :error #xFFFF8075 :success #xFF76D6A0
+     :track #xFF405661 :stripe #xFF15242C :table-head #xFF233640 :disabled #xFF243740
+     :metrics (:margin 14 :gap 9 :row-gap 10 :card-radius 0
+               :button-padding-y 5 :button-radius 0 :field-radius 0 :check-radius 0
+               :chip-radius 0 :bar-width 162 :table-gap 32 :table-row-gap 6 :spark-step 12))
+    (margin
+     :metrics (:margin 18 :gap 10 :row-gap 10 :card-padding 13 :button-radius 4
+               :bar-thickness 4 :table-row-gap 7 :table-gap 39 :spark-step 12))
+    (proof-sheet
+     :background #xFFFBF8EF :foreground #xFF28251F :surface #xFFF4EFDF
+     :border #xFF928975 :accent #xFF174E84 :shadow #xFF696252
+     :warning #xFF924609 :error #xFFA13128 :success #xFF216448
+     :rule #xFFE1DBCE :disabled #xFFE5DECD
+     :metrics (:margin 28 :gap 14 :row-gap 13 :card-radius 0 :card-padding 18
+               :button-padding-y 8 :button-radius 2 :field-radius 1 :check-radius 1
+               :chip-radius 2 :bar-thickness 3 :table-gap 36 :table-row-gap 9 :spark-step 12))
+    (afterburn
+     :background #xFF050507 :foreground #xFFFFFFFF :surface #xFF171417
+     :border #xFFAC9083 :accent #xFFFF781E :shadow #xFFD6C8C2
+     :warning #xFFFFD94D :error #xFFFF699A :success #xFF68FFBD
+     :focus #xFF54F9FF :heading #xFFFF812E :table-head #xFFFF781E
+     :table-ink #xFF050507 :track #xFF563623 :stripe #xFF1C1410 :disabled #xFF392B26
+     :metrics (:margin 16 :gap 10 :row-gap 12 :card-radius 0 :card-padding 14
+               :button-radius 0 :field-radius 0 :check-radius 0 :chip-radius 0
+               :bar-width 162 :bar-thickness 10 :table-gap 30 :table-row-gap 8 :spark-step 12)))
+  "Canvas palettes and spacing overrides.  Margin inherits its palette.")
+
+(defun a2ui-canvas-set-style (style)
+  "Apply STYLE to all canvas views for this Emacs session."
+  (interactive
+   (list (intern (completing-read "Canvas style: " (cons 'emacs (mapcar #'car a2ui-canvas--styles))
+                                 nil t nil nil (symbol-name a2ui-canvas-style)))))
+  (unless (or (eq style 'emacs) (assq style a2ui-canvas--styles))
+    (user-error "Unknown canvas style: %S" style))
+  (setopt a2ui-canvas-style style))
+
+(defun a2ui-canvas--chart-palette (theme)
+  "Derive chart, heatmap and diagram colours from THEME."
+  (a2ui-chart-theme
+   (lambda (face attribute)
+     (when-let* ((role (pcase face
+                         ('default attribute)
+                         ((or 'shadow 'a2ui-tone-muted) :shadow)
+                         ('cursor :focus)
+                         ('font-lock-keyword-face :accent)
+                         ('a2ui-tone-success :success)
+                         ('a2ui-tone-warning :warning)
+                         ('a2ui-tone-error :error))))
+       (format "#%06x" (logand #xFFFFFF (plist-get theme role)))))))
+
+(defun a2ui-canvas-theme (&optional frame)
+  "Return the active style's palette and layout settings for FRAME."
+  (let* ((style a2ui-canvas-style)
+         (preset (cdr (assq style a2ui-canvas--styles))))
+    (if (null preset)
+        (a2ui-canvas--face-theme frame)
+      (let* ((faces (and (eq style 'margin) (a2ui-canvas--face-theme frame)))
+             (theme (append (list :style style) preset faces nil))
+             (bg (plist-get theme :background))
+             (fg (plist-get theme :foreground))
+             (accent (plist-get theme :accent)))
+        (cl-flet ((ensure (role colour)
+                    (unless (plist-member theme role)
+                      (setq theme (plist-put theme role colour)))))
+          (ensure :on-accent bg)
+          (ensure :cursor fg)
+          (ensure :focus fg)
+          (ensure :region (a2ui-canvas--mix bg accent 0.3))
+          (ensure :hover (a2ui-canvas--mix bg accent 0.7))
+          (ensure :selection (a2ui-canvas--mix bg accent 0.15))
+          (ensure :disabled (a2ui-canvas--mix bg fg 0.12)))
+        (if faces theme
+          (plist-put theme :chart (a2ui-canvas--chart-palette theme)))))))
+
+(defun a2ui-canvas--style-fonts (frame)
+  "Return unscaled font roles for the current canvas style on FRAME."
+  (let* ((mac (eq system-type 'darwin))
+         (mono (if mac "Menlo" "Monospace"))
+         (sans (if mac "Helvetica Neue" "Sans"))
+         (serif (if mac "Georgia" "Serif")))
+    (pcase a2ui-canvas-style
+      ('emacs (a2ui-canvas-layout-default-fonts frame))
+      ('margin (append (a2ui-canvas-layout-default-fonts frame)
+                       `(:caption (,mono normal normal 12))))
+      ('proof-sheet
+       `(:prose (,sans normal normal 15) :code (,mono normal normal 14)
+         :body (,serif normal normal 17) :org (,serif normal normal 17)
+         :title (,serif bold normal 27)
+         :compact-title (,serif bold normal 21) :heading (,serif bold normal 20)
+         :caption (,mono normal normal 12)))
+      (_
+       `(:prose (,mono normal normal 13) :code (,mono normal normal 13)
+         :title (,mono bold normal 18) :caption (,mono bold normal 12))))))
+
 (defun a2ui-canvas--fonts (&optional frame)
   "Return the fonts plist of the current buffer's surface on FRAME.
-The fonts are those of `a2ui-canvas-layout-default-fonts', scaled by
+Scale the fonts of `a2ui-canvas-style' by
 the buffer's `text-scale-mode-amount'."
-  (let ((fonts (a2ui-canvas-layout-default-fonts frame))
+  (let ((fonts (a2ui-canvas--style-fonts frame))
         (factor (if (and (bound-and-true-p text-scale-mode)
                          (/= text-scale-mode-amount 0))
                     (expt text-scale-mode-step text-scale-mode-amount)
@@ -1034,13 +1144,15 @@ http(s) URL that may be fetched without asking is fetched here."
 
 (defun a2ui-canvas--decorations (view)
   "Return the (BOX . OP) entries painted over VIEW's layout.
-They are the hover mark of the hovered node, inside its box in the
-`highlight' colour, the text, region and caret of the field edited
-in place, and the focus ring of the focused node, around its box in
-the `link' colour."
-  (let ((theme (a2ui-canvas-view-theme view))
-        (radius (a2ui-canvas-layout--metric :button-radius))
-        out)
+Draw hover inside the box and the focus ring outside it.
+An active field also draws its text, region and caret."
+  (let* ((theme (a2ui-canvas-view-theme view))
+         (radius (or (plist-get (plist-get theme :metrics) :button-radius)
+                     (a2ui-canvas-layout--metric :button-radius)))
+         (offset (if (plist-get theme :style) 4 2))
+         (focus (or (plist-get theme :focus) (plist-get theme :accent)
+                    (plist-get a2ui-canvas-layout-default-theme :accent)))
+         out)
     (when-let* ((entry (a2ui-canvas--entry view (a2ui-canvas-view-hover view))))
       (pcase-let ((`[,x ,y ,w ,h] (nth 2 entry)))
         (push (cons (nth 2 entry)
@@ -1052,19 +1164,17 @@ the `link' colour."
     (dolist (entry (a2ui-canvas--field-decorations view))
       (push entry out))
     (when-let* ((entry (a2ui-canvas--entry view (a2ui-canvas-view-focus view))))
-      (pcase-let ((`[,x ,y ,w ,h] (nth 2 entry)))
-        (push (cons (vector (- x 3) (- y 3) (+ w 6) (+ h 6))
-                    (vector 'rrect (- x 2) (- y 2) (+ w 4) (+ h 4) (+ radius 2) nil
-                            (or (plist-get theme :accent)
-                                (plist-get a2ui-canvas-layout-default-theme :accent))
-                            2))
+      (pcase-let* ((`[,x ,y ,w ,h] (nth 2 entry))
+                   (rx (- x offset)) (ry (- y offset))
+                   (rw (+ w (* 2 offset))) (rh (+ h (* 2 offset))))
+        (push (cons (vector (1- rx) (1- ry) (+ rw 2) (+ rh 2))
+                    (vector 'rrect rx ry rw rh (if (zerop radius) 0 (+ radius 2)) nil
+                            focus 2))
               out)))
     (when-let* ((node (a2ui-canvas-focused-node view))
                 ((a2ui-canvas-layout-chart-p node))
                 (index (a2ui-canvas--datum-focus view node))
-                (ring (a2ui-canvas-layout-datum-ring
-                       node index (or (plist-get theme :accent)
-                                      (plist-get a2ui-canvas-layout-default-theme :accent)))))
+                (ring (a2ui-canvas-layout-datum-ring node index focus)))
       (push ring out))
     (nreverse out)))
 

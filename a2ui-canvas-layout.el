@@ -133,9 +133,13 @@ long lines stay readable."
   "The largest height of an Image, in logical pixels, for each variant.
 An Image without a known variant is a mediumFeature.")
 
+(defvar a2ui-canvas-layout--metrics nil "Spacing overrides for this layout.")
+(defvar a2ui-canvas-layout--compact nil "Whether this layout uses narrow spacing.")
+
 (defun a2ui-canvas-layout--metric (name)
   "Return the metric NAME of `a2ui-canvas-layout-metrics'."
-  (plist-get a2ui-canvas-layout-metrics name))
+  (or (plist-get a2ui-canvas-layout--metrics name)
+      (plist-get a2ui-canvas-layout-metrics name)))
 
 (defconst a2ui-canvas-layout-default-theme
   '(:background #xFFFFFFFF :foreground #xFF1F1F1F
@@ -150,8 +154,7 @@ Colours are ARGB fixnums.  The keys are :background, :foreground,
 checked boxes), :on-accent (text on the accent colour), :shadow
 \(captions, labels), :error, :success, :warning, :scrim (the
 translucent cover under an open Modal) and :hover (the mark under
-the mouse, and selected Table rows).  The view builds the real theme
-from the user's faces.")
+the mouse, and selected Table rows).  The view supplies the active canvas style.")
 
 (defconst a2ui-canvas-layout-heading-scales
   '(("h1" . 1.3) ("h2" . 1.2) ("h3" . 1.1) ("h4" . 1.0) ("h5" . 1.0))
@@ -443,14 +446,23 @@ ROLE is a key of the theme plist, or an ARGB fixnum."
   (if (integerp role)
       role
     (or (plist-get a2ui-canvas-layout--theme role)
-        (plist-get a2ui-canvas-layout-default-theme role))))
+        (plist-get a2ui-canvas-layout-default-theme role)
+        (and (eq role :table-ink) (a2ui-canvas-layout--colour :foreground)))))
 
 (defun a2ui-canvas-layout--font (&optional variant role weight)
   "Return the font string for Text VARIANT, in the fonts ROLE (default :prose).
 WEIGHT, a face weight such as `bold', replaces the font's weight."
-  (let* ((spec (or (plist-get a2ui-canvas-layout--fonts (or role :prose))
+  (let* ((fonts a2ui-canvas-layout--fonts)
+         (special (pcase variant
+                    ("h1" (or (and a2ui-canvas-layout--compact (plist-get fonts :compact-title))
+                              (plist-get fonts :title)))
+                    ((or "h2" "h3") (plist-get fonts :heading))
+                    ("caption" (plist-get fonts :caption))))
+         (spec (or special (plist-get fonts (or role :prose))
+                   (and (eq role :org) (plist-get fonts :code))
+                   (plist-get fonts :prose)
                    (list (if (eq role :code) "Monospace" "Sans") 'normal 'normal 13)))
-         (scale (cdr (assoc variant a2ui-canvas-layout-heading-scales))))
+         (scale (unless special (cdr (assoc variant a2ui-canvas-layout-heading-scales)))))
     (a2ui-canvas-layout-font-string
      (cond (scale (list (nth 0 spec) 'bold (nth 2 spec) (round (* scale (nth 3 spec)))))
            (weight (list (nth 0 spec) weight (nth 2 spec) (nth 3 spec)))
@@ -587,6 +599,10 @@ It is t, an ARGB colour, or nil when VALUE draws no line."
          (or (a2ui-canvas-layout-colour (plist-get value :color)) t))
         (t t)))
 
+(defun a2ui-canvas-layout--rgb (colour)
+  "Return the RGB components of ARGB integer COLOUR as fractions."
+  (mapcar (lambda (shift) (/ (logand (ash colour shift) 255) 255.0)) '(-16 -8 0)))
+
 (defun a2ui-canvas-layout-face-attrs (face)
   "Return the span attributes of FACE, a value of the `face' property.
 The plist has the keys of a rich op's ATTRS: :colour and :background
@@ -596,10 +612,18 @@ as ARGB fixnums, :weight and :slant when they are not normal,
 text keeps the colour and font of its op."
   (let (attrs)
     (cl-flet ((value (attribute) (a2ui-canvas-layout--face-value face attribute)))
-      (when-let* ((c (a2ui-canvas-layout-colour (value :foreground))))
-        (setq attrs (plist-put attrs :colour c)))
-      (when-let* ((c (a2ui-canvas-layout-colour (value :background))))
-        (setq attrs (plist-put attrs :background c)))
+      (let ((fg (a2ui-canvas-layout-colour (value :foreground)))
+            (bg (a2ui-canvas-layout-colour (value :background))))
+        ;; An editor face can have dark ink on a dark canvas, or the reverse.
+        (unless (and (or fg bg)
+                     (memq (plist-get a2ui-canvas-layout--theme :style)
+                           '(relay proof-sheet afterburn))
+                     (< (a2ui-chart--contrast
+                         (a2ui-canvas-layout--rgb (or fg (a2ui-canvas-layout--colour :foreground)))
+                         (a2ui-canvas-layout--rgb (or bg (a2ui-canvas-layout--colour :background))))
+                        4.5))
+          (when fg (setq attrs (plist-put attrs :colour fg)))
+          (when bg (setq attrs (plist-put attrs :background bg)))))
       (let ((weight (value :weight)))
         (unless (memq weight '(nil unspecified normal regular))
           (setq attrs (plist-put attrs :weight weight))))
@@ -694,9 +718,29 @@ FONT a font string (default the prose font)."
 
 (defun a2ui-canvas-layout-font (&optional variant role weight)
   "Return the font string of the current layout for Text VARIANT.
-ROLE is :prose (the default) or :code.  WEIGHT, a face weight,
-replaces the font's weight.  Call it from a builder."
+ROLE defaults to :prose.  Styles can also supply :code and :body.
+WEIGHT replaces the font's weight.  Call this from a builder."
   (a2ui-canvas-layout--font variant role weight))
+
+(defun a2ui-canvas-layout-table-font (role)
+  "Return the font for table ROLE, one of header, numeric or text."
+  (let* ((style (plist-get a2ui-canvas-layout--theme :style))
+         (numeric (and style (eq role 'numeric)))
+         (header (eq role 'header))
+         (key (if numeric :code :prose))
+         (spec (plist-get a2ui-canvas-layout--fonts key)))
+    (if (and style spec)
+        (let* ((size (nth 3 spec))
+               (compact a2ui-canvas-layout--compact)
+               (ratio (cond (numeric (if compact (/ 12.0 14) (/ 13.0 14)))
+                            ((memq style '(relay afterburn)) (if (or compact header) (/ 12.0 13) 1))
+                            (header (if compact 0.8 (/ 13.0 15)))
+                            (compact (/ 13.0 15))
+                            (t 1))))
+          (a2ui-canvas-layout-font-string
+           (list (car spec) (if header 'bold (nth 1 spec)) (nth 2 spec)
+                 (min size (max 12 (round (* size ratio)))))))
+      (a2ui-canvas-layout--font nil :prose (and header 'bold)))))
 
 (defun a2ui-canvas-layout-tone-colour (tone)
   "Return the theme role of TONE, a tone string from an agent, or nil."
@@ -765,10 +809,14 @@ own ancestor in ANCESTORS, the (ID . SCOPE) pairs above it."
                   (spans (a2ui-canvas-layout-spans md))
                   (node (a2ui-canvas-layout--text-node
                          "Text" c scope (substring-no-properties md)
-                         (a2ui-canvas-layout--font variant)
+                         (a2ui-canvas-layout--font
+                          variant (when (or (null variant) (equal variant "body")) :body))
                          (or (a2ui-canvas-layout--tone-colour
                               (a2ui-resolve-prop c "tone" surface scope))
-                             (if (equal variant "caption") :shadow :foreground)))))
+                             (cond ((equal variant "caption") :shadow)
+                                   ((assoc variant a2ui-canvas-layout-heading-scales)
+                                    (or (a2ui-canvas-layout--colour :heading) :foreground))
+                                   (t :foreground))))))
              (when (> (length spans) 0) (a2ui-canvas-layout--set node :spans spans))
              node))
           ("Icon"
@@ -1454,11 +1502,14 @@ the rule under the header."
   (let* ((kids (vconcat (a2ui-canvas-node-children node)))
          (ncols (max 1 (or (a2ui-canvas-layout--prop node :ncols) 1)))
          (nrows (ceiling (length kids) ncols))
-         (gap (a2ui-canvas-layout--metric :table-gap))
-         (row-gap (a2ui-canvas-layout--metric :table-row-gap))
          (naturals (a2ui-canvas-layout--table-columns node))
-         (room (max ncols (- w (* gap (1- ncols)))))
          (sum (apply #'+ naturals))
+         (preferred (a2ui-canvas-layout--metric :table-gap))
+         (gap (if (and (> ncols 1) (plist-get a2ui-canvas-layout--theme :style))
+                  (min preferred (max 6 (/ (- w sum) (1- ncols))))
+                preferred))
+         (row-gap (a2ui-canvas-layout--metric :table-row-gap))
+         (room (max ncols (- w (* gap (1- ncols)))))
          (widths (if (<= sum room)
                      naturals
                    (mapcar (lambda (n) (max 1 (floor (* n room) sum))) naturals)))
@@ -1515,6 +1566,54 @@ gaps is a short dash."
                          out)))))))
     (nreverse out)))
 
+(defun a2ui-canvas-layout--emit-card (node emit)
+  "Draw NODE's card with the current style through EMIT."
+  (pcase-let* ((box (a2ui-canvas-node-box node))
+               (`[,x ,y ,w ,h] box)
+               (style (plist-get a2ui-canvas-layout--theme :style))
+               (accent (a2ui-canvas-layout--colour :accent))
+               (border (a2ui-canvas-layout--colour :border))
+               (surface (a2ui-canvas-layout--colour :surface)))
+    (pcase style
+      ('margin (funcall emit box (vector 'rect x y (min w 3) h accent)))
+      ('proof-sheet
+       (funcall emit box (vector 'rect x y w h surface))
+       (funcall emit box (vector 'rect x y w 2 (a2ui-canvas-layout--colour :foreground)))
+       (funcall emit box (vector 'rect x (+ y h -1) w 1 border)))
+      ('afterburn
+       (let ((right (+ x w)) (bottom (+ y h)) (cut (min 12 (/ w 2) (/ h 2))))
+         (funcall emit box (vector 'path
+                                   (vector 'M x y 'L (- right cut) y 'L right (+ y cut)
+                                           'L right bottom 'L (+ x cut) bottom
+                                           'L x (- bottom cut) 'Z)
+                                   surface accent 2))
+         (funcall emit box (vector 'rect x y (min w 6) (- h cut) accent))
+         (when (> w 76)
+           (dotimes (i 5)
+             (let ((left (- right 26 (* 8 i))))
+               (funcall emit box (vector 'line left (+ y 8) (+ left 4) y accent 4)))))))
+      (_
+       (funcall emit box (vector 'rrect x y w h (a2ui-canvas-layout--metric :card-radius)
+                                 surface border (a2ui-canvas-layout--metric :border)))
+       (when (eq style 'relay)
+         (funcall emit box (vector 'rect x y (min 4 w) h accent)))))))
+
+(defun a2ui-canvas-layout--table-background (rows header half emit)
+  "Paint alternating ROWS or rules, with HEADER rows and HALF the gap via EMIT."
+  (let ((head (a2ui-canvas-layout--colour :table-head))
+        (stripe (a2ui-canvas-layout--colour :stripe))
+        (rule (a2ui-canvas-layout--colour :rule)))
+    (when (or head stripe rule)
+      (cl-loop for (row . rest) on rows for i from 0
+               for fill = (if (< i header) head (and (cl-evenp i) stripe))
+               do (pcase-let ((`[,x ,y ,w ,h] row))
+                    (when fill
+                      (let ((box (vector x (- y half) w (+ h half half))))
+                        (funcall emit box (vconcat [rect] box (list fill)))))
+                    (when (and rule rest (>= i header))
+                      (let ((line (+ y h half)))
+                        (funcall emit (vector x line w 1) (vector 'rect x line w 1 rule)))))))))
+
 (defun a2ui-canvas-layout--emit-node (node emit)
   "Call EMIT with BOX and OP for each op that paints NODE and its children."
   (pcase-let* ((`[,x ,y ,w ,h] (a2ui-canvas-node-box node))
@@ -1523,10 +1622,7 @@ gaps is a short dash."
                (fg (a2ui-canvas-layout--colour :foreground))
                (border (a2ui-canvas-layout--colour :border)))
     (pcase (a2ui-canvas-node-type node)
-      ("Card"
-       (funcall emit box (vector 'rrect x y w h (a2ui-canvas-layout--metric :card-radius)
-                                 (a2ui-canvas-layout--colour :surface) border
-                                 (a2ui-canvas-layout--metric :border))))
+      ("Card" (a2ui-canvas-layout--emit-card node emit))
       ("Divider"
        (let ((m (a2ui-canvas-layout--metric :divider-margin)))
          (if (a2ui-canvas-layout--prop node :vertical)
@@ -1577,11 +1673,17 @@ gaps is a short dash."
               (fraction (max 0.0 (min 1.0 (float (or (a2ui-canvas-layout--prop node :fraction) 0)))))
               (filled (round (* w fraction)))
               (bar (vector x by w thick)))
-         (funcall emit bar (vector 'rect x by w thick border))
+         (funcall emit bar (vector 'rect x by w thick (or (a2ui-canvas-layout--colour :track) border)))
          (when (> filled 0)
            (funcall emit bar (vector 'rect x by filled thick
                                      (a2ui-canvas-layout--colour
-                                      (or (a2ui-canvas-layout--prop node :colour) :accent)))))))
+                                      (or (a2ui-canvas-layout--prop node :colour) :accent)))))
+         (when-let* ((n (a2ui-canvas-layout--prop node :segments))
+                     ((memq (plist-get a2ui-canvas-layout--theme :style) '(relay afterburn)))
+                     ((<= (* n 6) w)))
+           (cl-loop for i from 1 below n
+                    do (funcall emit bar (vector 'rect (+ x (/ (* i w) n) -1) by 2 thick
+                                                 (a2ui-canvas-layout--colour :background)))))))
       ("Spark"
        (pcase-dolist (`(,b . ,op) (a2ui-canvas-layout--spark-ops node))
          (funcall emit b op)))
@@ -1589,12 +1691,14 @@ gaps is a short dash."
        (let ((rows (a2ui-canvas-layout--prop node :row-boxes))
              (half (/ (a2ui-canvas-layout--metric :table-row-gap) 2))
              (header (if (a2ui-canvas-layout--prop node :header) 1 0)))
+         (a2ui-canvas-layout--table-background rows header half emit)
          (dolist (r (a2ui-canvas-layout--prop node :selected))
            (when-let* ((row (nth (+ r header) rows)))
              (pcase-let ((`[,rx ,ry ,rw ,rh] row))
                (funcall emit (vector rx (- ry half) rw (+ rh half half))
                         (vector 'rect rx (- ry half) rw (+ rh half half)
-                                (a2ui-canvas-layout--colour :hover))))))
+                                (or (a2ui-canvas-layout--colour :selection)
+                                    (a2ui-canvas-layout--colour :hover)))))))
          (when-let* ((rule (a2ui-canvas-layout--prop node :rule-y)))
            (funcall emit (vector x rule w 1) (vector 'rect x rule w 1 border)))))
       ("Button"
@@ -1610,7 +1714,8 @@ gaps is a short dash."
          (pcase variant
            ('primary
             (funcall emit box (vector 'rrect x y w h radius
-                                      (a2ui-canvas-layout--colour (if inactive :border :accent))
+                                      (if inactive (or (a2ui-canvas-layout--colour :disabled) border)
+                                        (a2ui-canvas-layout--colour :accent))
                                       nil 0)))
            ('default
             (funcall emit box (vector 'rrect x y w h radius
@@ -1753,7 +1858,8 @@ LABEL-HEIGHT is the height of the label's lines."
          (let ((on (member (plist-get plist :value) selected)))
            (if (eq (a2ui-canvas-layout--prop node :style) 'chips)
                (pcase-let ((`[,x ,y ,w ,h] box))
-                 (funcall emit box (vector 'rrect x y w h (/ h 2.0)
+                 (funcall emit box (vector 'rrect x y w h (or (a2ui-canvas-layout--metric :chip-radius)
+                                                                   (/ h 2.0))
                                            (a2ui-canvas-layout--colour (if on :accent :surface))
                                            (if on nil (a2ui-canvas-layout--colour :border))
                                            (if on 0 1)))
@@ -2709,6 +2815,12 @@ text, as (MEASURE TEXT FONT WIDTH SPANS)."
          (a2ui-canvas-layout--local local)
          (a2ui-canvas-layout--images images)
          (width (max 1 (min width a2ui-canvas-max-width)))
+         (a2ui-canvas-layout--compact (and (plist-get theme :style) (< width 560)))
+         (a2ui-canvas-layout--metrics
+          (append (when a2ui-canvas-layout--compact
+                    '(:margin 12 :table-gap 9 :spark-step 5 :row-gap 9
+                      :button-padding-x 9 :bar-width 126))
+                  (plist-get theme :metrics)))
          (margin (a2ui-canvas-layout--metric :margin))
          (root (a2ui-canvas-layout--build surface "root" nil))
          (height (if root
